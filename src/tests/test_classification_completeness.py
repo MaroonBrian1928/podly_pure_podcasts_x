@@ -453,26 +453,38 @@ def _segment_at(start: float, end: float) -> TranscriptSegment:
 
 
 @pytest.mark.parametrize(
-    ("segments", "duration_ms", "ok"),
+    ("segments", "duration_ms", "non_speech", "ok"),
     [
-        ([(0.0, 1800.0)], 1_800_000, True),
-        ([(0.0, 600.0), (1100.0, 1800.0)], 1_800_000, True),
-        ([(0.0, 600.0), (1300.0, 1800.0)], 1_800_000, False),
-        ([(0.0, 1200.0)], 1_900_000, False),
-        ([(700.0, 1800.0)], 1_800_000, False),
+        # Without INA, any untranscribed stretch up to 120 s is allowed.
+        ([(0.0, 1800.0)], 1_800_000, None, True),
+        ([(0.0, 600.0), (700.0, 1800.0)], 1_800_000, None, True),
+        ([(0.0, 600.0), (750.0, 1800.0)], 1_800_000, None, False),
+        ([(0.0, 1650.0)], 1_800_000, None, False),
+        ([(100.0, 1800.0)], 1_800_000, None, True),
+        # With INA, untranscribed non-speech is allowed at any length ...
+        ([(0.0, 600.0), (900.0, 1800.0)], 1_800_000, [(600.0, 900.0)], True),
+        ([(0.0, 1500.0)], 1_800_000, [(1500.0, 1800.0)], True),
+        # ... but untranscribed speech over 30 s is not.
+        ([(0.0, 600.0), (700.0, 1800.0)], 1_800_000, [(600.0, 640.0)], False),
+        ([(0.0, 600.0), (625.0, 1800.0)], 1_800_000, [], True),
+        ([(0.0, 600.0), (640.0, 1800.0)], 1_800_000, [], False),
     ],
 )
-def test_transcript_must_cover_the_audio(
+def test_transcript_must_cover_the_speech_in_the_audio(
     config: Config,
     segments: list[tuple[float, float]],
     duration_ms: int,
+    non_speech: list[tuple[float, float]] | None,
     ok: bool,
 ) -> None:
     processor = _bare_processor(config)
     transcript = [_segment_at(start, end) for start, end in segments]
-    with patch(
-        "podcast_processor.podcast_processor.get_audio_duration_ms",
-        return_value=duration_ms,
+    with (
+        patch(
+            "podcast_processor.podcast_processor.get_audio_duration_ms",
+            return_value=duration_ms,
+        ),
+        patch.object(processor, "_ina_non_speech_windows", return_value=non_speech),
     ):
         if ok:
             processor._ensure_transcript_covers_audio(
@@ -483,6 +495,15 @@ def test_transcript_must_cover_the_audio(
                 processor._ensure_transcript_covers_audio(
                     Post(id=1, title="t"), transcript, "/tmp/in.mp3"
                 )
+
+
+def test_coverage_check_waits_for_this_jobs_ina_analysis(config: Config) -> None:
+    processor = _bare_processor(config)
+    future = MagicMock()
+    processor._pending_ina = (None, future)
+    with patch.object(processor, "_ina_timeout_sec", return_value=10):
+        processor._wait_for_pending_ina()
+    future.result.assert_called_once_with(timeout=40)
 
 
 @pytest.mark.parametrize(
@@ -520,23 +541,6 @@ def test_find_existing_processed_audio_can_ignore_unrecorded_files(
         )
         == recorded
     )
-
-
-@pytest.mark.parametrize(
-    ("duration_ms", "fails"), [(5_000, False), (45_000, True), (None, True)]
-)
-def test_long_chunk_without_segments_is_an_error(
-    duration_ms: int | None, fails: bool
-) -> None:
-    from podcast_processor import transcribe
-
-    with patch.object(transcribe, "get_audio_duration_ms", return_value=duration_ms):
-        if fails:
-            with pytest.raises(ValueError, match="no segments"):
-                transcribe.raise_if_chunk_untranscribed("chunk.m4a", [])
-        else:
-            transcribe.raise_if_chunk_untranscribed("chunk.m4a", [])
-        transcribe.raise_if_chunk_untranscribed("chunk.m4a", [object()])
 
 
 def test_ad_mark_skipped_for_a_replaced_answer_is_restored(

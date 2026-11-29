@@ -15,7 +15,7 @@ from sqlalchemy import case, func
 from sqlalchemy.orm import object_session
 
 from app.extensions import db
-from app.models import ModelCall, Post, ProcessingJob, TranscriptSegment
+from app.models import AudioSegment, ModelCall, Post, ProcessingJob, TranscriptSegment
 from app.runtime_config import config as runtime_config
 from app.writer.client import writer_client
 from podcast_processor.ad_classifier import AdClassifier
@@ -56,6 +56,7 @@ from podcast_processor.prompt import (
     DEFAULT_USER_PROMPT_TEMPLATE_PATH,
 )
 from podcast_processor.transcription_manager import TranscriptionManager
+from shared.audio_segment_utils import extract_audio_windows
 from shared.config import Config
 from shared.processing_paths import (
     ProcessingPaths,
@@ -771,6 +772,7 @@ class PodcastProcessor:
             )
 
         ina_executor, ina_future = self._start_optional_ina_analysis(post)
+        self._pending_ina = (ina_executor, ina_future)
         try:
             if ad_detection_strategy == "chapter":
                 self._perform_chapter_based_processing(
@@ -806,6 +808,7 @@ class PodcastProcessor:
                     enable_profanity_bleeping,
                 )
         finally:
+            self._pending_ina = None
             self._await_optional_ina_analysis(ina_executor, ina_future)
 
     def _resolve_llm_chapter_fallback_tagging_enabled(
@@ -1579,37 +1582,91 @@ class PodcastProcessor:
         transcript_segments: list[Any],
         audio_path: str | None,
     ) -> None:
-        """Fail when a long stretch of the audio has no transcript.
+        """Fail when speech in the audio has no transcript.
 
         Audio without transcript is never classified, so its ads would be
-        published. Catches a transcription chunk that came back empty and a
-        reused transcript that no longer matches a fresh download.
+        published. Untranscribed stretches INA labels as non-speech (music,
+        silence, no energy, noise) are allowed; untranscribed speech longer
+        than MAX_UNTRANSCRIBED_SPEECH_SECONDS is not. Without INA results any
+        untranscribed stretch counts, up to MAX_UNTRANSCRIBED_GAP_SECONDS.
+        Catches a transcription chunk that dropped speech and a reused
+        transcript that no longer matches a fresh download.
         """
         if not transcript_segments or not audio_path:
             return
+        self._wait_for_pending_ina()
+        non_speech = self._ina_non_speech_windows(post)
+        limit = (
+            MAX_UNTRANSCRIBED_SPEECH_SECONDS
+            if non_speech is not None
+            else MAX_UNTRANSCRIBED_GAP_SECONDS
+        )
         duration_ms = get_audio_duration_ms(audio_path)
         if duration_ms is None:
             raise ProcessorException(
                 f"Could not read the duration of {audio_path} to check transcript "
                 "coverage."
             )
+        gaps: list[tuple[float, float]] = []
         covered_to = 0.0
-        worst_gap = (0.0, 0.0)  # (seconds, starting at)
         for start, end in sorted(
             (float(s.start_time), float(s.end_time)) for s in transcript_segments
         ):
-            if start - covered_to > worst_gap[0]:
-                worst_gap = (start - covered_to, covered_to)
+            if start > covered_to:
+                gaps.append((covered_to, start))
             covered_to = max(covered_to, end)
-        tail = duration_ms / 1000.0 - covered_to
-        if tail > worst_gap[0]:
-            worst_gap = (tail, covered_to)
-        if worst_gap[0] > MAX_UNTRANSCRIBED_GAP_SECONDS:
-            raise ProcessorException(
-                f"Transcript for post {post.id} leaves {worst_gap[0]:.0f}s of audio "
-                f"from {worst_gap[1]:.0f}s untranscribed, so its ads could not be "
-                "identified; refusing to publish the episode."
+        audio_end = duration_ms / 1000.0
+        if audio_end > covered_to:
+            gaps.append((covered_to, audio_end))
+
+        for gap_start, gap_end in gaps:
+            uncovered = (gap_end - gap_start) - _overlap_seconds(
+                gap_start, gap_end, non_speech or []
             )
+            if uncovered > limit:
+                kind = "speech" if non_speech is not None else "audio"
+                raise ProcessorException(
+                    f"Transcript for post {post.id} leaves {uncovered:.0f}s of "
+                    f"{kind} between {gap_start:.0f}s and {gap_end:.0f}s "
+                    "untranscribed, so its ads could not be identified; refusing "
+                    "to publish the episode."
+                )
+
+    def _wait_for_pending_ina(self) -> None:
+        """Wait for this job's INA analysis so its results are in the database."""
+        pending = getattr(self, "_pending_ina", None)
+        if pending is None:
+            return
+        _executor, future = pending
+        if future is None:
+            return
+        try:
+            future.result(timeout=self._ina_timeout_sec() + 30)
+        except Exception as exc:
+            self.logger.warning("INA analysis failed: %s", exc, exc_info=True)
+
+    def _ina_non_speech_windows(self, post: Post) -> list[tuple[float, float]] | None:
+        """INA non-speech windows for the post, or None without INA results."""
+        session = getattr(self, "db_session", None)
+        if session is None:
+            return None
+        rows = (
+            session.query(AudioSegment)
+            .filter(AudioSegment.post_id == post.id)
+            .order_by(AudioSegment.start_time.asc())
+            .all()
+        )
+        if not rows:
+            return None
+        merged: list[tuple[float, float]] = []
+        for start, end in sorted(
+            extract_audio_windows(rows, allowed_labels=NON_SPEECH_AUDIO_LABELS)
+        ):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        return merged
 
     def _get_latest_llm_classification_error(self, post_id: int) -> str | None:
         session = getattr(self, "db_session", None)
@@ -2513,9 +2570,22 @@ class PodcastProcessor:
         return False
 
 
-# Longest stretch of audio without transcript that processing accepts. Long
-# music beds are allowed; a dropped transcription chunk is not.
-MAX_UNTRANSCRIBED_GAP_SECONDS = 600.0
+# Longest untranscribed speech processing accepts: shorter than a short ad.
+MAX_UNTRANSCRIBED_SPEECH_SECONDS = 30.0
+# INA is optional. Without it speech and music can't be told apart, so any
+# untranscribed stretch counts: long enough for music intros and outros, far
+# shorter than a transcription chunk that came back empty.
+MAX_UNTRANSCRIBED_GAP_SECONDS = 120.0
+NON_SPEECH_AUDIO_LABELS = frozenset({"music", "silence", "noenergy", "noise"})
+
+
+def _overlap_seconds(
+    start: float, end: float, windows: list[tuple[float, float]]
+) -> float:
+    return sum(
+        (max(0.0, min(end, w_end) - max(start, w_start)) for w_start, w_end in windows),
+        0.0,
+    )
 
 
 class ProcessorException(Exception):
