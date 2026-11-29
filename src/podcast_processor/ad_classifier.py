@@ -1372,12 +1372,18 @@ class AdClassifier:
         segment_offset: float,
         current_chunk_db_segments: list[TranscriptSegment],
     ) -> TranscriptSegment | None:
-        """Find the TranscriptSegment that matches the given segment offset."""
+        """Find the TranscriptSegment an ad prediction's offset points at.
+
+        Models sometimes give a time inside a segment rather than its start,
+        so a segment whose span contains the offset matches; otherwise the
+        segment starting within 0.5 s does.
+        """
         min_diff = float("inf")
         matched_segment = None
         for ts_segment in current_chunk_db_segments:
             diff = abs(ts_segment.start_time - segment_offset)
-            if diff < min_diff and diff < 0.5:  # Tolerance of 0.5 seconds
+            contains = ts_segment.start_time <= segment_offset < ts_segment.end_time
+            if (contains or diff < 0.5) and diff < min_diff:
                 matched_segment = ts_segment
                 min_diff = diff
         return matched_segment

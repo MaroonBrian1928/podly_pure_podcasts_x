@@ -584,3 +584,18 @@ def test_ad_mark_skipped_for_a_replaced_answer_is_restored(
             db.session.query(Identification).filter_by(transcript_segment_id=2).all()
         )
         assert [(m.model_call_id, m.label) for m in marks] == [(earlier.id, "ad")]
+
+
+@pytest.mark.parametrize(
+    ("offset", "expected_id"),
+    [(10.0, 2), (15.6, 2), (19.9, 2), (9.7, 2), (0.3, 1), (25.0, None)],
+)
+def test_prediction_inside_a_segment_matches_it(
+    config: Config, app: Flask, offset: float, expected_id: int | None
+) -> None:
+    with app.app_context():
+        classifier = AdClassifier(config=config, db_session=db.session)
+        matched = classifier._find_matching_segment(
+            segment_offset=offset, current_chunk_db_segments=_segments()
+        )
+        assert (matched.id if matched else None) == expected_id
