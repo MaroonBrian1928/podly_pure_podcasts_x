@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Generator
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -323,9 +324,11 @@ def test_empty_transcript_is_not_published(config: Config) -> None:
     classifier.classify.assert_not_called()
 
 
-def test_transcription_without_segments_is_an_error() -> None:
-    with pytest.raises(ValueError, match="segments"):
-        OpenAIWhisperTranscriber.extract_segments_from_transcription({"text": "hi"})
+def test_transcription_without_segments_key_counts_as_no_speech() -> None:
+    # Coverage of the resulting gap is judged by the processor.
+    assert (
+        OpenAIWhisperTranscriber.extract_segments_from_transcription({"text": ""}) == []
+    )
 
 
 def test_output_limit_rebuilds_the_chunk_instead_of_resending(
@@ -599,3 +602,59 @@ def test_prediction_inside_a_segment_matches_it(
             segment_offset=offset, current_chunk_db_segments=_segments()
         )
         assert (matched.id if matched else None) == expected_id
+
+
+def test_failed_coverage_makes_the_transcript_unreusable(
+    config: Config, app: Flask
+) -> None:
+    with app.app_context():
+        whisper = ModelCall(
+            post_id=1,
+            model_name="whisper-test",
+            prompt="Whisper transcription job",
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=0,
+            status="success",
+        )
+        db.session.add(whisper)
+        db.session.commit()
+        processor = _bare_processor(config)
+        processor.db_session = db.session
+        processor.transcription_manager = cast(
+            Any, SimpleNamespace(transcriber=SimpleNamespace(model_name="whisper-test"))
+        )
+        with (
+            patch(
+                "podcast_processor.podcast_processor.get_audio_duration_ms",
+                return_value=1_800_000,
+            ),
+            patch.object(processor, "_ina_non_speech_windows", return_value=[]),
+            pytest.raises(ProcessorException),
+        ):
+            processor._ensure_transcript_covers_audio(
+                Post(id=1, title="t"), [_segment_at(0.0, 600.0)], "/tmp/in.mp3"
+            )
+
+        stored = db.session.get(ModelCall, whisper.id)
+        assert stored is not None
+        assert stored.status == "failed"
+
+
+@pytest.mark.parametrize(
+    ("answer", "trailing"),
+    [
+        ('{"ad_segments": []} Note: ad_segments is empty {none found}.', False),
+        (
+            '{"ad_segments": []} {"ad_segments": [{"segment_offset": 1, "confidence": 1}]}',
+            True,
+        ),
+        ("{'ad_segments': []} {'ad_segments': []}", True),
+        ('{"ad_segments": []} 0.98}', False),
+    ],
+)
+def test_only_a_real_second_prediction_object_is_rejected(
+    answer: str, trailing: bool
+) -> None:
+    from podcast_processor.model_output import has_trailing_prediction_object
+
+    assert has_trailing_prediction_object(answer) is trailing

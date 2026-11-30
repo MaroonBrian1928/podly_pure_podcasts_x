@@ -4,6 +4,7 @@ import logging
 import math
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -67,6 +68,14 @@ from shared.llm_utils import (
     model_uses_max_completion_tokens,
     normalize_completion_args_for_model,
 )
+
+
+@dataclass(frozen=True)
+class DeferredAdMark:
+    segment: TranscriptSegment
+    chunk_segments: list[TranscriptSegment]
+    model_call: ModelCall
+    confidence: float
 
 
 class ClassifyParams:
@@ -175,7 +184,7 @@ class AdClassifier:
         # Ad marks skipped because another call already marked the segment.
         # That call's marks can be deleted later in the run when its stored
         # answer turns out stale, so these are re-checked after the chunk loop.
-        self._deferred_marks: list[dict[str, Any]] = []
+        self._deferred_marks: list[DeferredAdMark] = []
 
         # Initialize cue detector for neighbor expansion
         self.cue_detector = CueDetector()
@@ -1267,12 +1276,12 @@ class AdClassifier:
 
             if self._segment_has_ad_identification(matched_segment.id):
                 self._deferred_marks.append(
-                    {
-                        "transcript_segment_id": matched_segment.id,
-                        "model_call_id": model_call.id,
-                        "label": "ad",
-                        "confidence": adjusted_confidence,
-                    }
+                    DeferredAdMark(
+                        segment=matched_segment,
+                        chunk_segments=current_chunk_db_segments,
+                        model_call=model_call,
+                        confidence=adjusted_confidence,
+                    )
                 )
                 self.logger.debug(
                     "Segment %s for post %s already has an ad identification; skipping new record.",
@@ -1389,20 +1398,41 @@ class AdClassifier:
         return matched_segment
 
     def _restore_deferred_marks(self) -> None:
-        """Insert skipped ad marks whose segment no longer has any ad mark."""
-        restore: dict[int, dict[str, Any]] = {}
-        for mark in self._deferred_marks:
-            segment_id = int(mark["transcript_segment_id"])
-            if segment_id in restore or self._segment_has_ad_identification(segment_id):
+        """Insert skipped ad marks whose segment no longer has any ad mark.
+
+        Each restored mark gets the same pre-roll context a fresh mark would.
+        """
+        to_insert: list[dict[str, Any]] = []
+        handled: set[int] = set()
+        for deferred in self._deferred_marks:
+            segment = deferred.segment
+            if segment.id in handled or self._segment_has_ad_identification(segment.id):
                 continue
-            restore[segment_id] = mark
+            handled.add(segment.id)
+            to_insert.append(
+                {
+                    "transcript_segment_id": segment.id,
+                    "model_call_id": deferred.model_call.id,
+                    "label": "ad",
+                    "confidence": deferred.confidence,
+                }
+            )
+            self._maybe_add_preroll_context(
+                matched_segment=segment,
+                current_chunk_db_segments=deferred.chunk_segments,
+                model_call=deferred.model_call,
+                processed_segment_ids=handled,
+                matched_segments=[],
+                base_confidence=deferred.confidence,
+                to_insert=to_insert,
+            )
         self._deferred_marks = []
-        if restore:
+        if to_insert:
             self.logger.info(
                 "Restoring %s ad marks whose earlier marks came from replaced answers",
-                len(restore),
+                len(to_insert),
             )
-            self._insert_identifications_batched(list(restore.values()))
+            self._insert_identifications_batched(to_insert)
 
     def _segment_has_ad_identification(self, transcript_segment_id: int) -> bool:
         """Check if a transcript segment already has an ad identification.

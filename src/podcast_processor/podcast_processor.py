@@ -1625,11 +1625,49 @@ class PodcastProcessor:
             )
             if uncovered > limit:
                 kind = "speech" if non_speech is not None else "audio"
-                raise ProcessorException(
+                message = (
                     f"Transcript for post {post.id} leaves {uncovered:.0f}s of "
                     f"{kind} between {gap_start:.0f}s and {gap_end:.0f}s "
                     "untranscribed, so its ads could not be identified; refusing "
                     "to publish the episode."
+                )
+                self._invalidate_reusable_transcript(post, message)
+                raise ProcessorException(message)
+
+    def _invalidate_reusable_transcript(self, post: Post, reason: str) -> None:
+        """Mark the post's Whisper calls failed so a retry transcribes again.
+
+        A transcript is reused while its Whisper call is a success; reusing one
+        that failed coverage would fail every retry the same way.
+        """
+        session = getattr(self, "db_session", None)
+        manager = getattr(self, "transcription_manager", None)
+        model_name = getattr(getattr(manager, "transcriber", None), "model_name", None)
+        if session is None or not model_name:
+            return
+        call_ids = [
+            int(row[0])
+            for row in session.query(ModelCall.id)
+            .filter(
+                ModelCall.post_id == post.id,
+                ModelCall.model_name == model_name,
+                ModelCall.status == "success",
+            )
+            .all()
+        ]
+        for call_id in call_ids:
+            res = writer_client.update(
+                "ModelCall",
+                call_id,
+                {"status": "failed", "error_message": reason},
+                wait=True,
+            )
+            if not res or not res.success:
+                self.logger.warning(
+                    "Could not invalidate transcript ModelCall %s for post %s: %s",
+                    call_id,
+                    post.id,
+                    getattr(res, "error", None),
                 )
 
     def _wait_for_pending_ina(self) -> None:

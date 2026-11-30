@@ -214,7 +214,16 @@ def has_trailing_prediction_object(model_output: str) -> bool:
         return False
     root = _truncate_after_balanced_root(model_output[start_idx:])
     rest = model_output[start_idx + len(root) :]
-    return "{" in rest and "ad_segments" in rest
+    for brace in (index for index, ch in enumerate(rest) if ch == "{"):
+        candidate = _truncate_after_balanced_root(rest[brace:])
+        for text in (candidate, candidate.replace("'", '"')):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and "ad_segments" in parsed:
+                return True
+    return False
 
 
 def has_complete_root_object(model_output: str) -> bool:
