@@ -177,15 +177,21 @@ def resolve_legacy_original_guid(p_guid: str) -> tuple[str, bool]:
     """Disambiguate ``/post/<p_guid>/original.mp3`` for the current request.
 
     Returns the GUID to serve and whether the original audio was requested.
-    A feed-token request uses the GUID it was authorized for; otherwise the
-    processed enclosure of ``<p_guid>/original`` wins when such a post exists.
+    A feed-token request uses the GUID it was authorized for. Otherwise the
+    processed enclosure of ``<p_guid>/original`` wins only when that post
+    shares a feed with ``<p_guid>`` or ``<p_guid>`` does not exist, so an
+    unrelated feed's GUID can't take over an original-audio link.
     """
     processed_guid = f"{p_guid}/original"
     token_result = getattr(g, "feed_token", None)
     authorized_guid = getattr(token_result, "resource_guid", None)
     if authorized_guid is not None:
         return authorized_guid, authorized_guid != processed_guid
-    if Post.query.filter_by(guid=processed_guid).first() is not None:
+    processed_feeds = set(_feed_ids_for_guid(processed_guid))
+    if not processed_feeds:
+        return p_guid, True
+    original_feeds = set(_feed_ids_for_guid(p_guid))
+    if not original_feeds or processed_feeds & original_feeds:
         return processed_guid, False
     return p_guid, True
 
@@ -205,14 +211,6 @@ def _resource_candidates(path: str) -> list[tuple[str | None, list[int]]]:
         except ValueError:
             return []
     return [(guid, _feed_ids_for_guid(guid)) for guid in _resolve_post_guids(path)]
-
-
-def _resolve_feed_ids(path: str) -> list[int]:
-    """Feeds holding the first resource the path names that exists."""
-    for _guid, feed_ids in _resource_candidates(path):
-        if feed_ids:
-            return feed_ids
-    return []
 
 
 def find_post_for_request(guid: str) -> Post | None:

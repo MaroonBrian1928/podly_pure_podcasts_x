@@ -10,7 +10,7 @@ import pytest
 from flask import Flask, g
 
 from app.auth.feed_tokens import (
-    _resolve_feed_ids,
+    _resource_candidates,
     _validate_token_access,
     find_post_for_request,
 )
@@ -137,6 +137,14 @@ def test_chapters_json_route_serves_podcasting_chapters(app_with_post: Flask) ->
     assert client.get("/post/missing/chapters.json").status_code == 404
 
 
+def _resolve_feed_ids(path: str) -> list[int]:
+    """Feeds holding the first resource the path names that exists."""
+    for _guid, feed_ids in _resource_candidates(path):
+        if feed_ids:
+            return feed_ids
+    return []
+
+
 def _add_post(feed_id: int, guid: str, **fields: object) -> Post:
     post = Post(
         feed_id=feed_id,
@@ -243,3 +251,18 @@ def test_shared_guid_is_not_auto_processed(
 
     assert response.status_code == 404
     jobs.start_post_processing.assert_not_called()
+
+
+def test_session_original_link_ignores_original_guid_in_another_feed(
+    app_with_post: Flask, tmp_path: Path
+) -> None:
+    from app.auth.feed_tokens import resolve_legacy_original_guid
+
+    with app_with_post.app_context():
+        _add_post(app_with_post.config["URL_FEED_ID"], "show/x")
+        _add_post(app_with_post.config["PLAIN_FEED_ID"], "show/x/original")
+        _add_post(app_with_post.config["PLAIN_FEED_ID"], "lonely/original")
+        with app_with_post.test_request_context("/post/show/x/original.mp3"):
+            assert resolve_legacy_original_guid("show/x") == ("show/x", True)
+            assert resolve_legacy_original_guid("lonely") == ("lonely/original", False)
+            assert resolve_legacy_original_guid("missing") == ("missing", True)
