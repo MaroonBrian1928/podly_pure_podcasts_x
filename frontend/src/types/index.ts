@@ -403,3 +403,68 @@ export interface TokenBackfillResult {
     error: string;
   }>;
 }
+
+export interface WrappedShow {
+  feed_id: number;
+  title: string;
+  image_url: string | null;
+  downloads: number;
+  episodes: number;
+  ad_seconds_removed: number;
+}
+
+export interface WrappedEpisode {
+  guid: string;
+  title: string;
+  feed_title: string;
+  image_url: string | null;
+  downloads: number;
+  release_date: string;
+}
+
+export interface WrappedAdHeavyShow {
+  feed_id: number;
+  title: string;
+  image_url: string | null;
+  ad_share: number;
+  ad_seconds_removed: number;
+  episodes: number;
+}
+
+export interface WrappedAdBreak {
+  guid: string;
+  title: string;
+  feed_title: string;
+  image_url: string | null;
+  seconds: number;
+  starts_at: number;
+}
+
+export interface WrappedMonth {
+  month: number;
+  episodes: number;
+  downloads: number;
+  ad_seconds_removed: number;
+}
+
+export interface WrappedSummary {
+  year: number;
+  available_years: number[];
+  scope: { kind: 'user' | 'all'; user_id: number | null; username: string | null };
+  users: { id: number; username: string }[] | null;
+  totals: {
+    episodes: number;
+    downloads: number;
+    shows: number;
+    ad_free_seconds: number;
+    ad_seconds_removed: number;
+    ad_breaks_removed: number;
+    episodes_with_cut_data: number;
+  };
+  top_shows: WrappedShow[];
+  top_episodes: WrappedEpisode[];
+  most_ad_heavy_show: WrappedAdHeavyShow | null;
+  longest_ad_break: WrappedAdBreak | null;
+  months: WrappedMonth[];
+  busiest_month: number | null;
+}

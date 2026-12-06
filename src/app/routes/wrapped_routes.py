@@ -1,0 +1,327 @@
+"""Year-in-review ("Wrapped") summary of downloaded episodes.
+
+Podly keeps one running download count per episode, with no per-user or
+per-time record, so an episode counts toward a user's Wrapped when it belongs
+to a feed they subscribe to and has been downloaded at least once. The year is
+the episode's release year.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from flask import Blueprint, current_app, g, jsonify, request
+from flask.typing import ResponseReturnValue
+
+from app.extensions import db
+from app.models import Feed, Post, User, UserFeed
+
+wrapped_bp = Blueprint("wrapped", __name__)
+
+TOP_LIMIT = 5
+AD_HEAVY_MIN_EPISODES = 3
+
+
+@dataclass(frozen=True)
+class WrappedEpisode:
+    guid: str
+    title: str
+    feed_id: int
+    feed_title: str
+    feed_image_url: str | None
+    image_url: str | None
+    release_date: datetime
+    downloads: int
+    original_seconds: float | None
+    duration_seconds: float | None
+    cut_windows: list[tuple[float, float]] | None
+
+    @property
+    def ad_seconds(self) -> float | None:
+        if self.cut_windows is None:
+            return None
+        return sum(end - start for start, end in self.cut_windows)
+
+    @property
+    def ad_free_seconds(self) -> float:
+        ad_seconds = self.ad_seconds
+        if self.original_seconds is not None and ad_seconds is not None:
+            return max(self.original_seconds - ad_seconds, 0.0)
+        return float(self.duration_seconds or 0)
+
+
+def _parse_cut_windows(raw: Any, original: Any) -> list[tuple[float, float]] | None:
+    """Windows the cutter recorded; None when the episode has no cut record."""
+    if raw is None or original is None or not isinstance(raw, list):
+        return None
+    windows: list[tuple[float, float]] = []
+    for item in raw:
+        try:
+            start, end = float(item[0]), float(item[1])
+        except TypeError, ValueError, IndexError, KeyError:
+            continue
+        if end > start:
+            windows.append((start, end))
+    return windows
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _load_episodes(feed_ids: list[int] | None) -> list[WrappedEpisode]:
+    query = (
+        db.session.query(
+            Post.guid,
+            Post.title,
+            Post.feed_id,
+            Feed.title,
+            Feed.image_url,
+            Post.image_url,
+            Post.release_date,
+            Post.download_count,
+            Post.original_duration_seconds,
+            Post.duration,
+            Post.removed_ad_windows,
+        )
+        .join(Feed, Feed.id == Post.feed_id)
+        .filter(Post.download_count >= 1, Post.release_date.isnot(None))
+    )
+    if feed_ids is not None:
+        if not feed_ids:
+            return []
+        query = query.filter(Post.feed_id.in_(feed_ids))
+
+    return [
+        WrappedEpisode(
+            guid=row[0],
+            title=row[1],
+            feed_id=row[2],
+            feed_title=row[3],
+            feed_image_url=row[4],
+            image_url=row[5],
+            release_date=_as_utc(row[6]),
+            downloads=int(row[7] or 0),
+            original_seconds=float(row[8]) if row[8] is not None else None,
+            duration_seconds=float(row[9]) if row[9] is not None else None,
+            cut_windows=_parse_cut_windows(row[10], row[8]),
+        )
+        for row in query.all()
+    ]
+
+
+def build_wrapped(episodes: list[WrappedEpisode], year: int) -> dict[str, Any]:
+    """Summarize one release year of downloaded episodes."""
+    in_year = [ep for ep in episodes if ep.release_date.year == year]
+
+    shows: dict[int, dict[str, Any]] = {}
+    months = [
+        {"month": m, "episodes": 0, "downloads": 0, "ad_seconds_removed": 0.0}
+        for m in range(1, 13)
+    ]
+    show_cut_totals: dict[int, list[float]] = defaultdict(lambda: [0.0, 0.0, 0])
+    longest_break: dict[str, Any] | None = None
+    ad_seconds_total = 0.0
+    ad_breaks_total = 0
+    episodes_with_cut_data = 0
+
+    for ep in in_year:
+        show = shows.setdefault(
+            ep.feed_id,
+            {
+                "feed_id": ep.feed_id,
+                "title": ep.feed_title,
+                "image_url": ep.feed_image_url,
+                "downloads": 0,
+                "episodes": 0,
+                "ad_seconds_removed": 0.0,
+            },
+        )
+        show["downloads"] += ep.downloads
+        show["episodes"] += 1
+
+        bucket = months[ep.release_date.month - 1]
+        bucket["episodes"] += 1
+        bucket["downloads"] += ep.downloads
+
+        ad_seconds = ep.ad_seconds
+        if ad_seconds is None or ep.cut_windows is None:
+            continue
+        episodes_with_cut_data += 1
+        ad_seconds_total += ad_seconds
+        ad_breaks_total += len(ep.cut_windows)
+        show["ad_seconds_removed"] += ad_seconds
+        bucket["ad_seconds_removed"] += ad_seconds
+        if ep.original_seconds:
+            totals = show_cut_totals[ep.feed_id]
+            totals[0] += ad_seconds
+            totals[1] += ep.original_seconds
+            totals[2] += 1
+        for start, end in ep.cut_windows:
+            if longest_break is None or end - start > longest_break["seconds"]:
+                longest_break = {
+                    "guid": ep.guid,
+                    "title": ep.title,
+                    "feed_title": ep.feed_title,
+                    "image_url": ep.image_url or ep.feed_image_url,
+                    "seconds": round(end - start, 1),
+                    "starts_at": round(start, 1),
+                }
+
+    ad_heavy: dict[str, Any] | None = None
+    for feed_id, (ad_sec, orig_sec, count) in show_cut_totals.items():
+        if count < AD_HEAVY_MIN_EPISODES or orig_sec <= 0:
+            continue
+        share = ad_sec / orig_sec
+        if ad_heavy is None or share > ad_heavy["ad_share"]:
+            show = shows[feed_id]
+            ad_heavy = {
+                "feed_id": feed_id,
+                "title": show["title"],
+                "image_url": show["image_url"],
+                "ad_share": round(share, 4),
+                "ad_seconds_removed": round(ad_sec, 1),
+                "episodes": int(count),
+            }
+
+    top_shows = sorted(
+        shows.values(), key=lambda s: (-s["downloads"], -s["episodes"], s["title"])
+    )[:TOP_LIMIT]
+    for show in top_shows:
+        show["ad_seconds_removed"] = round(show["ad_seconds_removed"], 1)
+
+    top_episodes = [
+        {
+            "guid": ep.guid,
+            "title": ep.title,
+            "feed_title": ep.feed_title,
+            "image_url": ep.image_url or ep.feed_image_url,
+            "downloads": ep.downloads,
+            "release_date": ep.release_date.isoformat(),
+        }
+        for ep in sorted(
+            in_year, key=lambda e: (-e.downloads, -e.release_date.timestamp())
+        )[:TOP_LIMIT]
+    ]
+
+    for bucket in months:
+        bucket["ad_seconds_removed"] = round(bucket["ad_seconds_removed"], 1)
+    busiest_month = max(months, key=lambda b: (b["episodes"], -b["month"]))
+
+    return {
+        "year": year,
+        "totals": {
+            "episodes": len(in_year),
+            "downloads": sum(ep.downloads for ep in in_year),
+            "shows": len(shows),
+            "ad_free_seconds": round(sum(ep.ad_free_seconds for ep in in_year), 1),
+            "ad_seconds_removed": round(ad_seconds_total, 1),
+            "ad_breaks_removed": ad_breaks_total,
+            "episodes_with_cut_data": episodes_with_cut_data,
+        },
+        "top_shows": top_shows,
+        "top_episodes": top_episodes,
+        "most_ad_heavy_show": ad_heavy,
+        "longest_ad_break": longest_break,
+        "months": months,
+        "busiest_month": busiest_month["month"] if busiest_month["episodes"] else None,
+    }
+
+
+def _subscribed_feed_ids(user_id: int) -> list[int]:
+    return [
+        row[0]
+        for row in db.session.query(UserFeed.feed_id)
+        .filter(UserFeed.user_id == user_id)
+        .all()
+    ]
+
+
+@dataclass(frozen=True)
+class _Scope:
+    feed_ids: list[int] | None
+    payload: dict[str, Any]
+    users: list[dict[str, Any]] | None
+
+
+_EVERYONE = {"kind": "all", "user_id": None, "username": None}
+
+
+def _error(message: str, status: int) -> ResponseReturnValue:
+    return jsonify({"error": message}), status
+
+
+def _resolve_scope(requested_user: str) -> _Scope | ResponseReturnValue:
+    """Whose feeds to summarize: everyone when auth is off, else the viewer,
+    or for admins any user (by id) or everyone (``all``)."""
+    settings = current_app.config.get("AUTH_SETTINGS")
+    if not (settings and settings.require_auth):
+        return _Scope(feed_ids=None, payload=_EVERYONE, users=None)
+
+    current = getattr(g, "current_user", None)
+    viewer = db.session.get(User, current.id) if current is not None else None
+    if viewer is None:
+        return _error("Authentication required.", 401)
+
+    is_admin = viewer.role == "admin"
+    users = (
+        [
+            {"id": u.id, "username": u.username}
+            for u in User.query.order_by(User.username).all()
+        ]
+        if is_admin
+        else None
+    )
+
+    if requested_user == "all":
+        if not is_admin:
+            return _error("Only admins can view everyone.", 403)
+        return _Scope(feed_ids=None, payload=_EVERYONE, users=users)
+
+    target: User | None = viewer
+    if requested_user:
+        try:
+            target_id = int(requested_user)
+        except ValueError:
+            return _error("Invalid user.", 400)
+        if target_id != viewer.id:
+            if not is_admin:
+                return _error("Only admins can view other users.", 403)
+            target = db.session.get(User, target_id)
+            if target is None:
+                return _error("User not found.", 404)
+
+    assert target is not None
+    return _Scope(
+        feed_ids=_subscribed_feed_ids(target.id),
+        payload={"kind": "user", "user_id": target.id, "username": target.username},
+        users=users,
+    )
+
+
+@wrapped_bp.route("/api/wrapped", methods=["GET"])
+def api_wrapped() -> ResponseReturnValue:
+    scope = _resolve_scope(request.args.get("user", default="", type=str).strip())
+    if not isinstance(scope, _Scope):
+        return scope
+
+    episodes = _load_episodes(scope.feed_ids)
+    available_years = sorted({ep.release_date.year for ep in episodes}, reverse=True)
+
+    year = request.args.get("year", type=int)
+    if year is None:
+        current_year = datetime.now(UTC).year
+        year = (
+            available_years[0]
+            if available_years and current_year not in available_years
+            else current_year
+        )
+
+    payload = build_wrapped(episodes, year)
+    payload["available_years"] = available_years
+    payload["scope"] = scope.payload
+    payload["users"] = scope.users
+    return jsonify(payload)
