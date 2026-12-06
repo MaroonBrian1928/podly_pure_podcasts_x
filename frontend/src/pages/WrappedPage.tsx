@@ -224,12 +224,12 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
       hue: 'red',
       body: (
         <>
-          <Kicker>Top sponsors cut</Kicker>
+          <Kicker>Top sponsors</Kicker>
           <div data-wrapped-item className="mt-4 text-5xl sm:text-6xl font-bold tracking-tight text-red-600 text-balance">
             {topSponsor.name}
           </div>
           <p data-wrapped-item className="mt-3 text-base sm:text-lg font-medium text-red-800 text-balance">
-            had ads in {plural(topSponsor.episodes, 'episode')} you downloaded, flagged and cut by Podly.
+            had ads in {plural(topSponsor.episodes, 'episode')} you downloaded.
           </p>
           {otherSponsors.length > 0 && (
             <ol className="mt-6 w-full max-w-sm space-y-2 text-left">
@@ -243,7 +243,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
             </ol>
           )}
           <p data-wrapped-item className="mt-5 text-xs text-gray-600">
-            Matched by the web addresses read out in the ads.
+            Matched by the web addresses read out in what Podly flagged as ads.
           </p>
         </>
       ),

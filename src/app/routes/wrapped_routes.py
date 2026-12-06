@@ -54,6 +54,17 @@ class WrappedEpisode:
         return sum(end - start for start, end in self.cut_windows)
 
     @property
+    def source_seconds(self) -> float | None:
+        """Pre-cut length. Chapter-based cuts leave no recorded original, so
+        it is rebuilt from the processed runtime plus the removed time."""
+        if self.original_seconds is not None:
+            return self.original_seconds
+        ad_seconds = self.ad_seconds
+        if self.duration_seconds is None or ad_seconds is None:
+            return None
+        return self.duration_seconds + ad_seconds
+
+    @property
     def ad_free_seconds(self) -> float:
         ad_seconds = self.ad_seconds
         if self.original_seconds is not None and ad_seconds is not None:
@@ -106,8 +117,31 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _load_episodes(feed_ids: list[int] | None) -> list[WrappedEpisode]:
-    query = (
+def _downloaded(query: Any, feed_ids: list[int] | None, year: int | None) -> Any:
+    """Restrict a Post query to downloaded episodes in scope (and year)."""
+    query = query.filter(Post.download_count >= 1, Post.release_date.isnot(None))
+    if feed_ids is not None:
+        query = query.filter(Post.feed_id.in_(feed_ids))
+    if year is not None:
+        # release_date is stored as naive UTC
+        query = query.filter(
+            Post.release_date >= datetime(year, 1, 1),
+            Post.release_date < datetime(year + 1, 1, 1),
+        )
+    return query
+
+
+def _available_years(feed_ids: list[int] | None) -> list[int]:
+    if feed_ids == []:
+        return []
+    rows = _downloaded(db.session.query(Post.release_date), feed_ids, None).all()
+    return sorted({_as_utc(row[0]).year for row in rows}, reverse=True)
+
+
+def _load_episodes(feed_ids: list[int] | None, year: int) -> list[WrappedEpisode]:
+    if feed_ids == []:
+        return []
+    query = _downloaded(
         db.session.query(
             Post.id,
             Post.guid,
@@ -123,14 +157,10 @@ def _load_episodes(feed_ids: list[int] | None) -> list[WrappedEpisode]:
             Post.removed_ad_windows,
             Post.bleep_windows,
             Post.chapter_data,
-        )
-        .join(Feed, Feed.id == Post.feed_id)
-        .filter(Post.download_count >= 1, Post.release_date.isnot(None))
+        ).join(Feed, Feed.id == Post.feed_id),
+        feed_ids,
+        year,
     )
-    if feed_ids is not None:
-        if not feed_ids:
-            return []
-        query = query.filter(Post.feed_id.in_(feed_ids))
 
     episodes = []
     for row in query.all():
@@ -161,38 +191,32 @@ def _episode_from_row(
     )
 
 
-_ID_CHUNK = 900
-
-
-def _load_ad_lines(episodes: list[WrappedEpisode]) -> list[AdLine]:
+def _load_ad_lines(
+    feed_ids: list[int] | None, year: int, episodes: list[WrappedEpisode]
+) -> list[AdLine]:
     """Transcript lines labelled as ads in the given episodes."""
     feed_of = {ep.post_id: ep.feed_id for ep in episodes}
     if not feed_of:
         return []
-    # ``post_id + 0`` keeps SQLite from switching to the post_id index, which
-    # would scan every transcript line of the selected episodes; driving from
-    # the far fewer ad labels is faster at any scope. A line labelled twice
-    # comes back twice, which no per-episode count notices, so no DISTINCT.
-    post_ids = list(feed_of)
-    lines: list[AdLine] = []
-    for i in range(0, len(post_ids), _ID_CHUNK):
-        rows = (
-            db.session.query(TranscriptSegment.post_id, TranscriptSegment.text)
-            .join(
-                Identification,
-                Identification.transcript_segment_id == TranscriptSegment.id,
-            )
-            .filter(
-                Identification.label == "ad",
-                (TranscriptSegment.post_id + 0).in_(post_ids[i : i + _ID_CHUNK]),
-            )
-            .all()
+    # One pass driven from the ad labels, which are far fewer than the
+    # episodes' transcript lines. ``post_id + 0`` stops SQLite from instead
+    # walking every line of each selected post through the post_id index. A
+    # line labelled twice comes back twice, which no per-episode count
+    # notices, so no DISTINCT.
+    query = (
+        db.session.query(TranscriptSegment.post_id, TranscriptSegment.text)
+        .join(
+            Identification,
+            Identification.transcript_segment_id == TranscriptSegment.id,
         )
-        lines.extend(
-            AdLine(post_id=post_id, feed_id=feed_of[post_id], text=text)
-            for post_id, text in rows
-        )
-    return lines
+        .join(Post, Post.id == TranscriptSegment.post_id + 0)
+        .filter(Identification.label == "ad")
+    )
+    return [
+        AdLine(post_id=post_id, feed_id=feed_of[post_id], text=text)
+        for post_id, text in _downloaded(query, feed_ids, year).all()
+        if post_id in feed_of
+    ]
 
 
 def _load_feed_identities(feed_ids: set[int]) -> dict[int, set[str]]:
@@ -298,10 +322,11 @@ def build_wrapped(
         ad_breaks_total += len(ep.cut_windows)
         show["ad_seconds_removed"] += ad_seconds
         bucket["ad_seconds_removed"] += ad_seconds
-        if ep.original_seconds:
+        source_seconds = ep.source_seconds
+        if source_seconds:
             totals = show_cut_totals[ep.feed_id]
             totals[0] += ad_seconds
-            totals[1] += ep.original_seconds
+            totals[1] += source_seconds
             totals[2] += 1
         for start, end in ep.cut_windows:
             if end - start > longest_seconds:
@@ -385,12 +410,16 @@ def build_wrapped(
 
 
 def _subscribed_feed_ids(user_id: int) -> list[int]:
-    return [
+    feed_ids = {
         row[0]
         for row in db.session.query(UserFeed.feed_id)
         .filter(UserFeed.user_id == user_id)
         .all()
-    ]
+    }
+    # Matches the feed list, which treats feed 1 as every user's membership.
+    if db.session.get(Feed, 1) is not None:
+        feed_ids.add(1)
+    return sorted(feed_ids)
 
 
 @dataclass(frozen=True)
@@ -461,8 +490,7 @@ def api_wrapped() -> ResponseReturnValue:
     if not isinstance(scope, _Scope):
         return scope
 
-    episodes = _load_episodes(scope.feed_ids)
-    available_years = sorted({ep.release_date.year for ep in episodes}, reverse=True)
+    available_years = _available_years(scope.feed_ids)
 
     year = request.args.get("year", type=int)
     if year is None:
@@ -473,11 +501,11 @@ def api_wrapped() -> ResponseReturnValue:
             else current_year
         )
 
-    in_year = [ep for ep in episodes if ep.release_date.year == year]
+    in_year = _load_episodes(scope.feed_ids, year)
     payload = build_wrapped(
         in_year,
         year,
-        ad_lines=_load_ad_lines(in_year),
+        ad_lines=_load_ad_lines(scope.feed_ids, year, in_year),
         identities=_load_feed_identities({ep.feed_id for ep in in_year}),
     )
     payload["available_years"] = available_years

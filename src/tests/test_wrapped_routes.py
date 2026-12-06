@@ -35,6 +35,10 @@ def _post(feed: Feed, guid: str, **kwargs: Any) -> Post:
 @pytest.fixture
 def seeded(app: Any) -> dict[str, Any]:
     app.register_blueprint(wrapped_bp)
+    # Feed 1 is every user's implicit membership; keep it empty here.
+    starter = Feed(title="Starter", rss_url="https://example.com/starter.xml")
+    db.session.add(starter)
+    db.session.flush()
     alpha = Feed(title="Alpha", rss_url="https://example.com/a.xml")
     beta = Feed(title="Beta", rss_url="https://example.com/b.xml")
     admin = User(username="admin", password_hash="x", role="admin")
@@ -76,7 +80,13 @@ def seeded(app: Any) -> dict[str, Any]:
         ]
     )
     db.session.commit()
-    return {"admin": admin, "listener": listener, "alpha": alpha, "beta": beta}
+    return {
+        "admin": admin,
+        "listener": listener,
+        "alpha": alpha,
+        "beta": beta,
+        "starter": starter,
+    }
 
 
 def _login(app: Any, user: User | None) -> None:
@@ -318,3 +328,39 @@ def test_longest_break_compares_unrounded_lengths() -> None:
     )
 
     assert data["longest_ad_break"]["guid"] == "first"
+
+
+def test_feed_one_counts_for_every_user(app: Any, seeded: dict[str, Any]) -> None:
+    starter = seeded["starter"]
+    assert starter.id == 1
+    db.session.add(_post(starter, "starter-ep", download_count=4))
+    db.session.commit()
+    _login(app, seeded["listener"])
+
+    data = app.test_client().get("/api/wrapped?year=2026").get_json()
+
+    assert {s["title"] for s in data["top_shows"]} == {"Beta", "Starter"}
+
+
+def test_ad_heavy_uses_rebuilt_length_for_chapter_cuts() -> None:
+    episodes = [
+        WrappedEpisode(
+            post_id=i,
+            guid=f"c{i}",
+            title=f"c{i}",
+            feed_id=1,
+            feed_title="Chapters",
+            feed_image_url=None,
+            image_url=None,
+            release_date=datetime(2026, 5, 1, tzinfo=UTC),
+            downloads=1,
+            original_seconds=None,
+            duration_seconds=900.0,
+            cut_windows=[(0.0, 100.0)],
+        )
+        for i in range(3)
+    ]
+
+    data = build_wrapped(episodes, 2026)
+
+    assert data["most_ad_heavy_show"]["ad_share"] == 0.1
