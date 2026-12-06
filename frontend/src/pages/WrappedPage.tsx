@@ -7,7 +7,7 @@ import { useDelayedFlag } from '../hooks/useDelayedFlag';
 import FadeImage from '../components/FadeImage';
 import type { WrappedSummary } from '../types';
 
-type Hue = 'sky' | 'green' | 'red' | 'amber';
+type Hue = 'sky' | 'green' | 'red' | 'amber' | 'indigo';
 
 // Full class strings so Tailwind's scanner keeps them; matches the Stats key-metric tiles.
 const HUE_SLIDE: Record<Hue, { card: string; number: string; label: string }> = {
@@ -25,6 +25,11 @@ const HUE_SLIDE: Record<Hue, { card: string; number: string; label: string }> = 
     card: 'bg-gradient-to-br from-red-50 to-red-100 dark:border-[rgb(153_27_27/0.7)] dark:from-red-950 dark:to-slate-900',
     number: 'text-red-600',
     label: 'text-red-800',
+  },
+  indigo: {
+    card: 'bg-gradient-to-br from-indigo-50 to-indigo-100 dark:border-indigo-800/70 dark:from-indigo-950 dark:to-slate-900',
+    number: 'text-indigo-600 dark:text-indigo-200',
+    label: 'text-indigo-800 dark:text-indigo-100',
   },
   amber: {
     card: 'bg-gradient-to-br from-amber-50 to-amber-100 dark:border-[rgb(146_64_14/0.7)] dark:from-amber-950 dark:to-slate-900',
@@ -53,6 +58,33 @@ function formatClock(seconds: number): string {
   const s = total % 60;
   if (h) return h + 'h ' + m + 'm';
   return m ? m + 'm ' + s + 's' : s + 's';
+}
+
+function formatSpan(seconds: number): string {
+  const hours = seconds / 3600;
+  if (hours < 1) return plural(Math.max(Math.round(seconds / 60), 1), 'minute');
+  if (hours < 48) return plural(Math.round(hours), 'hour');
+  return plural(Math.round(hours / 24), 'day');
+}
+
+const formatUsd = (amount: number) =>
+  amount.toLocaleString(undefined, { style: 'currency', currency: 'USD' });
+
+// Monday-first weekday names in the viewer's locale.
+const weekdayName = (day: number, style: 'long' | 'short' = 'long') =>
+  new Date(Date.UTC(2024, 0, 1 + day)).toLocaleString(undefined, { weekday: style, timeZone: 'UTC' });
+
+const hourLabel = (hour: number) =>
+  new Date(Date.UTC(2024, 0, 1, hour)).toLocaleString(undefined, { hour: 'numeric', timeZone: 'UTC' });
+
+/** Shifts UTC hour-of-week counts into the viewer's current time zone. */
+function localReleaseHours(utc: number[]): number[] {
+  const shift = Math.round(-new Date().getTimezoneOffset() / 60);
+  const local = new Array<number>(utc.length).fill(0);
+  utc.forEach((count, i) => {
+    local[(((i + shift) % utc.length) + utc.length) % utc.length] += count;
+  });
+  return local;
 }
 
 const plural = (n: number, word: string) => n.toLocaleString() + ' ' + word + (n === 1 ? '' : 's');
@@ -217,6 +249,28 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
     });
   }
 
+  if (data.marathon_episode) {
+    const ep = data.marathon_episode;
+    const d = splitDuration(ep.seconds);
+    slides.push({
+      key: 'marathon',
+      hue: 'green',
+      body: (
+        <>
+          <Kicker>Marathon episode</Kicker>
+          <div data-wrapped-item className="mt-4">
+            <Artwork src={ep.image_url} size="lg" />
+          </div>
+          <div className="mt-4" />
+          <BigStat hue="green" value={d.value} unit={d.unit}>
+            in one sitting: <span className="font-semibold">{ep.title}</span>
+          </BigStat>
+          <p data-wrapped-item className="mt-3 text-sm text-gray-600">{ep.feed_title}</p>
+        </>
+      ),
+    });
+  }
+
   const [topSponsor, ...otherSponsors] = data.sponsors;
   if (topSponsor) {
     slides.push({
@@ -364,7 +418,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
             {data.months.map((m) => (
               <div key={m.month} className="flex h-full flex-1 flex-col items-center justify-end gap-1">
                 <div
-                  className={'w-full rounded-sm ' + (m.month === data.busiest_month ? 'bg-sky-600' : 'bg-sky-300 dark:bg-sky-700')}
+                  className={'w-full rounded-sm ' + (m.month === data.busiest_month ? 'bg-sky-500' : 'bg-sky-500/35')}
                   style={{ height: Math.max((m.episodes / peak) * 100, m.episodes ? 4 : 0) + '%' }}
                   title={monthName(m.month) + ': ' + plural(m.episodes, 'episode')}
                 />
@@ -372,6 +426,112 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
               </div>
             ))}
           </div>
+        </>
+      ),
+    });
+  }
+
+  const localHours = localReleaseHours(data.release_hours_utc);
+  if (localHours.some((count) => count > 0)) {
+    const byDay = [0, 1, 2, 3, 4, 5, 6].map((day) =>
+      localHours.slice(day * 24, day * 24 + 24).reduce((sum, n) => sum + n, 0)
+    );
+    const byHour = Array.from({ length: 24 }, (_, hour) =>
+      byDay.reduce((sum, _n, day) => sum + localHours[day * 24 + hour], 0)
+    );
+    const topDay = byDay.indexOf(Math.max(...byDay));
+    const topHour = byHour.indexOf(Math.max(...byHour));
+    const dayPeak = Math.max(...byDay, 1);
+    slides.push({
+      key: 'drop-day',
+      hue: 'sky',
+      body: (
+        <>
+          <Kicker>Drop day</Kicker>
+          <div data-wrapped-item className="mt-4 text-5xl sm:text-6xl font-bold tracking-tight text-sky-600">
+            {weekdayName(topDay)}
+          </div>
+          <p data-wrapped-item className="mt-3 text-base font-medium text-sky-800 text-balance">
+            is when your episodes land most, usually around {hourLabel(topHour)}.
+          </p>
+          <div
+            data-wrapped-item
+            className="mt-6 flex h-28 w-full max-w-xs items-end gap-2"
+            role="img"
+            aria-label={'Episode releases by weekday, peaking on ' + weekdayName(topDay)}
+          >
+            {byDay.map((count, day) => (
+              <div key={day} className="flex h-full flex-1 flex-col items-center justify-end gap-1">
+                <div
+                  className={'w-full rounded-sm ' + (day === topDay ? 'bg-sky-500' : 'bg-sky-500/35')}
+                  style={{ height: Math.max((count / dayPeak) * 100, count ? 4 : 0) + '%' }}
+                  title={weekdayName(day) + ': ' + plural(count, 'episode')}
+                />
+                <span className="text-[10px] text-sky-800" aria-hidden="true">{weekdayName(day, 'short')}</span>
+              </div>
+            ))}
+          </div>
+          <p data-wrapped-item className="mt-4 text-xs text-gray-600">Release times shown in your time zone.</p>
+        </>
+      ),
+    });
+  }
+
+  if (data.clockwork) {
+    const { steadiest, most_erratic: erratic } = data.clockwork;
+    slides.push({
+      key: 'clockwork',
+      hue: null,
+      body: (
+        <>
+          <Kicker>Like clockwork</Kicker>
+          <div data-wrapped-item className="mt-4 flex flex-col items-center gap-3">
+            <Artwork src={steadiest.image_url} size="lg" />
+            <div className="text-2xl font-semibold text-gray-900 text-balance">{steadiest.title}</div>
+            <p className="text-sm text-gray-600 text-balance">
+              A new episode every {formatSpan(steadiest.typical_gap_seconds)}, usually within{' '}
+              {formatSpan(steadiest.typical_deviation_seconds)} of schedule.
+            </p>
+          </div>
+          {erratic && (
+            <div data-wrapped-item className="mt-6 flex w-full max-w-sm items-center gap-3 border-t border-gray-200 pt-4 text-left">
+              <Artwork src={erratic.image_url} size="sm" />
+              <p className="min-w-0 text-sm text-gray-600">
+                Least predictable: <span className="font-medium text-gray-900">{erratic.title}</span>, usually every{' '}
+                {formatSpan(erratic.typical_gap_seconds)} but off by {formatSpan(erratic.typical_deviation_seconds)} on average.
+              </p>
+            </div>
+          )}
+        </>
+      ),
+    });
+  }
+
+  if (data.behind_the_scenes) {
+    const bts = data.behind_the_scenes;
+    const d = splitDuration(bts.processing_seconds);
+    const adHours = totals.ad_seconds_removed / 3600;
+    slides.push({
+      key: 'behind-the-scenes',
+      hue: 'indigo',
+      body: (
+        <>
+          <Kicker>Behind the scenes</Kicker>
+          <div className="mt-4" />
+          <BigStat hue="indigo" value={d.value} unit={d.unit}>
+            of processing across {plural(bts.jobs, 'job')} to clean up your year.
+          </BigStat>
+          {bts.cost_usd != null && (
+            <p data-wrapped-item className="mt-4 text-sm text-indigo-800 dark:text-indigo-100 text-balance">
+              {formatUsd(bts.cost_usd)} in model costs
+              {adHours >= 1 && <>, about {formatUsd(bts.cost_usd / adHours)} per hour of ads cut</>}.
+            </p>
+          )}
+          {bts.cost_usd != null && bts.model_calls != null && bts.priced_calls != null && bts.priced_calls < bts.model_calls && (
+            <p data-wrapped-item className="mt-2 text-xs text-gray-600">
+              From the {bts.priced_calls.toLocaleString()} of {bts.model_calls.toLocaleString()} model calls with a recorded cost.
+            </p>
+          )}
         </>
       ),
     });

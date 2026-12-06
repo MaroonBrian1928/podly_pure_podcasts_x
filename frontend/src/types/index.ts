@@ -468,6 +468,23 @@ export interface WrappedSummary {
   months: WrappedMonth[];
   busiest_month: number | null;
   sponsors: WrappedSponsor[];
+  marathon_episode: {
+    guid: string;
+    title: string;
+    feed_title: string;
+    image_url: string | null;
+    seconds: number;
+  } | null;
+  /** Releases per UTC hour of the week, index weekday * 24 + hour, Monday first. */
+  release_hours_utc: number[];
+  clockwork: { steadiest: WrappedClockworkShow; most_erratic: WrappedClockworkShow | null } | null;
+  behind_the_scenes: {
+    jobs: number;
+    processing_seconds: number;
+    cost_usd: number | null;
+    model_calls: number | null;
+    priced_calls: number | null;
+  } | null;
   most_repeated_ad: { text: string; episodes: number; shows: number } | null;
   swear_jar: {
     bleeps: number;
@@ -481,6 +498,15 @@ export interface WrappedSummary {
       bleeps_per_hour: number | null;
     };
   } | null;
+}
+
+export interface WrappedClockworkShow {
+  feed_id: number;
+  title: string;
+  image_url: string | null;
+  releases: number;
+  typical_gap_seconds: number;
+  typical_deviation_seconds: number;
 }
 
 export interface WrappedSponsor {

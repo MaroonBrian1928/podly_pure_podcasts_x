@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,6 +12,7 @@ from app.models import (
     Identification,
     ModelCall,
     Post,
+    ProcessingJob,
     TranscriptSegment,
     User,
     UserFeed,
@@ -391,3 +392,79 @@ def test_wrapped_rejects_years_out_of_range(
     app: Any, seeded: dict[str, Any], year: str
 ) -> None:
     assert app.test_client().get(f"/api/wrapped?year={year}").status_code == 400
+
+
+def _job(guid: str, minutes: float, status: str = "completed") -> ProcessingJob:
+    started = datetime(2026, 3, 1, 12, 0)
+    return ProcessingJob(
+        post_guid=guid,
+        status=status,
+        started_at=started,
+        completed_at=started + timedelta(minutes=minutes),
+    )
+
+
+def test_behind_the_scenes_counts_jobs_and_shows_cost_to_admins(
+    app: Any, seeded: dict[str, Any]
+) -> None:
+    posts = {p.guid: p for p in Post.query.all()}
+    db.session.add_all(
+        [
+            _job("a1", 10),
+            _job("a1", 5),
+            _job("b1", 20),
+            _job("b1", 99, status="failed"),
+            _job("old", 30),
+            # a second episode shares this GUID, so its jobs are ambiguous
+            _job("a3", 40),
+            _post(seeded["beta"], "a3", release_date=datetime(2024, 1, 1, tzinfo=UTC)),
+        ]
+    )
+    for guid, cost in (("a1", 0.25), ("b1", None)):
+        db.session.add(
+            ModelCall(
+                post_id=posts[guid].id,
+                model_name="m",
+                first_segment_sequence_num=0,
+                last_segment_sequence_num=1,
+                prompt="p",
+                status="success",
+                estimated_cost_usd=cost,
+            )
+        )
+    db.session.commit()
+
+    _login(app, seeded["admin"])
+    admin_view = app.test_client().get("/api/wrapped?year=2026").get_json()
+    bts = admin_view["behind_the_scenes"]
+    assert bts["jobs"] == 3
+    assert bts["processing_seconds"] == 35 * 60
+    assert bts["cost_usd"] == 0.25
+    assert (bts["model_calls"], bts["priced_calls"]) == (2, 1)
+
+
+def test_behind_the_scenes_hides_cost_from_regular_users(
+    app: Any, seeded: dict[str, Any]
+) -> None:
+    db.session.add(_job("b1", 20))
+    db.session.commit()
+    _login(app, seeded["listener"])
+
+    bts = (
+        app.test_client().get("/api/wrapped?year=2026").get_json()["behind_the_scenes"]
+    )
+
+    assert bts["jobs"] == 1
+    assert bts["cost_usd"] is None
+    assert bts["model_calls"] is None
+
+
+def test_marathon_and_release_timing(app: Any, seeded: dict[str, Any]) -> None:
+    data = app.test_client().get("/api/wrapped?year=2026").get_json()
+
+    # b1 has no cut record, so its 1800 s feed duration is the longest
+    assert data["marathon_episode"]["guid"] == "b1"
+    assert data["marathon_episode"]["seconds"] == 1800
+    assert sum(data["release_hours_utc"]) == 4
+    # Alpha has 3 releases in 2026, below the clockwork minimum
+    assert data["clockwork"] is None

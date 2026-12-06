@@ -18,13 +18,23 @@ from flask import Blueprint, current_app, g, jsonify, request
 from flask.typing import ResponseReturnValue
 
 from app.extensions import db
-from app.models import Feed, Identification, Post, TranscriptSegment, User, UserFeed
+from app.models import (
+    Feed,
+    Identification,
+    ModelCall,
+    Post,
+    ProcessingJob,
+    TranscriptSegment,
+    User,
+    UserFeed,
+)
 from app.routes.post_stats_utils import (
     _subtract_removed_windows,
     merge_time_windows,
     parse_time_windows,
 )
 from app.wrapped_ads import AdLine, feed_identity, most_repeated_ad, top_sponsors
+from app.wrapped_rhythm import clockwork, release_hours
 
 wrapped_bp = Blueprint("wrapped", __name__)
 
@@ -225,6 +235,109 @@ def _load_ad_lines(
     ]
 
 
+_ID_CHUNK = 900
+
+
+def _chunks(values: list[Any]) -> Any:
+    for i in range(0, len(values), _ID_CHUNK):
+        yield values[i : i + _ID_CHUNK]
+
+
+def _load_year_releases(feed_ids: set[int], year: int) -> list[tuple[int, datetime]]:
+    """Every release in the year for these shows, downloaded or not."""
+    if not feed_ids:
+        return []
+    rows = (
+        db.session.query(Post.feed_id, Post.release_date)
+        .filter(
+            Post.feed_id.in_(feed_ids),
+            Post.release_date >= datetime(year, 1, 1),
+            Post.release_date < datetime(year + 1, 1, 1),
+        )
+        .all()
+    )
+    return [(feed_id, _as_utc(released)) for feed_id, released in rows]
+
+
+def _behind_the_scenes(
+    in_year: list[WrappedEpisode], include_cost: bool
+) -> dict[str, Any] | None:
+    """Processing jobs and model spend behind this year's episodes."""
+    if not in_year:
+        return None
+    guids = list({ep.guid for ep in in_year})
+    # Jobs reference episodes by GUID, which can repeat across feeds; skip
+    # GUIDs shared with any other episode rather than misattribute their jobs.
+    shared: set[str] = set()
+    for chunk in _chunks(guids):
+        shared.update(
+            row[0]
+            for row in db.session.query(Post.guid)
+            .filter(Post.guid.in_(chunk))
+            .group_by(Post.guid)
+            .having(db.func.count(Post.id) > 1)
+            .all()
+        )
+    jobs = 0
+    seconds = 0.0
+    for chunk in _chunks([guid for guid in guids if guid not in shared]):
+        for started, completed in (
+            db.session.query(ProcessingJob.started_at, ProcessingJob.completed_at)
+            .filter(
+                ProcessingJob.post_guid.in_(chunk),
+                ProcessingJob.status == "completed",
+                ProcessingJob.started_at.isnot(None),
+                ProcessingJob.completed_at.isnot(None),
+            )
+            .all()
+        ):
+            jobs += 1
+            seconds += max((completed - started).total_seconds(), 0.0)
+
+    result: dict[str, Any] = {
+        "jobs": jobs,
+        "processing_seconds": round(seconds),
+        "cost_usd": None,
+        "model_calls": None,
+        "priced_calls": None,
+    }
+    calls = 0
+    if include_cost:
+        cost = 0.0
+        priced = 0
+        for chunk in _chunks([ep.post_id for ep in in_year]):
+            total, count, count_priced = (
+                db.session.query(
+                    db.func.coalesce(db.func.sum(ModelCall.estimated_cost_usd), 0.0),
+                    db.func.count(ModelCall.id),
+                    db.func.count(ModelCall.estimated_cost_usd),
+                )
+                .filter(ModelCall.post_id.in_(chunk))
+                .one()
+            )
+            cost += float(total)
+            calls += int(count)
+            priced += int(count_priced)
+        result.update(cost_usd=round(cost, 2), model_calls=calls, priced_calls=priced)
+    if not jobs and not calls:
+        return None
+    return result
+
+
+def _marathon(in_year: list[WrappedEpisode]) -> dict[str, Any] | None:
+    timed = [(ep.source_seconds or ep.duration_seconds or 0.0, ep) for ep in in_year]
+    seconds, ep = max(timed, key=lambda item: item[0], default=(0.0, None))
+    if ep is None or seconds <= 0:
+        return None
+    return {
+        "guid": ep.guid,
+        "title": ep.title,
+        "feed_title": ep.feed_title,
+        "image_url": ep.image_url or ep.feed_image_url,
+        "seconds": round(seconds),
+    }
+
+
 def _load_feed_identities(feed_ids: set[int]) -> dict[int, set[str]]:
     if not feed_ids:
         return {}
@@ -281,6 +394,7 @@ def build_wrapped(
     year: int,
     ad_lines: list[AdLine] | None = None,
     identities: dict[int, set[str]] | None = None,
+    year_releases: list[tuple[int, datetime]] | None = None,
 ) -> dict[str, Any]:
     """Summarize one release year of downloaded episodes.
 
@@ -412,6 +526,19 @@ def build_wrapped(
         ),
         "most_repeated_ad": most_repeated_ad(ad_lines),
         "swear_jar": _swear_jar(in_year),
+        "marathon_episode": _marathon(in_year),
+        "release_hours_utc": release_hours([ep.release_date for ep in in_year]),
+        "clockwork": clockwork(
+            year_releases or [],
+            {
+                feed_id: {
+                    "feed_id": feed_id,
+                    "title": show["title"],
+                    "image_url": show["image_url"],
+                }
+                for feed_id, show in shows.items()
+            },
+        ),
     }
 
 
@@ -433,6 +560,8 @@ class _Scope:
     feed_ids: list[int] | None
     payload: dict[str, Any]
     users: list[dict[str, Any]] | None
+    # Spend is admin information, like the cost dashboard.
+    show_cost: bool = False
 
 
 _EVERYONE = {"kind": "all", "user_id": None, "username": None}
@@ -447,7 +576,7 @@ def _resolve_scope(requested_user: str) -> _Scope | ResponseReturnValue:
     or for admins any user (by id) or everyone (``all``)."""
     settings = current_app.config.get("AUTH_SETTINGS")
     if not (settings and settings.require_auth):
-        return _Scope(feed_ids=None, payload=_EVERYONE, users=None)
+        return _Scope(feed_ids=None, payload=_EVERYONE, users=None, show_cost=True)
 
     current = getattr(g, "current_user", None)
     viewer = db.session.get(User, current.id) if current is not None else None
@@ -467,7 +596,7 @@ def _resolve_scope(requested_user: str) -> _Scope | ResponseReturnValue:
     if requested_user == "all":
         if not is_admin:
             return _error("Only admins can view everyone.", 403)
-        return _Scope(feed_ids=None, payload=_EVERYONE, users=users)
+        return _Scope(feed_ids=None, payload=_EVERYONE, users=users, show_cost=True)
 
     target: User | None = viewer
     if requested_user:
@@ -487,6 +616,7 @@ def _resolve_scope(requested_user: str) -> _Scope | ResponseReturnValue:
         feed_ids=_subscribed_feed_ids(target.id),
         payload={"kind": "user", "user_id": target.id, "username": target.username},
         users=users,
+        show_cost=is_admin,
     )
 
 
@@ -515,7 +645,9 @@ def api_wrapped() -> ResponseReturnValue:
         year,
         ad_lines=_load_ad_lines(scope.feed_ids, year, in_year),
         identities=_load_feed_identities({ep.feed_id for ep in in_year}),
+        year_releases=_load_year_releases({ep.feed_id for ep in in_year}, year),
     )
+    payload["behind_the_scenes"] = _behind_the_scenes(in_year, scope.show_cost)
     payload["available_years"] = available_years
     payload["scope"] = scope.payload
     payload["users"] = scope.users
