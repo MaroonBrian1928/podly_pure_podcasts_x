@@ -15,7 +15,7 @@ from sqlalchemy import case, func
 from sqlalchemy.orm import object_session
 
 from app.extensions import db
-from app.models import ModelCall, Post, ProcessingJob, TranscriptSegment
+from app.models import AudioSegment, ModelCall, Post, ProcessingJob, TranscriptSegment
 from app.runtime_config import config as runtime_config
 from app.writer.client import writer_client
 from podcast_processor.ad_classifier import AdClassifier
@@ -56,9 +56,11 @@ from podcast_processor.prompt import (
     DEFAULT_USER_PROMPT_TEMPLATE_PATH,
 )
 from podcast_processor.transcription_manager import TranscriptionManager
+from shared.audio_segment_utils import extract_audio_windows
 from shared.config import Config
 from shared.processing_paths import (
     ProcessingPaths,
+    adopts_unrecorded_processed_audio,
     find_existing_processed_audio_path,
     get_job_unprocessed_path,
     get_srv_root,
@@ -327,7 +329,11 @@ class PodcastProcessor:
             )
 
             try:
-                if os.path.exists(processed_audio_path):
+                if os.path.exists(
+                    processed_audio_path
+                ) and adopts_unrecorded_processed_audio(
+                    getattr(post.feed, "ad_detection_strategy", None)
+                ):
                     self.logger.info(f"Audio already processed: {post}")
                     # Update the database with the processed audio path
                     self._remove_unprocessed_audio(post)
@@ -766,6 +772,7 @@ class PodcastProcessor:
             )
 
         ina_executor, ina_future = self._start_optional_ina_analysis(post)
+        self._pending_ina = (ina_executor, ina_future)
         try:
             if ad_detection_strategy == "chapter":
                 self._perform_chapter_based_processing(
@@ -801,6 +808,7 @@ class PodcastProcessor:
                     enable_profanity_bleeping,
                 )
         finally:
+            self._pending_ina = None
             self._await_optional_ina_analysis(ina_executor, ina_future)
 
     def _resolve_llm_chapter_fallback_tagging_enabled(
@@ -1343,6 +1351,9 @@ class PodcastProcessor:
         post_description = post.description
 
         # Step 3: Classify ad segments
+        self._ensure_transcript_covers_audio(
+            post, transcript_segments, unprocessed_audio_path
+        )
         self._classify_ad_segments(post, job, transcript_segments)
         self._raise_if_cancelled(job, 3, cancel_callback)
 
@@ -1424,11 +1435,9 @@ class PodcastProcessor:
             for start_ms, end_ms in effective_removed_ms
         ]
 
-        # Zero-ads guard: the LLM strategy occasionally yields zero ad
-        # windows because the model returned malformed JSON for a batch
-        # (parse error swallowed in ad_classifier) rather than because the
-        # episode is genuinely ad-free. Record the count + parse-error flag
-        # so the UI can badge the run, and optionally requeue once.
+        # Zero-ads guard: record the run's ad-window count so the UI can
+        # badge a zero-ad run for review. Unparseable classifications fail the
+        # job in ad_classifier before this point.
         ad_classifier = getattr(self, "ad_classifier", None)
         self._evaluate_zero_ads_guard(
             post,
@@ -1566,6 +1575,136 @@ class PodcastProcessor:
             )
             .one()
         )
+
+    def _ensure_transcript_covers_audio(
+        self,
+        post: Post,
+        transcript_segments: list[Any],
+        audio_path: str | None,
+    ) -> None:
+        """Fail when speech in the audio has no transcript.
+
+        Audio without transcript is never classified, so its ads would be
+        published. Untranscribed stretches INA labels as non-speech (music,
+        silence, no energy, noise) are allowed; untranscribed speech longer
+        than MAX_UNTRANSCRIBED_SPEECH_SECONDS is not. Without INA results any
+        untranscribed stretch counts, up to MAX_UNTRANSCRIBED_GAP_SECONDS.
+        Catches a transcription chunk that dropped speech and a reused
+        transcript that no longer matches a fresh download.
+        """
+        if not transcript_segments or not audio_path:
+            return
+        self._wait_for_pending_ina()
+        non_speech = self._ina_non_speech_windows(post)
+        limit = (
+            MAX_UNTRANSCRIBED_SPEECH_SECONDS
+            if non_speech is not None
+            else MAX_UNTRANSCRIBED_GAP_SECONDS
+        )
+        duration_ms = get_audio_duration_ms(audio_path)
+        if duration_ms is None:
+            raise ProcessorException(
+                f"Could not read the duration of {audio_path} to check transcript "
+                "coverage."
+            )
+        gaps: list[tuple[float, float]] = []
+        covered_to = 0.0
+        for start, end in sorted(
+            (float(s.start_time), float(s.end_time)) for s in transcript_segments
+        ):
+            if start > covered_to:
+                gaps.append((covered_to, start))
+            covered_to = max(covered_to, end)
+        audio_end = duration_ms / 1000.0
+        if audio_end > covered_to:
+            gaps.append((covered_to, audio_end))
+
+        for gap_start, gap_end in gaps:
+            uncovered = (gap_end - gap_start) - _overlap_seconds(
+                gap_start, gap_end, non_speech or []
+            )
+            if uncovered > limit:
+                kind = "speech" if non_speech is not None else "audio"
+                message = (
+                    f"Transcript for post {post.id} leaves {uncovered:.0f}s of "
+                    f"{kind} between {gap_start:.0f}s and {gap_end:.0f}s "
+                    "untranscribed, so its ads could not be identified; refusing "
+                    "to publish the episode."
+                )
+                self._invalidate_reusable_transcript(post, message)
+                raise ProcessorException(message)
+
+    def _invalidate_reusable_transcript(self, post: Post, reason: str) -> None:
+        """Mark the post's Whisper calls failed so a retry transcribes again.
+
+        A transcript is reused while its Whisper call is a success; reusing one
+        that failed coverage would fail every retry the same way.
+        """
+        session = getattr(self, "db_session", None)
+        manager = getattr(self, "transcription_manager", None)
+        model_name = getattr(getattr(manager, "transcriber", None), "model_name", None)
+        if session is None or not model_name:
+            return
+        call_ids = [
+            int(row[0])
+            for row in session.query(ModelCall.id)
+            .filter(
+                ModelCall.post_id == post.id,
+                ModelCall.model_name == model_name,
+                ModelCall.status == "success",
+            )
+            .all()
+        ]
+        for call_id in call_ids:
+            res = writer_client.update(
+                "ModelCall",
+                call_id,
+                {"status": "failed", "error_message": reason},
+                wait=True,
+            )
+            if not res or not res.success:
+                self.logger.warning(
+                    "Could not invalidate transcript ModelCall %s for post %s: %s",
+                    call_id,
+                    post.id,
+                    getattr(res, "error", None),
+                )
+
+    def _wait_for_pending_ina(self) -> None:
+        """Wait for this job's INA analysis so its results are in the database."""
+        pending = getattr(self, "_pending_ina", None)
+        if pending is None:
+            return
+        _executor, future = pending
+        if future is None:
+            return
+        try:
+            future.result(timeout=self._ina_timeout_sec() + 30)
+        except Exception as exc:
+            self.logger.warning("INA analysis failed: %s", exc, exc_info=True)
+
+    def _ina_non_speech_windows(self, post: Post) -> list[tuple[float, float]] | None:
+        """INA non-speech windows for the post, or None without INA results."""
+        session = getattr(self, "db_session", None)
+        if session is None:
+            return None
+        rows = (
+            session.query(AudioSegment)
+            .filter(AudioSegment.post_id == post.id)
+            .order_by(AudioSegment.start_time.asc())
+            .all()
+        )
+        if not rows:
+            return None
+        merged: list[tuple[float, float]] = []
+        for start, end in sorted(
+            extract_audio_windows(rows, allowed_labels=NON_SPEECH_AUDIO_LABELS)
+        ):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        return merged
 
     def _get_latest_llm_classification_error(self, post_id: int) -> str | None:
         session = getattr(self, "db_session", None)
@@ -2133,6 +2272,11 @@ class PodcastProcessor:
         self.status_manager.update_job_status(
             job, "running", 3, "Identifying ads", 75.0
         )
+        if not transcript_segments:
+            raise ProcessorException(
+                "Transcription produced no segments, so no ads could be "
+                "identified; refusing to publish the episode unprocessed."
+            )
         user_prompt_template = self.get_user_prompt_template(
             DEFAULT_USER_PROMPT_TEMPLATE_PATH
         )
@@ -2420,6 +2564,9 @@ class PodcastProcessor:
             unprocessed_audio_path=post.unprocessed_audio_path,
             feed_title=getattr(post.feed, "title", None),
             post_title=post.title,
+            allow_unrecorded=adopts_unrecorded_processed_audio(
+                getattr(post.feed, "ad_detection_strategy", None)
+            ),
         )
         if existing_processed_path:
             processed_path_str = str(existing_processed_path)
@@ -2459,6 +2606,24 @@ class PodcastProcessor:
                 raise RuntimeError(getattr(result, "error", "Failed to update post"))
 
         return False
+
+
+# Longest untranscribed speech processing accepts: shorter than a short ad.
+MAX_UNTRANSCRIBED_SPEECH_SECONDS = 30.0
+# INA is optional. Without it speech and music can't be told apart, so any
+# untranscribed stretch counts: long enough for music intros and outros, far
+# shorter than a transcription chunk that came back empty.
+MAX_UNTRANSCRIBED_GAP_SECONDS = 120.0
+NON_SPEECH_AUDIO_LABELS = frozenset({"music", "silence", "noenergy", "noise"})
+
+
+def _overlap_seconds(
+    start: float, end: float, windows: list[tuple[float, float]]
+) -> float:
+    return sum(
+        (max(0.0, min(end, w_end) - max(start, w_start)) for w_start, w_end in windows),
+        0.0,
+    )
 
 
 class ProcessorException(Exception):
