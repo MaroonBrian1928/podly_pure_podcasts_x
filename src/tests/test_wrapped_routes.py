@@ -364,3 +364,30 @@ def test_ad_heavy_uses_rebuilt_length_for_chapter_cuts() -> None:
     data = build_wrapped(episodes, 2026)
 
     assert data["most_ad_heavy_show"]["ad_share"] == 0.1
+
+
+def test_overlapping_removed_chapters_count_as_one_break(
+    app: Any, seeded: dict[str, Any]
+) -> None:
+    post = Post.query.filter_by(guid="b1").one()
+    post.chapter_data = json.dumps(
+        {
+            "chapters_removed": [
+                {"title": "Ad 1", "start_time": 60.0, "end_time": 120.0},
+                {"title": "Ad 2", "start_time": 100.0, "end_time": 140.0},
+            ]
+        }
+    )
+    db.session.commit()
+
+    data = app.test_client().get("/api/wrapped?year=2026").get_json()
+
+    assert data["totals"]["ad_breaks_removed"] == 4
+    assert data["totals"]["ad_seconds_removed"] == 290.0
+
+
+@pytest.mark.parametrize("year", ["0", "9999", "-5"])
+def test_wrapped_rejects_years_out_of_range(
+    app: Any, seeded: dict[str, Any], year: str
+) -> None:
+    assert app.test_client().get(f"/api/wrapped?year={year}").status_code == 400

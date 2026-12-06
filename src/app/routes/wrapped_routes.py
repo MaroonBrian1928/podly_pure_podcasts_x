@@ -21,6 +21,7 @@ from app.extensions import db
 from app.models import Feed, Identification, Post, TranscriptSegment, User, UserFeed
 from app.routes.post_stats_utils import (
     _subtract_removed_windows,
+    merge_time_windows,
     parse_time_windows,
 )
 from app.wrapped_ads import AdLine, feed_identity, most_repeated_ad, top_sponsors
@@ -28,6 +29,8 @@ from app.wrapped_ads import AdLine, feed_identity, most_repeated_ad, top_sponsor
 wrapped_bp = Blueprint("wrapped", __name__)
 
 TOP_LIMIT = 5
+MIN_YEAR = 1900
+MAX_YEAR = 2999
 AD_HEAVY_MIN_EPISODES = 3
 
 
@@ -97,7 +100,10 @@ def _parse_chapter_cuts(raw: Any) -> list[tuple[float, float]] | None:
         return None
     if not isinstance(data, dict) or "chapters_removed" not in data:
         return None
-    return parse_time_windows(data["chapters_removed"])
+    # The cutter removes overlapping or touching chapters as one break.
+    return merge_time_windows(
+        parse_time_windows(data["chapters_removed"]), gap_seconds=0.0
+    )
 
 
 def _audible_bleeps(
@@ -493,6 +499,8 @@ def api_wrapped() -> ResponseReturnValue:
     available_years = _available_years(scope.feed_ids)
 
     year = request.args.get("year", type=int)
+    if year is not None and not MIN_YEAR <= year <= MAX_YEAR:
+        return _error("Invalid year.", 400)
     if year is None:
         current_year = datetime.now(UTC).year
         year = (

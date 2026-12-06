@@ -167,7 +167,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
       hue: null,
       body: (
         <>
-          <Kicker>Your top show</Kicker>
+          <Kicker>Top show</Kicker>
           <div data-wrapped-item className="mt-4 flex flex-col items-center gap-3">
             <Artwork src={topShow.image_url} size="lg" />
             <div className="text-2xl font-semibold text-gray-900 text-balance">{topShow.title}</div>
@@ -229,7 +229,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
             {topSponsor.name}
           </div>
           <p data-wrapped-item className="mt-3 text-base sm:text-lg font-medium text-red-800 text-balance">
-            had ads in {plural(topSponsor.episodes, 'episode')} you downloaded.
+            had ads in {plural(topSponsor.episodes, 'downloaded episode')}.
           </p>
           {otherSponsors.length > 0 && (
             <ol className="mt-6 w-full max-w-sm space-y-2 text-left">
