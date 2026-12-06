@@ -186,16 +186,14 @@ def most_repeated_ad(lines: list[AdLine]) -> dict[str, Any] | None:
 def feed_identity(
     title: str | None,
     author: str | None,
-    description: str | None,
     rss_url: str | None,
 ) -> set[str]:
     """Names a show goes by: its squashed title and author, plus the site
-    names in its feed URL host and in domains its description mentions."""
+    names in its feed URL host. Domains in the description are left out
+    because descriptions often link sponsors."""
     names = {_squash(part) for part in (title, author) if part}
     if rss_url:
         host = re.sub(r"^[a-z]+://", "", rss_url.lower()).split("/", 1)[0]
         names.update(part for part in host.split(".") if part)
-    if description:
-        names.update(m.group(2).lower() for m in _DOMAIN.finditer(description))
     names.discard("")
     return names

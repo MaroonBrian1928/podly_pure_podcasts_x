@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { wrappedApi } from '../services/api';
 import { useAuth } from '../contexts/AuthContext';
+import { useAudioPlayer } from '../contexts/AudioPlayerContext';
 import { useCascade } from '../hooks/useCascade';
 import { useDelayedFlag } from '../hooks/useDelayedFlag';
 import FadeImage from '../components/FadeImage';
@@ -574,6 +583,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
 
 export default function WrappedPage() {
   const { user, requireAuth } = useAuth();
+  const { currentEpisode } = useAudioPlayer();
   const [year, setYear] = useState<number | undefined>(undefined);
   const [scopeUser, setScopeUser] = useState<string>('');
   const [index, setIndex] = useState(0);
@@ -614,16 +624,14 @@ export default function WrappedPage() {
     [count]
   );
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target && ['SELECT', 'INPUT', 'TEXTAREA'].includes(target.tagName)) return;
-      if (event.key === 'ArrowRight') go(1);
-      if (event.key === 'ArrowLeft') go(-1);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [go]);
+  // Scoped to the carousel so the arrows don't also seek the audio player,
+  // which listens on the document.
+  const onCarouselKey = (event: ReactKeyboardEvent) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+    event.preventDefault();
+    event.stopPropagation();
+    go(event.key === 'ArrowRight' ? 1 : -1);
+  };
 
   const slideRef = useRef<HTMLDivElement>(null);
   useCascade(slideRef, {
@@ -639,7 +647,7 @@ export default function WrappedPage() {
   const yearOptions = filters && !years.includes(filters.year) ? [filters.year, ...years] : years;
 
   return (
-    <div className="mx-auto flex max-w-xl flex-col gap-4 pb-8">
+    <div className={'mx-auto flex max-w-xl flex-col gap-4 ' + (currentEpisode ? 'pb-40 sm:pb-28' : 'pb-8')}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl sm:text-2xl font-semibold text-gray-900">Wrapped</h1>
         <div className="flex flex-wrap items-center gap-2">
@@ -696,7 +704,11 @@ export default function WrappedPage() {
       )}
 
       {current && (
-        <section aria-roledescription="carousel" aria-label={whose + ' Podly Wrapped ' + (data?.year ?? '')}>
+        <section
+          aria-roledescription="carousel"
+          aria-label={whose + ' Podly Wrapped ' + (data?.year ?? '')}
+          onKeyDown={onCarouselKey}
+        >
           <div
             className={
               'relative flex min-h-[34rem] touch-pan-y select-none flex-col items-center justify-center rounded-xl border p-6 sm:p-10 text-center shadow-sm ' +
