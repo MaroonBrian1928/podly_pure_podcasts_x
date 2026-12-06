@@ -22,6 +22,7 @@ import type {
   EstimatedCostBackfillResult,
   TokenBackfillResult,
   FeedSubscribersResponse,
+  WrappedSummary,
 } from '../types';
 
 const API_BASE_URL = '';
@@ -916,6 +917,13 @@ export const costsApi = {
   },
   cleanupOrphanFeeds: async (): Promise<{ removed: number }> => {
     const response = await api.post('/api/admin/costs/cleanup/orphan-feeds');
+    return response.data;
+  },
+};
+
+export const wrappedApi = {
+  getWrapped: async (params: { year?: number; user?: string }): Promise<WrappedSummary> => {
+    const response = await api.get('/api/wrapped', { params });
     return response.data;
   },
 };
