@@ -1,3 +1,10 @@
+## [3.3.1](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/compare/v3.3.0...v3.3.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **wrapped:** keep slide controls above the player, scope arrow keys, keep linked sponsors ([c04e80c](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/c04e80c81ece6d1729cfe53992daea5e915b4973))
+
 # [3.3.0](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/compare/v3.2.0...v3.3.0) (2026-12-06)
 
 
