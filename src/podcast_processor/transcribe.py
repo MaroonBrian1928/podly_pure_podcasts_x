@@ -403,6 +403,8 @@ class OpenAIWhisperTranscriber(Transcriber):
                     segment_payloads = serialized.get("segments")
 
         if segment_payloads is None:
+            # Some servers omit segments for silent or music-only chunks; the
+            # processor's transcript coverage check decides whether that is ok.
             return []
 
         if isinstance(segment_payloads, dict):
@@ -643,6 +645,8 @@ class GroqWhisperTranscriber(Transcriber):
             # Groq Transcription type stub, so read it defensively.
             transcription_segments = getattr(transcription, "segments", None)
             if transcription_segments is None:
+                # Some servers omit segments for silent or music-only chunks; the
+                # processor's transcript coverage check decides whether that is ok.
                 self.logger.warning(
                     "[GROQ_API_CALL] No segments found in transcription for %s",
                     chunk_path,
