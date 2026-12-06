@@ -115,7 +115,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
           {data.year}
         </div>
         <p data-wrapped-item className="mt-4 text-base sm:text-lg font-medium text-sky-800 text-balance">
-          {plural(totals.episodes, 'episode')} downloaded from {plural(totals.shows, 'show')}, all of them ad‑free.
+          {plural(totals.episodes, 'episode')} downloaded from {plural(totals.shows, 'show')}.
         </p>
       </>
     ),
@@ -128,10 +128,10 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
       hue: 'green',
       body: (
         <>
-          <Kicker>Ad-free audio</Kicker>
+          <Kicker>Listening time</Kicker>
           <div className="mt-4" />
           <BigStat hue="green" value={d.value} unit={d.unit}>
-            of podcast, with the ads already gone.
+            of episodes, after Podly’s cuts.
           </BigStat>
         </>
       ),
@@ -224,12 +224,12 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
       hue: 'red',
       body: (
         <>
-          <Kicker>Sponsors you skipped</Kicker>
+          <Kicker>Top sponsors cut</Kicker>
           <div data-wrapped-item className="mt-4 text-5xl sm:text-6xl font-bold tracking-tight text-red-600 text-balance">
             {topSponsor.name}
           </div>
           <p data-wrapped-item className="mt-3 text-base sm:text-lg font-medium text-red-800 text-balance">
-            had an ad in {plural(topSponsor.episodes, 'episode')} you downloaded. You heard none of them.
+            had ads in {plural(topSponsor.episodes, 'episode')} you downloaded, flagged and cut by Podly.
           </p>
           {otherSponsors.length > 0 && (
             <ol className="mt-6 w-full max-w-sm space-y-2 text-left">
@@ -257,7 +257,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
       hue: 'red',
       body: (
         <>
-          <Kicker>The ad you dodged most</Kicker>
+          <Kicker>Most repeated ad</Kicker>
           <blockquote data-wrapped-item className="mt-5 text-2xl sm:text-3xl font-semibold leading-snug text-red-800 text-balance">
             “{ad.text}”
           </blockquote>
@@ -390,7 +390,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
             ['Downloads', totals.downloads.toLocaleString()],
             ['Ad breaks cut', totals.ad_breaks_removed.toLocaleString()],
             ['Ads cut', formatClock(totals.ad_seconds_removed)],
-            ['Ad-free audio', formatClock(totals.ad_free_seconds)],
+            ['Audio after cuts', formatClock(totals.ad_free_seconds)],
           ].map(([label, value]) => (
             <div data-wrapped-item key={label} className="rounded-lg border border-gray-200 bg-gray-50 p-3">
               <dt className="text-xs text-gray-600">{label}</dt>
@@ -417,11 +417,18 @@ export default function WrappedPage() {
   const [index, setIndex] = useState(0);
 
   const { data, isLoading, isError } = useQuery({
-    queryKey: ['wrapped', year ?? 'default', scopeUser],
+    // The viewer is part of the key so a later sign-in never sees another account's cached summary.
+    queryKey: ['wrapped', user?.id ?? 'anonymous', year ?? 'default', scopeUser],
     queryFn: () => wrappedApi.getWrapped({ year, user: scopeUser || undefined }),
     refetchOnWindowFocus: false,
   });
   const showSkeleton = useDelayedFlag(isLoading, 250);
+
+  // Filters come from the last good response so they stay usable while a new
+  // selection loads or after it fails.
+  const lastData = useRef<WrappedSummary | undefined>(undefined);
+  if (data) lastData.current = data;
+  const filters = data ?? lastData.current;
 
   const dataKey = data ? data.year + ':' + (data.scope.user_id ?? 'all') : '';
   useEffect(() => setIndex(0), [dataKey]);
@@ -466,23 +473,23 @@ export default function WrappedPage() {
 
   const swipeStart = useRef<number | null>(null);
 
-  const years = data?.available_years ?? [];
-  const yearOptions = data && !years.includes(data.year) ? [data.year, ...years] : years;
+  const years = filters?.available_years ?? [];
+  const yearOptions = filters && !years.includes(filters.year) ? [filters.year, ...years] : years;
 
   return (
     <div className="mx-auto flex max-w-xl flex-col gap-4 pb-8">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-xl sm:text-2xl font-semibold text-gray-900">Wrapped</h1>
         <div className="flex flex-wrap items-center gap-2">
-          {data?.users && (
+          {filters?.users && (
             <label className="flex items-center gap-2 text-sm text-gray-700">
               <span className="sr-only">Whose Wrapped</span>
               <select
                 className="input py-1.5"
-                value={scopeUser || (data.scope.kind === 'all' ? 'all' : String(data.scope.user_id ?? ''))}
+                value={scopeUser || (filters.scope.kind === 'all' ? 'all' : String(filters.scope.user_id ?? ''))}
                 onChange={(e) => setScopeUser(e.target.value)}
               >
-                {data.users.map((u) => (
+                {filters.users.map((u) => (
                   <option key={u.id} value={String(u.id)}>{u.username}</option>
                 ))}
                 <option value="all">Everyone</option>
@@ -494,7 +501,7 @@ export default function WrappedPage() {
               <span className="sr-only">Year</span>
               <select
                 className="input py-1.5"
-                value={data?.year ?? ''}
+                value={year ?? filters?.year ?? ''}
                 onChange={(e) => setYear(Number(e.target.value))}
               >
                 {yearOptions.map((y) => (
@@ -563,7 +570,7 @@ export default function WrappedPage() {
                 <button
                   key={slide.key}
                   type="button"
-                  className="touch-target p-1"
+                  className="p-1"
                   aria-label={'Go to slide ' + (i + 1)}
                   aria-current={i === index ? 'step' : undefined}
                   onClick={() => setIndex(i)}

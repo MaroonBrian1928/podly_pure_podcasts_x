@@ -8,6 +8,7 @@ the episode's release year.
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,6 +19,10 @@ from flask.typing import ResponseReturnValue
 
 from app.extensions import db
 from app.models import Feed, Identification, Post, TranscriptSegment, User, UserFeed
+from app.routes.post_stats_utils import (
+    _subtract_removed_windows,
+    parse_time_windows,
+)
 from app.wrapped_ads import AdLine, feed_identity, most_repeated_ad, top_sponsors
 
 wrapped_bp = Blueprint("wrapped", __name__)
@@ -71,6 +76,32 @@ def _parse_cut_windows(raw: Any, original: Any) -> list[tuple[float, float]] | N
     return windows
 
 
+def _parse_chapter_cuts(raw: Any) -> list[tuple[float, float]] | None:
+    """Chapters removed by chapter-based ad removal, as cut windows."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except TypeError, ValueError:
+        return None
+    if not isinstance(data, dict) or "chapters_removed" not in data:
+        return None
+    return parse_time_windows(data["chapters_removed"])
+
+
+def _audible_bleeps(
+    raw: Any, cut_windows: list[tuple[float, float]] | None
+) -> int | None:
+    """Bleeps still in the delivered audio. Bleeps are recorded on the source
+    timeline, so any that fall wholly inside a cut ad were never heard."""
+    if not isinstance(raw, list):
+        return None
+    bleeps = parse_time_windows(raw)
+    if not cut_windows:
+        return len(bleeps)
+    return sum(1 for b in bleeps if _subtract_removed_windows(b, cut_windows))
+
+
 def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
@@ -91,6 +122,7 @@ def _load_episodes(feed_ids: list[int] | None) -> list[WrappedEpisode]:
             Post.duration,
             Post.removed_ad_windows,
             Post.bleep_windows,
+            Post.chapter_data,
         )
         .join(Feed, Feed.id == Post.feed_id)
         .filter(Post.download_count >= 1, Post.release_date.isnot(None))
@@ -100,24 +132,36 @@ def _load_episodes(feed_ids: list[int] | None) -> list[WrappedEpisode]:
             return []
         query = query.filter(Post.feed_id.in_(feed_ids))
 
-    return [
-        WrappedEpisode(
-            post_id=row[0],
-            guid=row[1],
-            title=row[2],
-            feed_id=row[3],
-            feed_title=row[4],
-            feed_image_url=row[5],
-            image_url=row[6],
-            release_date=_as_utc(row[7]),
-            downloads=int(row[8] or 0),
-            original_seconds=float(row[9]) if row[9] is not None else None,
-            duration_seconds=float(row[10]) if row[10] is not None else None,
-            cut_windows=_parse_cut_windows(row[11], row[9]),
-            bleeps=len(row[12]) if isinstance(row[12], list) else None,
-        )
-        for row in query.all()
-    ]
+    episodes = []
+    for row in query.all():
+        cut_windows = _parse_cut_windows(row[11], row[9])
+        if cut_windows is None:
+            cut_windows = _parse_chapter_cuts(row[13])
+        episodes.append(_episode_from_row(row, cut_windows))
+    return episodes
+
+
+def _episode_from_row(
+    row: Any, cut_windows: list[tuple[float, float]] | None
+) -> WrappedEpisode:
+    return WrappedEpisode(
+        post_id=row[0],
+        guid=row[1],
+        title=row[2],
+        feed_id=row[3],
+        feed_title=row[4],
+        feed_image_url=row[5],
+        image_url=row[6],
+        release_date=_as_utc(row[7]),
+        downloads=int(row[8] or 0),
+        original_seconds=float(row[9]) if row[9] is not None else None,
+        duration_seconds=float(row[10]) if row[10] is not None else None,
+        cut_windows=cut_windows,
+        bleeps=_audible_bleeps(row[12], cut_windows),
+    )
+
+
+_ID_CHUNK = 900
 
 
 def _load_ad_lines(episodes: list[WrappedEpisode]) -> list[AdLine]:
@@ -125,23 +169,30 @@ def _load_ad_lines(episodes: list[WrappedEpisode]) -> list[AdLine]:
     feed_of = {ep.post_id: ep.feed_id for ep in episodes}
     if not feed_of:
         return []
-    # Driven from the ad labels: far fewer rows than the episodes' full
-    # transcripts, so filtering posts in Python beats an IN-list scan. A line
-    # labelled twice appears twice, which no per-episode count notices.
-    rows = (
-        db.session.query(TranscriptSegment.post_id, TranscriptSegment.text)
-        .join(
-            Identification,
-            Identification.transcript_segment_id == TranscriptSegment.id,
+    # ``post_id + 0`` keeps SQLite from switching to the post_id index, which
+    # would scan every transcript line of the selected episodes; driving from
+    # the far fewer ad labels is faster at any scope. A line labelled twice
+    # comes back twice, which no per-episode count notices, so no DISTINCT.
+    post_ids = list(feed_of)
+    lines: list[AdLine] = []
+    for i in range(0, len(post_ids), _ID_CHUNK):
+        rows = (
+            db.session.query(TranscriptSegment.post_id, TranscriptSegment.text)
+            .join(
+                Identification,
+                Identification.transcript_segment_id == TranscriptSegment.id,
+            )
+            .filter(
+                Identification.label == "ad",
+                (TranscriptSegment.post_id + 0).in_(post_ids[i : i + _ID_CHUNK]),
+            )
+            .all()
         )
-        .filter(Identification.label == "ad")
-        .all()
-    )
-    return [
-        AdLine(post_id=post_id, feed_id=feed_of[post_id], text=text)
-        for post_id, text in rows
-        if post_id in feed_of
-    ]
+        lines.extend(
+            AdLine(post_id=post_id, feed_id=feed_of[post_id], text=text)
+            for post_id, text in rows
+        )
+    return lines
 
 
 def _load_feed_identities(feed_ids: set[int]) -> dict[int, set[str]]:
@@ -215,6 +266,7 @@ def build_wrapped(
     ]
     show_cut_totals: dict[int, list[float]] = defaultdict(lambda: [0.0, 0.0, 0])
     longest_break: dict[str, Any] | None = None
+    longest_seconds = 0.0
     ad_seconds_total = 0.0
     ad_breaks_total = 0
     episodes_with_cut_data = 0
@@ -252,7 +304,8 @@ def build_wrapped(
             totals[1] += ep.original_seconds
             totals[2] += 1
         for start, end in ep.cut_windows:
-            if longest_break is None or end - start > longest_break["seconds"]:
+            if end - start > longest_seconds:
+                longest_seconds = end - start
                 longest_break = {
                     "guid": ep.guid,
                     "title": ep.title,
@@ -263,11 +316,13 @@ def build_wrapped(
                 }
 
     ad_heavy: dict[str, Any] | None = None
+    best_share = 0.0
     for feed_id, (ad_sec, orig_sec, count) in show_cut_totals.items():
         if count < AD_HEAVY_MIN_EPISODES or orig_sec <= 0:
             continue
         share = ad_sec / orig_sec
-        if ad_heavy is None or share > ad_heavy["ad_share"]:
+        if share > best_share:
+            best_share = share
             show = shows[feed_id]
             ad_heavy = {
                 "feed_id": feed_id,

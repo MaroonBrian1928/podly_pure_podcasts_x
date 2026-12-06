@@ -85,3 +85,17 @@ def test_most_repeated_ad_needs_a_repeat() -> None:
     lines = _lines((1, 10, "This line only ever ran once in one show."))
 
     assert most_repeated_ad(lines) is None
+
+
+def test_self_promotion_only_excluded_on_the_promoting_show() -> None:
+    lines = _lines(
+        (1, 10, "Get tickets at nosuchthing.com."),
+        (2, 20, "Support comes from nosuchthing.com."),
+    )
+    identities = {10: feed_identity("No Such Thing", None, None, None)}
+
+    result = top_sponsors(lines, identities, {10: "No Such Thing", 20: "Other"})
+
+    assert [(s["domain"], s["episodes"], s["top_show"]) for s in result] == [
+        ("nosuchthing", 1, "Other")
+    ]

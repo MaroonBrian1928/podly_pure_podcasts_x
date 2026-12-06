@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -15,7 +16,7 @@ from app.models import (
     User,
     UserFeed,
 )
-from app.routes.wrapped_routes import wrapped_bp
+from app.routes.wrapped_routes import WrappedEpisode, build_wrapped, wrapped_bp
 
 
 def _post(feed: Feed, guid: str, **kwargs: Any) -> Post:
@@ -226,7 +227,7 @@ def test_wrapped_reports_sponsors_repeated_ad_and_bleeps(
     _ad_line(posts["b1"], 2, "Go to quince.com for free shipping.")
     _ad_line(posts["old"], 1, "Go to quince.com for free shipping.")
     _ad_line(posts["a2"], 1, "Visit mintmobile.com now.", label="content")
-    posts["a1"].bleep_windows = [{"start_time": 1.0, "end_time": 1.4}] * 3
+    posts["a1"].bleep_windows = [{"start_time": 100.0, "end_time": 100.4}] * 3
     posts["a2"].bleep_windows = []
     posts["b1"].bleep_windows = [{"start_time": 2.0, "end_time": 2.3}]
     db.session.commit()
@@ -254,3 +255,66 @@ def test_wrapped_without_ads_or_bleeps_omits_those_cards(
     assert data["sponsors"] == []
     assert data["most_repeated_ad"] is None
     assert data["swear_jar"] is None
+
+
+def test_bleeps_inside_cut_ads_are_not_counted(
+    app: Any, seeded: dict[str, Any]
+) -> None:
+    post = Post.query.filter_by(guid="a1").one()
+    # a1 cuts [0, 60] and [500, 620]
+    post.bleep_windows = [
+        {"start_time": 10.0, "end_time": 10.5},
+        {"start_time": 59.8, "end_time": 60.4},
+        {"start_time": 700.0, "end_time": 700.4},
+    ]
+    db.session.commit()
+
+    data = app.test_client().get("/api/wrapped?year=2026").get_json()
+
+    assert data["swear_jar"]["bleeps"] == 2
+
+
+def test_chapter_cuts_count_when_no_cut_windows_were_recorded(
+    app: Any, seeded: dict[str, Any]
+) -> None:
+    post = Post.query.filter_by(guid="b1").one()
+    post.original_duration_seconds = 1800.0
+    post.chapter_data = json.dumps(
+        {
+            "chapters_removed": [
+                {"title": "Sponsor", "start_time": 100.0, "end_time": 190.0}
+            ]
+        }
+    )
+    db.session.commit()
+
+    data = app.test_client().get("/api/wrapped?year=2026").get_json()
+
+    assert data["totals"]["ad_seconds_removed"] == 300.0
+    assert data["totals"]["episodes_with_cut_data"] == 4
+
+
+def _episode(guid: str, windows: list[tuple[float, float]]) -> WrappedEpisode:
+    return WrappedEpisode(
+        post_id=1,
+        guid=guid,
+        title=guid,
+        feed_id=1,
+        feed_title="Show",
+        feed_image_url=None,
+        image_url=None,
+        release_date=datetime(2026, 5, 1, tzinfo=UTC),
+        downloads=1,
+        original_seconds=1000.0,
+        duration_seconds=None,
+        cut_windows=windows,
+    )
+
+
+def test_longest_break_compares_unrounded_lengths() -> None:
+    data = build_wrapped(
+        [_episode("first", [(0.0, 60.03)]), _episode("second", [(0.0, 60.01)])],
+        2026,
+    )
+
+    assert data["longest_ad_break"]["guid"] == "first"

@@ -124,12 +124,17 @@ def top_sponsors(
     for line in lines:
         texts_by_post[line.post_id].append(line.text)
     ranked = []
-    for label, post_ids in _domain_hits(lines).items():
+    for label, hit_posts in _domain_hits(lines).items():
         if label in NON_SPONSOR_DOMAINS or len(label) < 2:
             continue
-        feed_ids = {post_feed[p] for p in post_ids}
-        if any(label in identities.get(f, set()) for f in feed_ids):
+        # A show plugging its own site is not a sponsor there, but can still
+        # be one on another show that runs its ads.
+        post_ids = {
+            p for p in hit_posts if label not in identities.get(post_feed[p], set())
+        }
+        if not post_ids:
             continue
+        feed_ids = {post_feed[p] for p in post_ids}
         ranked.append((label, post_ids, feed_ids))
     ranked.sort(key=lambda item: (-len(item[1]), item[0]))
 
