@@ -6,7 +6,15 @@ import pytest
 from flask import g
 
 from app.extensions import db
-from app.models import Feed, Post, User, UserFeed
+from app.models import (
+    Feed,
+    Identification,
+    ModelCall,
+    Post,
+    TranscriptSegment,
+    User,
+    UserFeed,
+)
 from app.routes.wrapped_routes import wrapped_bp
 
 
@@ -179,3 +187,70 @@ def test_wrapped_user_without_subscriptions_gets_empty_summary(
     assert data["totals"]["episodes"] == 0
     assert data["top_shows"] == []
     assert data["busiest_month"] is None
+
+
+def _ad_line(post: Post, seq: int, text: str, label: str = "ad") -> None:
+    call = ModelCall(
+        post_id=post.id,
+        model_name="test",
+        first_segment_sequence_num=seq,
+        last_segment_sequence_num=seq,
+        prompt="p",
+        status="success",
+    )
+    segment = TranscriptSegment(
+        post_id=post.id,
+        sequence_num=seq,
+        start_time=float(seq),
+        end_time=float(seq) + 1,
+        text=text,
+    )
+    db.session.add_all([call, segment])
+    db.session.flush()
+    db.session.add(
+        Identification(
+            transcript_segment_id=segment.id, model_call_id=call.id, label=label
+        )
+    )
+
+
+def test_wrapped_reports_sponsors_repeated_ad_and_bleeps(
+    app: Any, seeded: dict[str, Any]
+) -> None:
+    posts = {p.guid: p for p in Post.query.all()}
+    jingle = "Like a good neighbor, State Farm is there."
+    _ad_line(posts["a1"], 1, jingle)
+    _ad_line(posts["a1"], 2, "Head to statefarm.com today.")
+    _ad_line(posts["a3"], 1, jingle)
+    _ad_line(posts["b1"], 1, jingle)
+    _ad_line(posts["b1"], 2, "Go to quince.com for free shipping.")
+    _ad_line(posts["old"], 1, "Go to quince.com for free shipping.")
+    _ad_line(posts["a2"], 1, "Visit mintmobile.com now.", label="content")
+    posts["a1"].bleep_windows = [{"start_time": 1.0, "end_time": 1.4}] * 3
+    posts["a2"].bleep_windows = []
+    posts["b1"].bleep_windows = [{"start_time": 2.0, "end_time": 2.3}]
+    db.session.commit()
+
+    data = app.test_client().get("/api/wrapped?year=2026").get_json()
+
+    assert [(s["name"], s["episodes"]) for s in data["sponsors"]] == [
+        ("Quince", 1),
+        ("State Farm", 1),
+    ]
+    assert data["most_repeated_ad"] == {"text": jingle, "episodes": 3, "shows": 2}
+    jar = data["swear_jar"]
+    assert jar["bleeps"] == 4
+    assert jar["episodes"] == 3
+    assert jar["shows"] == 2
+    assert jar["top_show"]["title"] == "Alpha"
+    assert jar["top_show"]["bleeps"] == 3
+
+
+def test_wrapped_without_ads_or_bleeps_omits_those_cards(
+    app: Any, seeded: dict[str, Any]
+) -> None:
+    data = app.test_client().get("/api/wrapped?year=2026").get_json()
+
+    assert data["sponsors"] == []
+    assert data["most_repeated_ad"] is None
+    assert data["swear_jar"] is None

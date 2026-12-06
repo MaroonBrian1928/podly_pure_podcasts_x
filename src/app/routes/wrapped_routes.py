@@ -17,7 +17,8 @@ from flask import Blueprint, current_app, g, jsonify, request
 from flask.typing import ResponseReturnValue
 
 from app.extensions import db
-from app.models import Feed, Post, User, UserFeed
+from app.models import Feed, Identification, Post, TranscriptSegment, User, UserFeed
+from app.wrapped_ads import AdLine, feed_identity, most_repeated_ad, top_sponsors
 
 wrapped_bp = Blueprint("wrapped", __name__)
 
@@ -27,6 +28,7 @@ AD_HEAVY_MIN_EPISODES = 3
 
 @dataclass(frozen=True)
 class WrappedEpisode:
+    post_id: int
     guid: str
     title: str
     feed_id: int
@@ -38,6 +40,7 @@ class WrappedEpisode:
     original_seconds: float | None
     duration_seconds: float | None
     cut_windows: list[tuple[float, float]] | None
+    bleeps: int | None = None
 
     @property
     def ad_seconds(self) -> float | None:
@@ -75,6 +78,7 @@ def _as_utc(value: datetime) -> datetime:
 def _load_episodes(feed_ids: list[int] | None) -> list[WrappedEpisode]:
     query = (
         db.session.query(
+            Post.id,
             Post.guid,
             Post.title,
             Post.feed_id,
@@ -86,6 +90,7 @@ def _load_episodes(feed_ids: list[int] | None) -> list[WrappedEpisode]:
             Post.original_duration_seconds,
             Post.duration,
             Post.removed_ad_windows,
+            Post.bleep_windows,
         )
         .join(Feed, Feed.id == Post.feed_id)
         .filter(Post.download_count >= 1, Post.release_date.isnot(None))
@@ -97,25 +102,111 @@ def _load_episodes(feed_ids: list[int] | None) -> list[WrappedEpisode]:
 
     return [
         WrappedEpisode(
-            guid=row[0],
-            title=row[1],
-            feed_id=row[2],
-            feed_title=row[3],
-            feed_image_url=row[4],
-            image_url=row[5],
-            release_date=_as_utc(row[6]),
-            downloads=int(row[7] or 0),
-            original_seconds=float(row[8]) if row[8] is not None else None,
-            duration_seconds=float(row[9]) if row[9] is not None else None,
-            cut_windows=_parse_cut_windows(row[10], row[8]),
+            post_id=row[0],
+            guid=row[1],
+            title=row[2],
+            feed_id=row[3],
+            feed_title=row[4],
+            feed_image_url=row[5],
+            image_url=row[6],
+            release_date=_as_utc(row[7]),
+            downloads=int(row[8] or 0),
+            original_seconds=float(row[9]) if row[9] is not None else None,
+            duration_seconds=float(row[10]) if row[10] is not None else None,
+            cut_windows=_parse_cut_windows(row[11], row[9]),
+            bleeps=len(row[12]) if isinstance(row[12], list) else None,
         )
         for row in query.all()
     ]
 
 
-def build_wrapped(episodes: list[WrappedEpisode], year: int) -> dict[str, Any]:
-    """Summarize one release year of downloaded episodes."""
+def _load_ad_lines(episodes: list[WrappedEpisode]) -> list[AdLine]:
+    """Transcript lines labelled as ads in the given episodes."""
+    feed_of = {ep.post_id: ep.feed_id for ep in episodes}
+    if not feed_of:
+        return []
+    # Driven from the ad labels: far fewer rows than the episodes' full
+    # transcripts, so filtering posts in Python beats an IN-list scan. A line
+    # labelled twice appears twice, which no per-episode count notices.
+    rows = (
+        db.session.query(TranscriptSegment.post_id, TranscriptSegment.text)
+        .join(
+            Identification,
+            Identification.transcript_segment_id == TranscriptSegment.id,
+        )
+        .filter(Identification.label == "ad")
+        .all()
+    )
+    return [
+        AdLine(post_id=post_id, feed_id=feed_of[post_id], text=text)
+        for post_id, text in rows
+        if post_id in feed_of
+    ]
+
+
+def _load_feed_identities(feed_ids: set[int]) -> dict[int, set[str]]:
+    if not feed_ids:
+        return {}
+    rows = (
+        db.session.query(
+            Feed.id, Feed.title, Feed.author, Feed.description, Feed.rss_url
+        )
+        .filter(Feed.id.in_(feed_ids))
+        .all()
+    )
+    return {row[0]: feed_identity(*row[1:]) for row in rows}
+
+
+def _swear_jar(in_year: list[WrappedEpisode]) -> dict[str, Any] | None:
+    """Bleep totals over episodes processed with profanity bleeping on."""
+    per_show: dict[int, dict[str, Any]] = {}
+    for ep in in_year:
+        if ep.bleeps is None:
+            continue
+        show = per_show.setdefault(
+            ep.feed_id,
+            {
+                "title": ep.feed_title,
+                "image_url": ep.feed_image_url,
+                "bleeps": 0,
+                "episodes": 0,
+                "seconds": 0.0,
+            },
+        )
+        show["bleeps"] += ep.bleeps
+        show["episodes"] += 1
+        show["seconds"] += ep.ad_free_seconds
+    total = sum(s["bleeps"] for s in per_show.values())
+    if not total:
+        return None
+    top = max(per_show.values(), key=lambda s: (s["bleeps"], s["title"]))
+    hours = top["seconds"] / 3600
+    return {
+        "bleeps": total,
+        "episodes": sum(s["episodes"] for s in per_show.values()),
+        "shows": len(per_show),
+        "top_show": {
+            "title": top["title"],
+            "image_url": top["image_url"],
+            "bleeps": top["bleeps"],
+            "episodes": top["episodes"],
+            "bleeps_per_hour": round(top["bleeps"] / hours, 1) if hours else None,
+        },
+    }
+
+
+def build_wrapped(
+    episodes: list[WrappedEpisode],
+    year: int,
+    ad_lines: list[AdLine] | None = None,
+    identities: dict[int, set[str]] | None = None,
+) -> dict[str, Any]:
+    """Summarize one release year of downloaded episodes.
+
+    ``ad_lines`` must come from this year's episodes only.
+    """
     in_year = [ep for ep in episodes if ep.release_date.year == year]
+    ad_lines = ad_lines or []
 
     shows: dict[int, dict[str, Any]] = {}
     months = [
@@ -228,6 +319,13 @@ def build_wrapped(episodes: list[WrappedEpisode], year: int) -> dict[str, Any]:
         "longest_ad_break": longest_break,
         "months": months,
         "busiest_month": busiest_month["month"] if busiest_month["episodes"] else None,
+        "sponsors": top_sponsors(
+            ad_lines,
+            identities or {},
+            {ep.feed_id: ep.feed_title for ep in in_year},
+        ),
+        "most_repeated_ad": most_repeated_ad(ad_lines),
+        "swear_jar": _swear_jar(in_year),
     }
 
 
@@ -320,7 +418,13 @@ def api_wrapped() -> ResponseReturnValue:
             else current_year
         )
 
-    payload = build_wrapped(episodes, year)
+    in_year = [ep for ep in episodes if ep.release_date.year == year]
+    payload = build_wrapped(
+        in_year,
+        year,
+        ad_lines=_load_ad_lines(in_year),
+        identities=_load_feed_identities({ep.feed_id for ep in in_year}),
+    )
     payload["available_years"] = available_years
     payload["scope"] = scope.payload
     payload["users"] = scope.users

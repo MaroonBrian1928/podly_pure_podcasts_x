@@ -467,4 +467,26 @@ export interface WrappedSummary {
   longest_ad_break: WrappedAdBreak | null;
   months: WrappedMonth[];
   busiest_month: number | null;
+  sponsors: WrappedSponsor[];
+  most_repeated_ad: { text: string; episodes: number; shows: number } | null;
+  swear_jar: {
+    bleeps: number;
+    episodes: number;
+    shows: number;
+    top_show: {
+      title: string;
+      image_url: string | null;
+      bleeps: number;
+      episodes: number;
+      bleeps_per_hour: number | null;
+    };
+  } | null;
+}
+
+export interface WrappedSponsor {
+  name: string;
+  domain: string;
+  episodes: number;
+  shows: number;
+  top_show: string | null;
 }

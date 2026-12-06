@@ -7,7 +7,7 @@ import { useDelayedFlag } from '../hooks/useDelayedFlag';
 import FadeImage from '../components/FadeImage';
 import type { WrappedSummary } from '../types';
 
-type Hue = 'sky' | 'green' | 'red';
+type Hue = 'sky' | 'green' | 'red' | 'amber';
 
 // Full class strings so Tailwind's scanner keeps them; matches the Stats key-metric tiles.
 const HUE_SLIDE: Record<Hue, { card: string; number: string; label: string }> = {
@@ -25,6 +25,11 @@ const HUE_SLIDE: Record<Hue, { card: string; number: string; label: string }> = 
     card: 'bg-gradient-to-br from-red-50 to-red-100 dark:border-[rgb(153_27_27/0.7)] dark:from-red-950 dark:to-slate-900',
     number: 'text-red-600',
     label: 'text-red-800',
+  },
+  amber: {
+    card: 'bg-gradient-to-br from-amber-50 to-amber-100 dark:border-[rgb(146_64_14/0.7)] dark:from-amber-950 dark:to-slate-900',
+    number: 'text-amber-600',
+    label: 'text-amber-800',
   },
 };
 
@@ -212,6 +217,61 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
     });
   }
 
+  const [topSponsor, ...otherSponsors] = data.sponsors;
+  if (topSponsor) {
+    slides.push({
+      key: 'sponsors',
+      hue: 'red',
+      body: (
+        <>
+          <Kicker>Sponsors you skipped</Kicker>
+          <div data-wrapped-item className="mt-4 text-5xl sm:text-6xl font-bold tracking-tight text-red-600 text-balance">
+            {topSponsor.name}
+          </div>
+          <p data-wrapped-item className="mt-3 text-base sm:text-lg font-medium text-red-800 text-balance">
+            had an ad in {plural(topSponsor.episodes, 'episode')} you downloaded. You heard none of them.
+          </p>
+          {otherSponsors.length > 0 && (
+            <ol className="mt-6 w-full max-w-sm space-y-2 text-left">
+              {otherSponsors.map((sponsor, i) => (
+                <li data-wrapped-item key={sponsor.domain} className="flex items-baseline gap-3">
+                  <span className="w-5 text-sm font-semibold tabular-nums text-red-800">{i + 2}</span>
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium text-gray-900">{sponsor.name}</span>
+                  <span className="text-xs tabular-nums text-red-800">{plural(sponsor.episodes, 'episode')}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+          <p data-wrapped-item className="mt-5 text-xs text-gray-600">
+            Matched by the web addresses read out in the ads.
+          </p>
+        </>
+      ),
+    });
+  }
+
+  if (data.most_repeated_ad) {
+    const ad = data.most_repeated_ad;
+    slides.push({
+      key: 'repeated-ad',
+      hue: 'red',
+      body: (
+        <>
+          <Kicker>The ad you dodged most</Kicker>
+          <blockquote data-wrapped-item className="mt-5 text-2xl sm:text-3xl font-semibold leading-snug text-red-800 text-balance">
+            “{ad.text}”
+          </blockquote>
+          <div data-wrapped-item className="mt-6 text-5xl sm:text-6xl font-bold tabular-nums tracking-tight text-red-600">
+            {ad.episodes.toLocaleString()}
+          </div>
+          <p data-wrapped-item className="mt-2 text-base font-medium text-red-800">
+            episodes ran this exact line{ad.shows > 1 ? ', across ' + plural(ad.shows, 'show') : ''}.
+          </p>
+        </>
+      ),
+    });
+  }
+
   if (data.longest_ad_break) {
     const brk = data.longest_ad_break;
     slides.push({
@@ -250,6 +310,31 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
           <p data-wrapped-item className="mt-3 text-sm text-gray-600 tabular-nums">
             {formatClock(show.ad_seconds_removed)} cut across {plural(show.episodes, 'episode')}
           </p>
+        </>
+      ),
+    });
+  }
+
+  if (data.swear_jar) {
+    const jar = data.swear_jar;
+    const top = jar.top_show;
+    slides.push({
+      key: 'swear-jar',
+      hue: 'amber',
+      body: (
+        <>
+          <Kicker>Swear jar</Kicker>
+          <div className="mt-4" />
+          <BigStat hue="amber" value={jar.bleeps.toLocaleString()} unit={jar.bleeps === 1 ? 'bleep' : 'bleeps'}>
+            across {plural(jar.episodes, 'episode')} with bleeping on.
+          </BigStat>
+          <div data-wrapped-item className="mt-6 flex items-center gap-3 text-left">
+            <Artwork src={top.image_url} size="sm" />
+            <p className="text-sm text-amber-800">
+              <span className="font-semibold">{top.title}</span> filled the jar most: {plural(top.bleeps, 'bleep')}
+              {top.bleeps_per_hour != null && <>, about {Math.round(top.bleeps_per_hour).toLocaleString()} an hour</>}.
+            </p>
+          </div>
         </>
       ),
     });
@@ -470,7 +555,10 @@ export default function WrappedPage() {
             <button type="button" className="btn btn-secondary" onClick={() => go(-1)} disabled={index === 0}>
               Back
             </button>
-            <div className="flex items-center gap-1.5">
+            <span className="text-sm tabular-nums text-gray-600 sm:hidden" aria-hidden="true">
+              {index + 1} / {count}
+            </span>
+            <div className="hidden items-center gap-1.5 sm:flex">
               {slides.map((slide, i) => (
                 <button
                   key={slide.key}
