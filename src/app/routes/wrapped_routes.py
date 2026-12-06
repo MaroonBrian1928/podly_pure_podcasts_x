@@ -34,7 +34,7 @@ from app.routes.post_stats_utils import (
     parse_time_windows,
 )
 from app.wrapped_ads import AdLine, feed_identity, most_repeated_ad, top_sponsors
-from app.wrapped_rhythm import clockwork, release_hours
+from app.wrapped_rhythm import clockwork
 
 wrapped_bp = Blueprint("wrapped", __name__)
 
@@ -268,16 +268,13 @@ def _behind_the_scenes(
     guids = list({ep.guid for ep in in_year})
     # Jobs reference episodes by GUID, which can repeat across feeds; skip
     # GUIDs shared with any other episode rather than misattribute their jobs.
-    shared: set[str] = set()
-    for chunk in _chunks(guids):
-        shared.update(
-            row[0]
-            for row in db.session.query(Post.guid)
-            .filter(Post.guid.in_(chunk))
-            .group_by(Post.guid)
-            .having(db.func.count(Post.id) > 1)
-            .all()
-        )
+    shared = {
+        row[0]
+        for row in db.session.query(Post.guid)
+        .group_by(Post.guid)
+        .having(db.func.count(Post.id) > 1)
+        .all()
+    }
     jobs = 0
     seconds = 0.0
     for chunk in _chunks([guid for guid in guids if guid not in shared]):
@@ -318,7 +315,12 @@ def _behind_the_scenes(
             cost += float(total)
             calls += int(count)
             priced += int(count_priced)
-        result.update(cost_usd=round(cost, 2), model_calls=calls, priced_calls=priced)
+        result.update(
+            # Unknown spend stays null rather than reading as $0.00.
+            cost_usd=round(cost, 2) if priced else None,
+            model_calls=calls,
+            priced_calls=priced,
+        )
     if not jobs and not calls:
         return None
     return result
@@ -527,7 +529,7 @@ def build_wrapped(
         "most_repeated_ad": most_repeated_ad(ad_lines),
         "swear_jar": _swear_jar(in_year),
         "marathon_episode": _marathon(in_year),
-        "release_hours_utc": release_hours([ep.release_date for ep in in_year]),
+        "release_times": sorted(int(ep.release_date.timestamp()) for ep in in_year),
         "clockwork": clockwork(
             year_releases or [],
             {

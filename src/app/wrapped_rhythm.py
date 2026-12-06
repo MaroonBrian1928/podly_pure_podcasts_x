@@ -1,9 +1,9 @@
-"""Release-timing cards for Wrapped: when episodes drop and which shows keep
-to a schedule."""
+"""Release-schedule card for Wrapped: which shows keep to a schedule."""
 
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import pairwise
 from statistics import median
@@ -13,22 +13,28 @@ CLOCKWORK_MIN_RELEASES = 6
 CLOCKWORK_MIN_GAP_SECONDS = 3600.0
 
 
-def release_hours(release_dates: list[datetime]) -> list[int]:
-    """Releases per UTC hour of the week: index weekday * 24 + hour, Monday 0."""
-    buckets = [0] * (7 * 24)
-    for released in release_dates:
-        buckets[released.weekday() * 24 + released.hour] += 1
-    return buckets
+@dataclass(frozen=True)
+class _Rhythm:
+    typical: float
+    deviation: float
+    shortest: float
+    longest: float
 
 
-def _rhythm(dates: list[datetime]) -> tuple[float, float] | None:
-    """(median gap, mean absolute deviation from it) in seconds."""
+def _rhythm(dates: list[datetime]) -> _Rhythm | None:
+    """Gaps between releases, in seconds: median, mean absolute deviation
+    from it, and the extremes."""
     ordered = sorted(dates)
     gaps = [(b - a).total_seconds() for a, b in pairwise(ordered)]
     typical = median(gaps)
     if typical < CLOCKWORK_MIN_GAP_SECONDS:
         return None
-    return typical, sum(abs(g - typical) for g in gaps) / len(gaps)
+    return _Rhythm(
+        typical=typical,
+        deviation=sum(abs(g - typical) for g in gaps) / len(gaps),
+        shortest=min(gaps),
+        longest=max(gaps),
+    )
 
 
 def clockwork(
@@ -51,22 +57,25 @@ def clockwork(
         rhythm = _rhythm(dates)
         if rhythm is None:
             continue
-        typical, deviation = rhythm
-        scored.append((deviation / typical, feed_id, typical, deviation, len(dates)))
+        scored.append((rhythm.deviation / rhythm.typical, feed_id, rhythm, len(dates)))
     if not scored:
         return None
     scored.sort(key=lambda item: (item[0], shows[item[1]]["title"]))
 
-    def describe(item: tuple[float, int, float, float, int]) -> dict[str, Any]:
-        _, feed_id, typical, deviation, count = item
+    def describe(item: tuple[float, int, _Rhythm, int]) -> dict[str, Any]:
+        _, feed_id, rhythm, count = item
         return {
             **shows[feed_id],
             "releases": count,
-            "typical_gap_seconds": round(typical),
-            "typical_deviation_seconds": round(deviation),
+            "typical_gap_seconds": round(rhythm.typical),
+            "typical_deviation_seconds": round(rhythm.deviation),
+            "shortest_gap_seconds": round(rhythm.shortest),
+            "longest_gap_seconds": round(rhythm.longest),
         }
 
+    # Equal scores show no difference worth naming a least-predictable show.
+    differs = scored[-1][0] > scored[0][0]
     return {
         "steadiest": describe(scored[0]),
-        "most_erratic": describe(scored[-1]) if len(scored) > 1 else None,
+        "most_erratic": describe(scored[-1]) if differs else None,
     }

@@ -475,8 +475,8 @@ export interface WrappedSummary {
     image_url: string | null;
     seconds: number;
   } | null;
-  /** Releases per UTC hour of the week, index weekday * 24 + hour, Monday first. */
-  release_hours_utc: number[];
+  /** Release instants (Unix seconds) of the year's downloaded episodes. */
+  release_times: number[];
   clockwork: { steadiest: WrappedClockworkShow; most_erratic: WrappedClockworkShow | null } | null;
   behind_the_scenes: {
     jobs: number;
@@ -507,6 +507,8 @@ export interface WrappedClockworkShow {
   releases: number;
   typical_gap_seconds: number;
   typical_deviation_seconds: number;
+  shortest_gap_seconds: number;
+  longest_gap_seconds: number;
 }
 
 export interface WrappedSponsor {

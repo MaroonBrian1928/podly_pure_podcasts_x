@@ -1,24 +1,12 @@
 from datetime import UTC, datetime, timedelta
 
-from app.wrapped_rhythm import clockwork, release_hours
+from app.wrapped_rhythm import clockwork
 
 SHOWS = {
     1: {"feed_id": 1, "title": "Weekly", "image_url": None},
     2: {"feed_id": 2, "title": "Chaotic", "image_url": None},
     3: {"feed_id": 3, "title": "Rare", "image_url": None},
 }
-
-
-def test_release_hours_buckets_by_utc_weekday_and_hour() -> None:
-    thursday_7am = datetime(2026, 12, 3, 7, 30, tzinfo=UTC)
-    monday_midnight = datetime(2026, 11, 30, 0, 0, tzinfo=UTC)
-
-    buckets = release_hours([thursday_7am, thursday_7am, monday_midnight])
-
-    assert len(buckets) == 168
-    assert buckets[3 * 24 + 7] == 2
-    assert buckets[0] == 1
-    assert sum(buckets) == 3
 
 
 def test_clockwork_ranks_relative_deviation() -> None:
@@ -35,6 +23,8 @@ def test_clockwork_ranks_relative_deviation() -> None:
     assert result["steadiest"]["releases"] == 8
     assert result["steadiest"]["typical_gap_seconds"] == 7 * 86400 + 3600
     assert result["most_erratic"]["title"] == "Chaotic"
+    assert result["most_erratic"]["shortest_gap_seconds"] == 86400
+    assert result["most_erratic"]["longest_gap_seconds"] == 20 * 86400
 
 
 def test_clockwork_skips_shows_releasing_in_bursts() -> None:
@@ -42,3 +32,15 @@ def test_clockwork_skips_shows_releasing_in_bursts() -> None:
     burst = [(1, start + timedelta(minutes=i)) for i in range(10)]
 
     assert clockwork(burst, SHOWS) is None
+
+
+def test_clockwork_names_no_erratic_show_when_scores_tie() -> None:
+    start = datetime(2026, 1, 5, tzinfo=UTC)
+    weekly = [(1, start + timedelta(weeks=i)) for i in range(7)]
+    also_weekly = [(2, start + timedelta(weeks=i, hours=3)) for i in range(7)]
+
+    result = clockwork(weekly + also_weekly, SHOWS)
+
+    assert result is not None
+    assert result["steadiest"]["typical_deviation_seconds"] == 0
+    assert result["most_erratic"] is None

@@ -62,7 +62,8 @@ function formatClock(seconds: number): string {
 
 function formatSpan(seconds: number): string {
   const hours = seconds / 3600;
-  if (hours < 1) return plural(Math.max(Math.round(seconds / 60), 1), 'minute');
+  if (seconds < 60) return plural(Math.max(Math.round(seconds), 1), 'second');
+  if (hours < 1) return plural(Math.round(seconds / 60), 'minute');
   if (hours < 48) return plural(Math.round(hours), 'hour');
   return plural(Math.round(hours / 24), 'day');
 }
@@ -77,14 +78,14 @@ const weekdayName = (day: number, style: 'long' | 'short' = 'long') =>
 const hourLabel = (hour: number) =>
   new Date(Date.UTC(2024, 0, 1, hour)).toLocaleString(undefined, { hour: 'numeric', timeZone: 'UTC' });
 
-/** Shifts UTC hour-of-week counts into the viewer's current time zone. */
-function localReleaseHours(utc: number[]): number[] {
-  const shift = Math.round(-new Date().getTimezoneOffset() / 60);
-  const local = new Array<number>(utc.length).fill(0);
-  utc.forEach((count, i) => {
-    local[(((i + shift) % utc.length) + utc.length) % utc.length] += count;
-  });
-  return local;
+/** Release counts per local hour of the week: index weekday * 24 + hour, Monday first. */
+function localReleaseHours(releaseTimes: number[]): number[] {
+  const buckets = new Array<number>(7 * 24).fill(0);
+  for (const seconds of releaseTimes) {
+    const local = new Date(seconds * 1000);
+    buckets[((local.getDay() + 6) % 7) * 24 + local.getHours()] += 1;
+  }
+  return buckets;
 }
 
 const plural = (n: number, word: string) => n.toLocaleString() + ' ' + word + (n === 1 ? '' : 's');
@@ -431,16 +432,14 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
     });
   }
 
-  const localHours = localReleaseHours(data.release_hours_utc);
+  const localHours = localReleaseHours(data.release_times);
   if (localHours.some((count) => count > 0)) {
     const byDay = [0, 1, 2, 3, 4, 5, 6].map((day) =>
       localHours.slice(day * 24, day * 24 + 24).reduce((sum, n) => sum + n, 0)
     );
-    const byHour = Array.from({ length: 24 }, (_, hour) =>
-      byDay.reduce((sum, _n, day) => sum + localHours[day * 24 + hour], 0)
-    );
     const topDay = byDay.indexOf(Math.max(...byDay));
-    const topHour = byHour.indexOf(Math.max(...byHour));
+    const topDayHours = localHours.slice(topDay * 24, topDay * 24 + 24);
+    const topHour = topDayHours.indexOf(Math.max(...topDayHours));
     const dayPeak = Math.max(...byDay, 1);
     slides.push({
       key: 'drop-day',
@@ -489,16 +488,19 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
             <Artwork src={steadiest.image_url} size="lg" />
             <div className="text-2xl font-semibold text-gray-900 text-balance">{steadiest.title}</div>
             <p className="text-sm text-gray-600 text-balance">
-              A new episode every {formatSpan(steadiest.typical_gap_seconds)}, usually within{' '}
-              {formatSpan(steadiest.typical_deviation_seconds)} of schedule.
+              A new episode every {formatSpan(steadiest.typical_gap_seconds)},{' '}
+              {steadiest.typical_deviation_seconds === 0
+                ? 'right on schedule every time.'
+                : 'usually within ' + formatSpan(steadiest.typical_deviation_seconds) + ' of schedule.'}
             </p>
           </div>
           {erratic && (
             <div data-wrapped-item className="mt-6 flex w-full max-w-sm items-center gap-3 border-t border-gray-200 pt-4 text-left">
               <Artwork src={erratic.image_url} size="sm" />
               <p className="min-w-0 text-sm text-gray-600">
-                Least predictable: <span className="font-medium text-gray-900">{erratic.title}</span>, usually every{' '}
-                {formatSpan(erratic.typical_gap_seconds)} but off by {formatSpan(erratic.typical_deviation_seconds)} on average.
+                Least predictable: <span className="font-medium text-gray-900">{erratic.title}</span>, anywhere from{' '}
+                {erratic.shortest_gap_seconds < 60 ? 'back to back' : formatSpan(erratic.shortest_gap_seconds)} to{' '}
+                {formatSpan(erratic.longest_gap_seconds)} between episodes.
               </p>
             </div>
           )}

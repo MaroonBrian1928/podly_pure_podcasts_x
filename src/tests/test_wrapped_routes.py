@@ -465,6 +465,38 @@ def test_marathon_and_release_timing(app: Any, seeded: dict[str, Any]) -> None:
     # b1 has no cut record, so its 1800 s feed duration is the longest
     assert data["marathon_episode"]["guid"] == "b1"
     assert data["marathon_episode"]["seconds"] == 1800
-    assert sum(data["release_hours_utc"]) == 4
+    assert data["release_times"] == sorted(
+        int(datetime(*ymd, tzinfo=UTC).timestamp())
+        for ymd in ((2026, 1, 10), (2026, 1, 20), (2026, 2, 5), (2026, 3, 1))
+    )
     # Alpha has 3 releases in 2026, below the clockwork minimum
     assert data["clockwork"] is None
+
+
+def test_behind_the_scenes_leaves_unrecorded_cost_unknown(
+    app: Any, seeded: dict[str, Any]
+) -> None:
+    post = Post.query.filter_by(guid="b1").one()
+    db.session.add_all(
+        [
+            _job("b1", 20),
+            ModelCall(
+                post_id=post.id,
+                model_name="m",
+                first_segment_sequence_num=0,
+                last_segment_sequence_num=1,
+                prompt="p",
+                status="success",
+                estimated_cost_usd=None,
+            ),
+        ]
+    )
+    db.session.commit()
+    _login(app, seeded["admin"])
+
+    bts = (
+        app.test_client().get("/api/wrapped?year=2026").get_json()["behind_the_scenes"]
+    )
+
+    assert bts["cost_usd"] is None
+    assert (bts["model_calls"], bts["priced_calls"]) == (1, 0)
