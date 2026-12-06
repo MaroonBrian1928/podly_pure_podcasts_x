@@ -500,3 +500,16 @@ def test_behind_the_scenes_leaves_unrecorded_cost_unknown(
 
     assert bts["cost_usd"] is None
     assert (bts["model_calls"], bts["priced_calls"]) == (1, 0)
+
+
+def test_sponsor_linked_in_feed_description_still_counts(
+    app: Any, seeded: dict[str, Any]
+) -> None:
+    seeded["beta"].description = "Sponsored by Quince. Visit quince.com."
+    posts = {p.guid: p for p in Post.query.all()}
+    _ad_line(posts["b1"], 1, "Go to quince.com for free shipping.")
+    db.session.commit()
+
+    data = app.test_client().get("/api/wrapped?year=2026").get_json()
+
+    assert [s["name"] for s in data["sponsors"]] == ["Quince"]

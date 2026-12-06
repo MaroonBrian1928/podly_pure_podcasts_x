@@ -33,15 +33,12 @@ def test_sponsors_skip_platforms_and_shows_promoting_themselves() -> None:
     lines = _lines(
         (1, 10, "Support us at patreon.com slash show."),
         (2, 10, "Get the book at romanmars.com."),
-        (3, 10, "Merch is at 99pi.org."),
+        (3, 10, "Hear more at simplecast.com."),
         (4, 10, "Try article.com slash 99."),
     )
     identities = {
         10: feed_identity(
-            "99% Invisible",
-            "Roman Mars",
-            "Learn more at 99pi.org.",
-            "https://feeds.simplecast.com/abc",
+            "99% Invisible", "Roman Mars", "https://feeds.example-host.com/abc"
         )
     }
 
@@ -57,10 +54,10 @@ def test_unmatched_spelled_out_domain_is_dropped() -> None:
 
 
 def test_feed_identity_does_not_match_inside_words() -> None:
-    names = feed_identity("Matter of Fact", None, "A show about matter.", None)
+    names = feed_identity("Matter of Fact", None, "https://feeds.example.com/x")
 
     assert "att" not in names
-    assert "matteroffact" in names
+    assert names == {"matteroffact", "feeds", "example", "com"}
 
 
 def test_most_repeated_ad_counts_episodes_not_reads() -> None:
@@ -92,7 +89,7 @@ def test_self_promotion_only_excluded_on_the_promoting_show() -> None:
         (1, 10, "Get tickets at nosuchthing.com."),
         (2, 20, "Support comes from nosuchthing.com."),
     )
-    identities = {10: feed_identity("No Such Thing", None, None, None)}
+    identities = {10: feed_identity("No Such Thing", None, None)}
 
     result = top_sponsors(lines, identities, {10: "No Such Thing", 20: "Other"})
 

@@ -344,9 +344,7 @@ def _load_feed_identities(feed_ids: set[int]) -> dict[int, set[str]]:
     if not feed_ids:
         return {}
     rows = (
-        db.session.query(
-            Feed.id, Feed.title, Feed.author, Feed.description, Feed.rss_url
-        )
+        db.session.query(Feed.id, Feed.title, Feed.author, Feed.rss_url)
         .filter(Feed.id.in_(feed_ids))
         .all()
     )
