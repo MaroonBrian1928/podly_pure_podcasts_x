@@ -1,3 +1,35 @@
+# [3.3.0](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/compare/v3.2.0...v3.3.0) (2026-12-06)
+
+
+### Bug Fixes
+
+* **audio:** name transcription chunks for the source codec ([271b2ae](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/271b2ae96491beb15fdcbee338f8f62e36702b2b))
+* **auth:** accept feed tokens for episode GUIDs containing slashes ([#288](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/issues/288)) ([85f5d1b](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/85f5d1b4f4f6076a043f9f5cd724b7dcfbca7f41)), closes [#272](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/issues/272)
+* **auth:** accept feed tokens only on GET and HEAD ([f89d328](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/f89d3282dd8da10dae06d0ab08d46938cdc051c7))
+* **auth:** scope the session original-audio link and drop an unused resolver ([a00e83e](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/a00e83ea8dd77e015bcba8f8a832d364d62dc3e2))
+* **billing:** keep Stripe webhook verification details out of logs ([382adc3](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/382adc383d4d27eead2aac34add6f5756fecc257))
+* **billing:** read Stripe SDK objects as dicts ([448318b](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/448318bbb91a1d0ac0bc7949b4f2ca6d374c39a2))
+* **classifier:** match ad predictions that point inside a segment ([2e224ee](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/2e224eee8fb75b5ffb9c0528d5a2b29e76f6e54c))
+* keep feed tokens and audio tracks consistent across feeds and cut paths ([53cefa7](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/53cefa74d98ffea2900ad3a2f34ec20a190b4a90))
+* **llm:** drop sampling params for models that reject them ([#294](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/issues/294)) ([ce18680](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/ce18680fc04f2d87baea030edffe830e5e290198))
+* **processor:** close the remaining paths that publish unclassified audio ([388795b](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/388795bc023e1e62045acbbb58d3cbc42819eb0e))
+* **processor:** fail empty transcription chunks and keep skipped ad marks ([fc58595](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/fc585954a98cecb614c2294b4d24211a32189b3a))
+* **processor:** judge transcript coverage by untranscribed speech ([2f73e54](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/2f73e544eacea9d16780a7c96e299b72898aba30))
+* **processor:** never publish an episode whose ad classification is incomplete ([814dc0f](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/814dc0f107f65eb70e5b110b1d070c523b0a27d6))
+* **processor:** recover from coverage failures and tighten answer checks ([4f11419](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/4f114194456f51da5d89bd033f725b5639329586))
+* scope episode tokens to their feed, split the probed track, resolve routed models ([9335dee](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/9335dee0708bd411dd25d4d686bc45a853595858))
+* **wrapped:** address review findings ([4ac692e](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/4ac692eb7574b8b2ff4b78d25668c48a7b037963))
+* **wrapped:** merge overlapping chapter cuts, reject bad years, neutral sponsor copy ([1a2419e](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/1a2419e5c12f095eacf6bb05c5de0ab30a603810))
+* **wrapped:** per-release local times, unknown spend, clearer schedule card ([8eea6c1](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/8eea6c1bc391a18a3248cfe91499950cca566a99))
+* **wrapped:** scope queries by year and count implicit feed-1 membership ([4a1846f](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/4a1846fce378b182a920adfc3ba0733b853f9841))
+
+
+### Features
+
+* **wrapped:** add a yearly Wrapped summary of downloaded episodes ([2be1bf1](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/2be1bf14abdb106c82256fe08dd6ae0372de5194))
+* **wrapped:** add marathon, drop day, clockwork and behind-the-scenes cards ([07be6a0](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/07be6a096e5fa0d204c358ac41b4560278da85f2))
+* **wrapped:** add sponsor, repeated-ad and swear-jar cards ([a43c33c](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/a43c33cec8ff66a936a373d159617267e1273cdc))
+
 # [3.2.0](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/compare/v3.1.1...v3.2.0) (2026-10-30)
 
 
