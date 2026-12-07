@@ -441,6 +441,12 @@ fn delete_feed_cascade(
         )
         .map_err(database_error)?;
     transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint WHERE post_id IN (SELECT id FROM post WHERE feed_id=?1)",
+            [feed_id],
+        )
+        .map_err(database_error)?;
+    transaction
         .execute("DELETE FROM post WHERE feed_id=?1", [feed_id])
         .map_err(database_error)?;
     transaction
@@ -1158,6 +1164,7 @@ mod tests {
                  CREATE TABLE identification(id INTEGER PRIMARY KEY,transcript_segment_id INTEGER NOT NULL);
                  CREATE TABLE model_call(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL);
                  CREATE TABLE audio_segment(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL,model_call_id INTEGER);
+                 CREATE TABLE speaker_voiceprint(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL);
                 ",
             )
             .unwrap();

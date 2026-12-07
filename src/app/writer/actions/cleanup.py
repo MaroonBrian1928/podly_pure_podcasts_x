@@ -17,6 +17,7 @@ from app.models import (
     ModelCall,
     Post,
     ProcessingJob,
+    SpeakerVoiceprint,
     TranscriptSegment,
 )
 from shared.processing_paths import (
@@ -152,6 +153,9 @@ def clear_post_processing_data_action(params: dict[str, Any]) -> dict[str, Any]:
         ).delete(synchronize_session=False)
 
     db.session.query(AudioSegment).filter_by(post_id=post.id).delete()
+    db.session.query(SpeakerVoiceprint).filter_by(
+        post_id=post.id, source="server"
+    ).delete()
 
     # Model calls
     db.session.query(ModelCall).filter_by(post_id=post.id).delete()

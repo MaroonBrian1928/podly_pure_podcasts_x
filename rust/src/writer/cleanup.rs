@@ -191,6 +191,12 @@ fn clear_post_processing_data_inner(
         .execute("DELETE FROM audio_segment WHERE post_id=?1", [post_id])
         .map_err(database_error)?;
     transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint WHERE post_id=?1 AND source='server'",
+            [post_id],
+        )
+        .map_err(database_error)?;
+    transaction
         .execute("DELETE FROM model_call WHERE post_id=?1", [post_id])
         .map_err(database_error)?;
     transaction
@@ -218,6 +224,12 @@ fn clear_post_processing_data_keep_transcript(
     delete_identifications_for_post(transaction, post_id)?;
     transaction
         .execute("DELETE FROM audio_segment WHERE post_id=?1", [post_id])
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint WHERE post_id=?1 AND source='server'",
+            [post_id],
+        )
         .map_err(database_error)?;
     delete_non_whisper_model_calls(transaction, post_id)?;
     transaction
@@ -551,6 +563,10 @@ mod tests {
                     id INTEGER PRIMARY KEY AUTOINCREMENT,transcript_segment_id INTEGER NOT NULL
                  );
                  CREATE TABLE audio_segment(id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL);
+                 CREATE TABLE speaker_voiceprint(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL,
+                    source VARCHAR(16) NOT NULL
+                 );
                  CREATE TABLE model_call(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL,
                     model_name TEXT NOT NULL,prompt TEXT NOT NULL

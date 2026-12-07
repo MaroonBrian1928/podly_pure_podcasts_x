@@ -94,3 +94,27 @@ from .users import set_user_role_action as set_user_role_action
 from .users import update_user_last_active_action as update_user_last_active_action
 from .users import update_user_password_action as update_user_password_action
 from .users import upsert_discord_user_action as upsert_discord_user_action
+from .voiceprints import (
+    assign_voiceprints_identity_action as assign_voiceprints_identity_action,
+)
+from .voiceprints import (
+    merge_speaker_identities_action as merge_speaker_identities_action,
+)
+from .voiceprints import (
+    name_speaker_voiceprint_action as name_speaker_voiceprint_action,
+)
+from .voiceprints import (
+    reject_voiceprint_suggestion_action as reject_voiceprint_suggestion_action,
+)
+from .voiceprints import (
+    rename_speaker_identity_action as rename_speaker_identity_action,
+)
+from .voiceprints import (
+    replace_server_voiceprints_action as replace_server_voiceprints_action,
+)
+from .voiceprints import (
+    update_voiceprint_matches_action as update_voiceprint_matches_action,
+)
+from .voiceprints import (
+    upsert_voiceprints_backfill_action as upsert_voiceprints_backfill_action,
+)

@@ -1,0 +1,458 @@
+"""Writer actions for speaker identities and voiceprints."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import math
+from datetime import UTC, datetime
+from typing import Any
+
+from app.extensions import db
+from app.models import Post, SpeakerIdentity, SpeakerVoiceprint
+
+_VALID_BACKFILL_STATUSES = frozenset({"verified", "auto"})
+_VALID_MATCH_STATUSES = frozenset({"auto", "verified", "review", "unknown"})
+
+
+def _utc_now_naive() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _decode_embedding_bytes(raw_b64: Any, dim: int) -> bytes:
+    if not isinstance(raw_b64, str) or not raw_b64:
+        raise ValueError("embedding_b64 must be a non-empty base64 string")
+    if dim <= 0:
+        raise ValueError("dim must be a positive integer")
+    try:
+        blob = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        raise ValueError(f"invalid embedding_b64: {exc}") from exc
+    expected_len = dim * 4
+    if len(blob) != expected_len:
+        raise ValueError(
+            f"embedding byte length {len(blob)} does not match dim {dim} ({expected_len} bytes)"
+        )
+    return blob
+
+
+def _optional_finite_float(value: Any, field_name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number or null")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"{field_name} must be finite")
+    return parsed
+
+
+def _get_or_create_identity(name: str) -> SpeakerIdentity:
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("identity_name must be a non-empty string")
+    existing = (
+        db.session.query(SpeakerIdentity)
+        .filter(SpeakerIdentity.name == cleaned)
+        .first()
+    )
+    if existing is not None:
+        return existing
+    identity = SpeakerIdentity(name=cleaned, created_at=_utc_now_naive())
+    db.session.add(identity)
+    db.session.flush()
+    return identity
+
+
+def replace_server_voiceprints_action(params: dict[str, Any]) -> dict[str, Any]:
+    post_id = params.get("post_id")
+    model = params.get("model")
+    space = params.get("space")
+    voiceprints = params.get("voiceprints")
+
+    if post_id is None or isinstance(post_id, bool):
+        raise ValueError("post_id is required")
+    post_id_i = int(post_id)
+
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty string")
+    if not isinstance(space, str) or not space.strip():
+        raise ValueError("space must be a non-empty string")
+    if not isinstance(voiceprints, list):
+        raise ValueError("voiceprints must be a list")
+
+    post = db.session.get(Post, post_id_i)
+    if post is None:
+        raise ValueError(f"Post {post_id_i} not found")
+
+    model_s = model.strip()
+    space_s = space.strip()
+
+    db.session.query(SpeakerVoiceprint).filter(
+        SpeakerVoiceprint.post_id == post_id_i,
+        SpeakerVoiceprint.source == "server",
+    ).delete(synchronize_session=False)
+
+    now = _utc_now_naive()
+    replaced = 0
+    for item in voiceprints:
+        if not isinstance(item, dict):
+            raise ValueError("each voiceprint must be an object")
+        raw_label = item.get("speaker_label")
+        if not isinstance(raw_label, str) or not raw_label.strip():
+            raise ValueError("speaker_label must be a non-empty string")
+        label = raw_label.strip()
+        raw_dim = item.get("dim")
+        if raw_dim is None or isinstance(raw_dim, bool):
+            raise ValueError("dim must be a positive integer")
+        dim_i = int(raw_dim)
+        blob = _decode_embedding_bytes(item.get("embedding_b64"), dim_i)
+        clean_seconds = _optional_finite_float(
+            item.get("clean_seconds"), "clean_seconds"
+        )
+
+        existing = (
+            db.session.query(SpeakerVoiceprint)
+            .filter_by(post_id=post_id_i, speaker_label=label, model=model_s)
+            .first()
+        )
+        if existing is not None:
+            existing.space = space_s
+            existing.dim = dim_i
+            existing.embedding = blob
+            existing.clean_seconds = clean_seconds
+            existing.source = "server"
+            existing.identity_id = None
+            existing.match_score = None
+            existing.match_status = None
+            existing.created_at = now
+        else:
+            db.session.add(
+                SpeakerVoiceprint(
+                    post_id=post_id_i,
+                    speaker_label=label,
+                    model=model_s,
+                    space=space_s,
+                    dim=dim_i,
+                    embedding=blob,
+                    clean_seconds=clean_seconds,
+                    source="server",
+                    identity_id=None,
+                    match_score=None,
+                    match_status=None,
+                    created_at=now,
+                )
+            )
+        replaced += 1
+
+    db.session.flush()
+    return {"post_id": post_id_i, "replaced": replaced}
+
+
+def _resolve_backfill_identity(item: dict[str, Any]) -> tuple[int | None, str | None]:
+    identity_name = item.get("identity_name")
+    match_status = item.get("match_status")
+    if identity_name is None:
+        if match_status is not None:
+            raise ValueError("match_status cannot be set without identity_name")
+        return None, None
+    if not isinstance(identity_name, str) or not identity_name.strip():
+        raise ValueError("identity_name must be a non-empty string or null")
+    identity = _get_or_create_identity(identity_name)
+    if match_status is None:
+        return int(identity.id), "verified"
+    if (
+        not isinstance(match_status, str)
+        or match_status not in _VALID_BACKFILL_STATUSES
+    ):
+        raise ValueError("match_status for named backfill must be 'verified' or 'auto'")
+    return int(identity.id), match_status
+
+
+def _require_non_empty_field(item: dict[str, Any], key: str) -> str:
+    value = item.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} must be a non-empty string")
+    return value.strip()
+
+
+def _upsert_single_backfill_item(item: Any, now: datetime) -> None:
+    if not isinstance(item, dict):
+        raise ValueError("each backfill item must be an object")
+    raw_post_id = item.get("post_id")
+    if raw_post_id is None or isinstance(raw_post_id, bool):
+        raise ValueError("post_id is required")
+    post_id_i = int(raw_post_id)
+    if db.session.get(Post, post_id_i) is None:
+        raise ValueError(f"Post {post_id_i} not found")
+
+    label = _require_non_empty_field(item, "speaker_label")
+    model_s = _require_non_empty_field(item, "model")
+    space_s = _require_non_empty_field(item, "space")
+
+    raw_dim = item.get("dim")
+    if raw_dim is None or isinstance(raw_dim, bool):
+        raise ValueError("dim must be a positive integer")
+    dim_i = int(raw_dim)
+    blob = _decode_embedding_bytes(item.get("embedding_b64"), dim_i)
+    clean_seconds = _optional_finite_float(item.get("clean_seconds"), "clean_seconds")
+    identity_id, resolved_status = _resolve_backfill_identity(item)
+
+    existing = (
+        db.session.query(SpeakerVoiceprint)
+        .filter_by(post_id=post_id_i, speaker_label=label, model=model_s)
+        .first()
+    )
+    if existing is not None:
+        existing.space = space_s
+        existing.dim = dim_i
+        existing.embedding = blob
+        existing.clean_seconds = clean_seconds
+        existing.source = "backfill"
+        existing.identity_id = identity_id
+        existing.match_score = None
+        existing.match_status = resolved_status
+        existing.created_at = now
+    else:
+        db.session.add(
+            SpeakerVoiceprint(
+                post_id=post_id_i,
+                speaker_label=label,
+                model=model_s,
+                space=space_s,
+                dim=dim_i,
+                embedding=blob,
+                clean_seconds=clean_seconds,
+                source="backfill",
+                identity_id=identity_id,
+                match_score=None,
+                match_status=resolved_status,
+                created_at=now,
+            )
+        )
+
+
+def upsert_voiceprints_backfill_action(params: dict[str, Any]) -> dict[str, Any]:
+    items = params.get("items")
+    if not isinstance(items, list):
+        raise ValueError("items must be a list")
+
+    now = _utc_now_naive()
+    for item in items:
+        _upsert_single_backfill_item(item, now)
+
+    db.session.flush()
+    return {"upserted": len(items)}
+
+
+def name_speaker_voiceprint_action(params: dict[str, Any]) -> dict[str, Any]:
+    post_id = params.get("post_id")
+    speaker_label = params.get("speaker_label")
+    identity_name = params.get("identity_name")
+    model = params.get("model")
+
+    if post_id is None or isinstance(post_id, bool):
+        raise ValueError("post_id is required")
+    post_id_i = int(post_id)
+
+    if not isinstance(speaker_label, str) or not speaker_label.strip():
+        raise ValueError("speaker_label must be a non-empty string")
+    if not isinstance(identity_name, str) or not identity_name.strip():
+        raise ValueError("identity_name must be a non-empty string")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise ValueError("model must be a non-empty string or null")
+
+    label = speaker_label.strip()
+    name = identity_name.strip()
+
+    query = db.session.query(SpeakerVoiceprint).filter(
+        SpeakerVoiceprint.post_id == post_id_i,
+        SpeakerVoiceprint.speaker_label == label,
+    )
+    if model is not None:
+        query = query.filter(SpeakerVoiceprint.model == model.strip())
+
+    rows = query.all()
+    if not rows:
+        raise ValueError(
+            f"No voiceprint found for post {post_id_i} and speaker_label {label!r}"
+        )
+
+    identity = _get_or_create_identity(name)
+    for row in rows:
+        row.identity_id = int(identity.id)
+        row.match_status = "verified"
+        row.match_score = None
+
+    db.session.flush()
+    return {
+        "identity_id": int(identity.id),
+        "identity_name": name,
+        "updated": len(rows),
+    }
+
+
+def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
+    updates = params.get("updates")
+    if not isinstance(updates, list):
+        raise ValueError("updates must be a list")
+
+    updated = 0
+    for item in updates:
+        if not isinstance(item, dict):
+            raise ValueError("each match update must be an object")
+        raw_id = item.get("id")
+        if raw_id is None or isinstance(raw_id, bool):
+            raise ValueError("id is required")
+        vp_id = int(raw_id)
+
+        raw_identity_id = item.get("identity_id")
+        if raw_identity_id is not None and isinstance(raw_identity_id, bool):
+            raise ValueError("identity_id must be an integer or null")
+        identity_id = int(raw_identity_id) if raw_identity_id is not None else None
+
+        match_score = _optional_finite_float(item.get("match_score"), "match_score")
+        match_status = item.get("match_status")
+        if match_status is not None and (
+            not isinstance(match_status, str)
+            or match_status not in _VALID_MATCH_STATUSES
+        ):
+            raise ValueError("invalid match_status")
+
+        row = db.session.get(SpeakerVoiceprint, vp_id)
+        if row is None or row.match_status == "verified":
+            continue
+
+        row.identity_id = identity_id
+        row.match_score = match_score
+        row.match_status = match_status
+        updated += 1
+
+    db.session.flush()
+    return {"updated": updated}
+
+
+def _parse_voiceprint_id_list(raw: Any) -> list[int]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("voiceprint_ids must be a non-empty list of integers")
+    ids: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        if item is None or isinstance(item, bool):
+            raise ValueError("voiceprint_ids must contain integers")
+        vp_id = int(item)
+        if vp_id not in seen:
+            seen.add(vp_id)
+            ids.append(vp_id)
+    return ids
+
+
+def assign_voiceprints_identity_action(params: dict[str, Any]) -> dict[str, Any]:
+    vp_ids = _parse_voiceprint_id_list(params.get("voiceprint_ids"))
+    raw_name = params.get("identity_name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ValueError("identity_name must be a non-empty string")
+    name = raw_name.strip()
+
+    rows = (
+        db.session.query(SpeakerVoiceprint)
+        .filter(SpeakerVoiceprint.id.in_(vp_ids))
+        .all()
+    )
+    if not rows:
+        raise ValueError("No matching voiceprints found")
+
+    identity = _get_or_create_identity(name)
+    for row in rows:
+        row.identity_id = int(identity.id)
+        row.match_status = "verified"
+        row.match_score = None
+
+    db.session.flush()
+    return {
+        "identity_id": int(identity.id),
+        "identity_name": name,
+        "updated": len(rows),
+    }
+
+
+def reject_voiceprint_suggestion_action(params: dict[str, Any]) -> dict[str, Any]:
+    vp_ids = _parse_voiceprint_id_list(params.get("voiceprint_ids"))
+    rows = (
+        db.session.query(SpeakerVoiceprint)
+        .filter(SpeakerVoiceprint.id.in_(vp_ids))
+        .all()
+    )
+    updated = 0
+    for row in rows:
+        if row.match_status == "verified":
+            continue
+        row.identity_id = None
+        row.match_score = None
+        row.match_status = "unknown"
+        updated += 1
+
+    db.session.flush()
+    return {"updated": updated}
+
+
+def rename_speaker_identity_action(params: dict[str, Any]) -> dict[str, Any]:
+    raw_id = params.get("identity_id")
+    if raw_id is None or isinstance(raw_id, bool):
+        raise ValueError("identity_id is required")
+    identity_id = int(raw_id)
+
+    raw_name = params.get("new_name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ValueError("new_name must be a non-empty string")
+    new_name = raw_name.strip()
+
+    identity = db.session.get(SpeakerIdentity, identity_id)
+    if identity is None:
+        raise ValueError(f"Identity {identity_id} not found")
+
+    conflict = (
+        db.session.query(SpeakerIdentity)
+        .filter(SpeakerIdentity.name == new_name, SpeakerIdentity.id != identity_id)
+        .first()
+    )
+    if conflict is not None:
+        raise ValueError(f"Identity name '{new_name}' already exists")
+
+    identity.name = new_name
+    db.session.flush()
+    return {"identity_id": identity_id, "name": new_name}
+
+
+def merge_speaker_identities_action(params: dict[str, Any]) -> dict[str, Any]:
+    raw_source = params.get("source_identity_id")
+    raw_target = params.get("target_identity_id")
+    if raw_source is None or isinstance(raw_source, bool):
+        raise ValueError("source_identity_id is required")
+    if raw_target is None or isinstance(raw_target, bool):
+        raise ValueError("target_identity_id is required")
+
+    source_id = int(raw_source)
+    target_id = int(raw_target)
+    if source_id == target_id:
+        raise ValueError("source_identity_id and target_identity_id must differ")
+
+    source = db.session.get(SpeakerIdentity, source_id)
+    if source is None:
+        raise ValueError(f"Source identity {source_id} not found")
+    target = db.session.get(SpeakerIdentity, target_id)
+    if target is None:
+        raise ValueError(f"Target identity {target_id} not found")
+
+    reassigned = (
+        db.session.query(SpeakerVoiceprint)
+        .filter(SpeakerVoiceprint.identity_id == source_id)
+        .update({"identity_id": target_id}, synchronize_session=False)
+    )
+    db.session.delete(source)
+    db.session.flush()
+    return {
+        "source_identity_id": source_id,
+        "target_identity_id": target_id,
+        "reassigned": int(reassigned),
+    }

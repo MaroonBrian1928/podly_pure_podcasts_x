@@ -16,6 +16,7 @@ from app.models import (
     ModelCall,
     Post,
     ProcessingJob,
+    SpeakerVoiceprint,
     TranscriptSegment,
     UserFeed,
 )
@@ -367,6 +368,10 @@ def delete_feed_cascade_action(params: dict[str, Any]) -> dict[str, Any]:
             db.session.query(ProcessingJob).filter(
                 ProcessingJob.id.in_(job_ids)
             ).delete(synchronize_session=False)
+
+        db.session.query(SpeakerVoiceprint).filter(
+            SpeakerVoiceprint.post_id.in_(post_ids)
+        ).delete(synchronize_session=False)
 
         db.session.query(Post).filter(Post.id.in_(post_ids)).delete(
             synchronize_session=False
