@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
+mod voiceprint_match;
+
 #[derive(Parser)]
 #[command(name = "podly_tools")]
 #[command(about = "Short-lived Podly helper process for file-heavy work")]
@@ -32,6 +34,18 @@ enum Commands {
     Stats(StatsCommand),
     Transcript(TranscriptCommand),
     Chapters(ChaptersCommand),
+    Voices(VoicesCommand),
+}
+
+#[derive(Args)]
+struct VoicesCommand {
+    #[command(subcommand)]
+    command: VoicesSubcommand,
+}
+
+#[derive(Subcommand)]
+enum VoicesSubcommand {
+    Match(voiceprint_match::MatchArgs),
 }
 
 #[derive(Args)]
@@ -805,6 +819,9 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Voices(voices) => match voices.command {
+            VoicesSubcommand::Match(args) => print_json(&voiceprint_match::run(args)?),
+        },
         Commands::Audio(audio) => match audio.command {
             AudioSubcommand::Probe(args) => print_json(&probe_audio_path(&args.input)?),
             AudioSubcommand::Cut(args) => print_json(&cut_audio(args)?),

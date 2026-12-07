@@ -18,9 +18,17 @@ from flask_migrate import downgrade as alembic_downgrade
 from flask_migrate import upgrade as alembic_upgrade
 
 from app.extensions import db, migrate
-from app.models import Feed, Post, SpeakerIdentity, SpeakerVoiceprint, TranscriptSegment
+from app.models import (
+    Feed,
+    Post,
+    SpeakerIdentity,
+    SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
+    TranscriptSegment,
+)
 from app.routes.post_routes import post_bp
 from app.voiceprints_cli import register_cli as register_voiceprints_cli
+from podcast_processor import voiceprints as voiceprints_module
 from podcast_processor.transcribe import (
     OpenAIWhisperTranscriber,
     Segment,
@@ -438,6 +446,193 @@ def test_score_against_identity_uses_max_of_centroid_and_top3_mean() -> None:
     v2 = _unit_2d(math.radians(-30))
     assert math.isclose(score_against_identity((1.0, 0.0), [v1, v2]), 1.0, abs_tol=1e-6)
     assert cosine_similarity((1.0, 0.0), v1) < 0.9
+
+
+def test_rejected_identity_is_excluded_before_candidate_scoring() -> None:
+    candidate = MatchCandidate(3, 2, "SPEAKER_00", "model", 2, (1.0, 0.0))
+    gallery = [
+        GalleryVector(1, 10, "model", 2, (1.0, 0.0)),
+        GalleryVector(2, 20, "model", 2, (0.0, 1.0)),
+    ]
+    assert match_single_voiceprint(candidate, gallery).identity_id == 10
+    decision = match_single_voiceprint(candidate, gallery, rejected_identity_ids={10})
+    assert decision.identity_id is None
+    assert decision.match_status == "unknown"
+
+
+def test_rejected_suggestion_stays_excluded_on_rematch(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        source, target = _seed_feed_and_posts(2)
+        alice = SpeakerIdentity(name="Alice")
+        db.session.add(alice)
+        db.session.flush()
+        blob, dim = pack_embedding((1.0, 0.0))
+        reference = SpeakerVoiceprint(
+            post_id=source.id,
+            speaker_label="SPEAKER_00",
+            model="model",
+            space="model",
+            dim=dim,
+            embedding=blob,
+            source="server",
+            identity_id=alice.id,
+            match_status="verified",
+        )
+        suggestion = SpeakerVoiceprint(
+            post_id=target.id,
+            speaker_label="SPEAKER_00",
+            model="model",
+            space="model",
+            dim=dim,
+            embedding=blob,
+            source="server",
+            identity_id=alice.id,
+            match_score=1.0,
+            match_status="review",
+        )
+        db.session.add_all([reference, suggestion])
+        db.session.commit()
+        from app.writer.actions.voiceprints import reject_voiceprint_suggestion_action
+
+        reject_voiceprint_suggestion_action({"voiceprint_ids": [suggestion.id]})
+        db.session.commit()
+        assert (
+            SpeakerVoiceprintRejection.query.filter_by(
+                voiceprint_id=suggestion.id, identity_id=alice.id
+            ).count()
+            == 1
+        )
+        with (
+            patch.dict("os.environ", {"PODLY_RUST_VOICEPRINT_MATCH_ENABLED": "false"}),
+            patch.object(
+                voiceprints_module, "_persist_match_decisions", return_value=1
+            ) as persist,
+        ):
+            counts = voiceprints_module.run_matching_for_post(
+                target.id, rematch_all=True
+            )
+        assert counts["unknown"] == 1
+        assert persist.call_args.args[0][0].identity_id is None
+
+
+def test_rust_matcher_decisions_match_python_on_same_database(tmp_path: Path) -> None:
+    from shared.rust_sidecar import try_match_voiceprints
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        posts = _seed_feed_and_posts(3)
+        alice = SpeakerIdentity(name="Alice")
+        bob = SpeakerIdentity(name="Bob")
+        db.session.add_all([alice, bob])
+        db.session.flush()
+        fixtures = [
+            (posts[0], "A", (1.0, 0.0), alice.id, "verified"),
+            (posts[0], "B", (0.0, 1.0), bob.id, "verified"),
+            (posts[1], "A", (1.0, 0.0), None, "unknown"),
+            (posts[1], "B", (0.79, 0.61), None, "unknown"),
+            (posts[2], "A", (1.0, 0.0), alice.id, "auto"),
+        ]
+        for post, label, vec, identity_id, status in fixtures:
+            blob, dim = pack_embedding(vec)
+            db.session.add(
+                SpeakerVoiceprint(
+                    post_id=post.id,
+                    speaker_label=label,
+                    model="model",
+                    space="model",
+                    dim=dim,
+                    embedding=blob,
+                    source="server",
+                    identity_id=identity_id,
+                    match_status=status,
+                    match_score=0.95 if status == "auto" else None,
+                )
+            )
+        db.session.flush()
+        target = SpeakerVoiceprint.query.filter_by(
+            post_id=posts[1].id, speaker_label="A"
+        ).one()
+        db.session.add(
+            SpeakerVoiceprintRejection(voiceprint_id=target.id, identity_id=alice.id)
+        )
+        db.session.commit()
+        rows = SpeakerVoiceprint.query.order_by(
+            SpeakerVoiceprint.post_id, SpeakerVoiceprint.id
+        ).all()
+        rejected = {target.id: {alice.id}}
+        modes = [
+            (posts[1].id, False, False),
+            (None, False, False),
+            (None, True, False),
+            (None, False, True),
+        ]
+        binary = Path(__file__).resolve().parents[2] / "rust/target/debug/podly_tools"
+        with patch.dict(
+            "os.environ",
+            {
+                "PODLY_RUST_TOOLS_BIN": str(binary),
+                "PODLY_RUST_VOICEPRINT_MATCH_ENABLED": "true",
+            },
+        ):
+            for post_id, rematch_all, only_unassigned in modes:
+                rust = try_match_voiceprints(
+                    db_path=tmp_path / "voiceprints_test.db",
+                    post_id=post_id,
+                    rematch_all=rematch_all,
+                    only_unassigned=only_unassigned,
+                    auto_threshold=0.80,
+                    review_threshold=0.60,
+                    min_margin=0.10,
+                    same_post_duplicate_threshold=0.85,
+                )
+                assert rust is not None and rust["engine"] == "rust"
+                targets = {
+                    row.id
+                    for row in rows
+                    if (post_id is None or row.post_id == post_id)
+                    and (
+                        row.match_status != "verified"
+                        if rematch_all
+                        else row.identity_id is None
+                        if only_unassigned and post_id is None
+                        else row.match_status not in ("verified", "auto")
+                    )
+                }
+                expected, counts = voiceprints_module._run_matching_for_rows(
+                    rows,
+                    targets,
+                    seed_auto=not rematch_all or post_id is not None,
+                    rejected_by_voiceprint=rejected,
+                )
+                if post_id is None and not rematch_all:
+                    preserved = {
+                        row.id
+                        for row in rows
+                        if row.match_status == "review" and row.identity_id is not None
+                    }
+                    expected = [
+                        d
+                        for d in expected
+                        if d.voiceprint_id not in preserved or d.match_status == "auto"
+                    ]
+                    counts = {
+                        "matched": len(expected),
+                        "auto": 0,
+                        "review": 0,
+                        "unknown": 0,
+                    }
+                    for decision in expected:
+                        counts[decision.match_status] += 1
+                assert rust["counts"] == counts
+                assert len(rust["decisions"]) == len(expected)
+                for actual, decision in zip(rust["decisions"], expected, strict=True):
+                    assert actual["id"] == decision.voiceprint_id
+                    assert actual["identity_id"] == decision.identity_id
+                    assert actual["match_status"] == decision.match_status
+                    assert actual["match_score"] == pytest.approx(decision.match_score)
 
 
 def test_matching_thresholds_and_margin() -> None:

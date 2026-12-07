@@ -482,6 +482,7 @@ def match_single_voiceprint(
     candidate: MatchCandidate,
     gallery: Sequence[GalleryVector],
     config: VoiceprintMatchConfig | None = None,
+    rejected_identity_ids: set[int] | None = None,
 ) -> MatchDecision:
     """Score a single voiceprint against a reference gallery in the same space."""
     cfg = config or VoiceprintMatchConfig()
@@ -491,6 +492,8 @@ def match_single_voiceprint(
         if item.voiceprint_id == candidate.voiceprint_id:
             continue
         if item.space != candidate.space or item.dim != candidate.dim:
+            continue
+        if rejected_identity_ids and item.identity_id in rejected_identity_ids:
             continue
         vectors_by_identity[item.identity_id].append(item.vector)
 
@@ -542,6 +545,7 @@ def match_post_voiceprints(
     existing_verified_in_post: Mapping[int, set[str]] | None = None,
     existing_auto_in_post: Mapping[int, list[tuple[str, float]]] | None = None,
     config: VoiceprintMatchConfig | None = None,
+    rejected_by_voiceprint: Mapping[int, set[int]] | None = None,
 ) -> list[MatchDecision]:
     """Match all candidate voiceprints belonging to one post.
 
@@ -552,7 +556,13 @@ def match_post_voiceprints(
     """
     cfg = config or VoiceprintMatchConfig()
     decisions = [
-        match_single_voiceprint(candidate, gallery, cfg) for candidate in candidates
+        match_single_voiceprint(
+            candidate,
+            gallery,
+            cfg,
+            (rejected_by_voiceprint or {}).get(candidate.voiceprint_id),
+        )
+        for candidate in candidates
     ]
 
     verified_map = existing_verified_in_post or {}
@@ -624,12 +634,20 @@ def _voiceprint_row_to_vector(row: Any) -> tuple[float, ...] | None:
         return None
 
 
+def _load_rejections(session: Any, model: Any) -> dict[int, set[int]]:
+    rejected: dict[int, set[int]] = defaultdict(set)
+    for row in session.query(model).all():
+        rejected[int(row.voiceprint_id)].add(int(row.identity_id))
+    return rejected
+
+
 def _run_matching_for_rows(
     all_rows: Sequence[Any],
     target_ids: set[int],
     *,
     seed_auto: bool,
     config: VoiceprintMatchConfig | None = None,
+    rejected_by_voiceprint: Mapping[int, set[int]] | None = None,
 ) -> tuple[list[MatchDecision], dict[str, int]]:
     """Compute match decisions for ``target_ids`` across posts."""
     cfg = config or VoiceprintMatchConfig.from_env()
@@ -706,6 +724,7 @@ def _run_matching_for_rows(
             existing_verified_in_post=verified_by_post.get(post_id),
             existing_auto_in_post=existing_auto_by_post.get(post_id),
             config=cfg,
+            rejected_by_voiceprint=rejected_by_voiceprint,
         )
         for cand, decision in zip(post_candidates, post_decisions, strict=True):
             all_decisions.append(decision)
@@ -757,6 +776,51 @@ def _persist_match_decisions(decisions: Sequence[MatchDecision]) -> int:
     return updated_total
 
 
+def _try_rust_match(
+    *,
+    post_id: int | None,
+    rematch_all: bool,
+    only_unassigned: bool,
+    config: VoiceprintMatchConfig | None,
+) -> dict[str, int] | None:
+    from pathlib import Path
+
+    from app.extensions import db
+    from shared.rust_sidecar import try_match_voiceprints
+
+    database = db.engine.url.database
+    if not database or database == ":memory:":
+        return None
+    cfg = config or VoiceprintMatchConfig.from_env()
+    payload = try_match_voiceprints(
+        db_path=Path(database),
+        post_id=post_id,
+        rematch_all=rematch_all,
+        only_unassigned=only_unassigned,
+        auto_threshold=cfg.auto_threshold,
+        review_threshold=cfg.review_threshold,
+        min_margin=cfg.min_margin,
+        same_post_duplicate_threshold=cfg.same_post_duplicate_threshold,
+    )
+    if payload is None:
+        return None
+    decisions = [
+        MatchDecision(
+            voiceprint_id=int(row["id"]),
+            identity_id=row["identity_id"],
+            match_score=row["match_score"],
+            match_status=row["match_status"],
+        )
+        for row in payload["decisions"]
+    ]
+    counts = {
+        key: int(payload["counts"][key])
+        for key in ("matched", "auto", "review", "unknown")
+    }
+    counts["updated"] = _persist_match_decisions(decisions)
+    return counts
+
+
 def run_matching_for_post(
     post_id: int,
     *,
@@ -766,7 +830,16 @@ def run_matching_for_post(
 ) -> dict[str, int]:
     """Run voiceprint matching for one post and persist decisions via writer."""
     from app.extensions import db
-    from app.models import SpeakerVoiceprint
+    from app.models import SpeakerVoiceprint, SpeakerVoiceprintRejection
+
+    rust_counts = _try_rust_match(
+        post_id=post_id,
+        rematch_all=rematch_all,
+        only_unassigned=False,
+        config=config,
+    )
+    if rust_counts is not None:
+        return rust_counts
 
     all_rows = (
         db.session.query(SpeakerVoiceprint)
@@ -791,6 +864,7 @@ def run_matching_for_post(
         target_ids,
         seed_auto=True,
         config=config,
+        rejected_by_voiceprint=_load_rejections(db.session, SpeakerVoiceprintRejection),
     )
     updated = _persist_match_decisions(decisions)
     counts["updated"] = updated
@@ -821,7 +895,16 @@ def run_matching_all(
     promoted to ``auto`` (never demoted to ``unknown``).
     """
     from app.extensions import db
-    from app.models import SpeakerVoiceprint
+    from app.models import SpeakerVoiceprint, SpeakerVoiceprintRejection
+
+    rust_counts = _try_rust_match(
+        post_id=None,
+        rematch_all=rematch_all,
+        only_unassigned=only_unassigned,
+        config=config,
+    )
+    if rust_counts is not None:
+        return rust_counts
 
     all_rows = (
         db.session.query(SpeakerVoiceprint)
@@ -856,6 +939,7 @@ def run_matching_all(
         target_ids,
         seed_auto=not rematch_all,
         config=config,
+        rejected_by_voiceprint=_load_rejections(db.session, SpeakerVoiceprintRejection),
     )
     if preserved_review_ids:
         filtered: list[MatchDecision] = []
