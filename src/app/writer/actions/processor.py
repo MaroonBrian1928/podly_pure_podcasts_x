@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.extensions import db
 from app.memory_pressure import collect_incremental
+from app.model_call_utils import WHISPER_TRANSCRIPTION_PROMPT
 from app.models import (
     AudioSegment,
     Identification,
@@ -127,6 +128,37 @@ def delete_model_calls_for_post_by_model_name_action(
     )
     db.session.flush()
     return {"deleted": int(deleted or 0)}
+
+
+def _delete_colliding_whisper_model_calls(
+    *,
+    post_id: int,
+    model_name: str,
+    first_seq: int,
+    last_seq: int,
+    keep_id: int,
+) -> None:
+    colliding_ids = [
+        row_id
+        for (row_id,) in db.session.query(ModelCall.id)
+        .filter(
+            ModelCall.post_id == post_id,
+            ModelCall.model_name == model_name,
+            ModelCall.first_segment_sequence_num == first_seq,
+            ModelCall.last_segment_sequence_num == last_seq,
+            ModelCall.prompt == WHISPER_TRANSCRIPTION_PROMPT,
+            ModelCall.id != keep_id,
+        )
+        .all()
+    ]
+    if not colliding_ids:
+        return
+    db.session.query(AudioSegment).filter(
+        AudioSegment.model_call_id.in_(colliding_ids)
+    ).update({AudioSegment.model_call_id: None}, synchronize_session=False)
+    db.session.query(ModelCall).filter(ModelCall.id.in_(colliding_ids)).delete(
+        synchronize_session=False
+    )
 
 
 def upsert_whisper_model_call_action(params: dict[str, Any]) -> dict[str, Any]:
@@ -449,6 +481,13 @@ def finish_transcription_replace_action(params: dict[str, Any]) -> dict[str, Any
     if model_call_id is not None:
         mc = db.session.get(ModelCall, int(model_call_id))
         if mc is not None:
+            _delete_colliding_whisper_model_calls(
+                post_id=post_id_i,
+                model_name=mc.model_name,
+                first_seq=0,
+                last_seq=segment_count - 1,
+                keep_id=int(mc.id),
+            )
             mc.first_segment_sequence_num = 0
             mc.last_segment_sequence_num = segment_count - 1
             mc.response = f"{segment_count} segments transcribed."

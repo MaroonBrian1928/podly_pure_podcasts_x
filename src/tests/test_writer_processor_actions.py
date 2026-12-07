@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 
+import pytest
+from sqlalchemy.exc import IntegrityError
+
 from app.extensions import db
 from app.models import (
     AudioSegment,
@@ -12,6 +15,7 @@ from app.models import (
     TranscriptSegment,
 )
 from app.writer.actions.processor import (
+    _delete_colliding_whisper_model_calls,
     finish_transcription_replace_action,
     finish_transcription_replace_from_artifact_action,
     insert_transcript_segments_action,
@@ -226,3 +230,167 @@ def test_replace_audio_segments_batches_and_returns_count(app, monkeypatch) -> N
 
     assert result == {"post_id": post.id, "segment_count": 2}
     assert AudioSegment.query.filter_by(post_id=post.id).count() == 2
+
+
+def test_transcription_replace_drops_conflicting_duplicate_model_calls(app) -> None:
+    post = _create_post()
+    other_history = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=5,
+        model_name="test-whisper",
+        prompt="Whisper transcription job",
+        status="success",
+    )
+    placeholder = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=-1,
+        model_name="test-whisper",
+        prompt="Whisper transcription job",
+        status="pending",
+    )
+    conflicting = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=1,
+        model_name="test-whisper",
+        prompt="Whisper transcription job",
+        status="failed_permanent",
+    )
+    db.session.add_all([other_history, placeholder, conflicting])
+    db.session.flush()
+    audio_seg = AudioSegment(
+        post_id=post.id,
+        model_call_id=conflicting.id,
+        label="speech",
+        start_time=0.0,
+        end_time=1.0,
+    )
+    db.session.add(audio_seg)
+    db.session.commit()
+
+    # Finishing replacement when another row already holds the target (0, 1) range
+    # removes only that colliding row, clears any AudioSegment FK pointing to it,
+    # and keeps older history rows with other bounds intact.
+    finish_transcription_replace_action(
+        {
+            "post_id": post.id,
+            "model_call_id": placeholder.id,
+            "segment_count": 2,
+        }
+    )
+    db.session.commit()
+
+    calls = ModelCall.query.filter_by(post_id=post.id).order_by(ModelCall.id).all()
+    assert [c.id for c in calls] == [other_history.id, placeholder.id]
+    assert calls[1].status == "success"
+    assert calls[1].last_segment_sequence_num == 1
+    db.session.refresh(audio_seg)
+    assert audio_seg.model_call_id is None
+
+
+def test_finish_transcription_replace_drops_prior_successful_whisper_call(app) -> None:
+    post = _create_post()
+    other_history = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=5,
+        model_name="test-whisper",
+        prompt="Whisper transcription job",
+        status="success",
+    )
+    prior_success = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=1,
+        model_name="test-whisper",
+        prompt="Whisper transcription job",
+        status="success",
+        response="Prior 2-segment transcript",
+    )
+    placeholder = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=-1,
+        model_name="test-whisper",
+        prompt="Whisper transcription job",
+        status="pending",
+    )
+    db.session.add_all([other_history, prior_success, placeholder])
+    db.session.flush()
+    prior_success_id = prior_success.id
+    audio_seg = AudioSegment(
+        post_id=post.id,
+        model_call_id=prior_success_id,
+        label="speech",
+        start_time=0.0,
+        end_time=1.0,
+    )
+    db.session.add(audio_seg)
+    db.session.commit()
+
+    # Re-transcription produces the same segment count (2 -> range (0, 1)):
+    # the earlier successful Whisper row is removed and the new run completes.
+    finish_transcription_replace_action(
+        {
+            "post_id": post.id,
+            "model_call_id": placeholder.id,
+            "segment_count": 2,
+        }
+    )
+    db.session.commit()
+
+    assert db.session.get(ModelCall, prior_success_id) is None
+    calls = ModelCall.query.filter_by(post_id=post.id).order_by(ModelCall.id).all()
+    assert [c.id for c in calls] == [other_history.id, placeholder.id]
+    assert calls[1].status == "success"
+    assert calls[1].last_segment_sequence_num == 1
+    db.session.refresh(audio_seg)
+    assert audio_seg.model_call_id is None
+
+
+def test_finish_transcription_replace_does_not_delete_non_whisper_model_call(
+    app,
+) -> None:
+    post = _create_post()
+    llm_call = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=1,
+        model_name="shared-model",
+        prompt="Classify podcast ads",
+        status="success",
+    )
+    whisper_placeholder = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=-1,
+        model_name="shared-model",
+        prompt="Whisper transcription job",
+        status="pending",
+    )
+    db.session.add_all([llm_call, whisper_placeholder])
+    db.session.commit()
+
+    _delete_colliding_whisper_model_calls(
+        post_id=post.id,
+        model_name="shared-model",
+        first_seq=0,
+        last_seq=1,
+        keep_id=whisper_placeholder.id,
+    )
+    db.session.flush()
+    assert db.session.get(ModelCall, llm_call.id) is not None
+
+    with pytest.raises(IntegrityError):
+        finish_transcription_replace_action(
+            {
+                "post_id": post.id,
+                "model_call_id": whisper_placeholder.id,
+                "segment_count": 2,
+            }
+        )
+    db.session.rollback()
+
+    assert db.session.get(ModelCall, llm_call.id) is not None

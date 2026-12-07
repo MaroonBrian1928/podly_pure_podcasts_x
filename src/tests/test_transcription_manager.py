@@ -211,6 +211,172 @@ def test_transcribe_new(
         assert ModelCall.query.filter_by(post_id=post.id).first().status == "success"
 
 
+def test_transcribe_replaces_failed_call_with_same_sequence_range(
+    test_config: Config, test_logger: logging.Logger, app: Flask
+) -> None:
+    with app.app_context():
+        feed = Feed(title="Retry feed", rss_url="https://example.com/retry.xml")
+        post = Post(
+            feed=feed,
+            guid="retry-existing-range",
+            title="Retry episode",
+            download_url="https://example.com/retry.mp3",
+            unprocessed_audio_path="/tmp/retry.mp3",
+        )
+        db.session.add_all([feed, post])
+        db.session.commit()
+        previous = ModelCall(
+            post_id=post.id,
+            model_name="mock_transcriber",
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=1,
+            prompt="Whisper transcription job",
+            status="failed_permanent",
+        )
+        db.session.add(previous)
+        db.session.commit()
+
+        manager = TranscriptionManager(
+            test_logger,
+            test_config,
+            db_session=db.session,
+            transcriber=MockTranscriber(
+                [
+                    Segment(start=0, end=1, text="one"),
+                    Segment(start=1, end=2, text="two"),
+                ]
+            ),
+        )
+        assert len(manager.transcribe(post)) == 2
+        calls = ModelCall.query.filter_by(post_id=post.id).all()
+        assert len(calls) == 1
+        assert calls[0].status == "success"
+        assert calls[0].last_segment_sequence_num == 1
+
+
+def test_transcribe_removes_conflicting_call_before_completing(
+    test_config: Config, test_logger: logging.Logger, app: Flask
+) -> None:
+    with app.app_context():
+        feed = Feed(title="Collision feed", rss_url="https://example.com/collision.xml")
+        post = Post(
+            feed=feed,
+            guid="collision-existing-range",
+            title="Collision episode",
+            download_url="https://example.com/collision.mp3",
+            unprocessed_audio_path="/tmp/collision.mp3",
+        )
+        db.session.add_all([feed, post])
+        db.session.commit()
+        completed = ModelCall(
+            post_id=post.id,
+            model_name="mock_transcriber",
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=1,
+            prompt="Whisper transcription job",
+            status="failed_permanent",
+        )
+        placeholder = ModelCall(
+            post_id=post.id,
+            model_name="mock_transcriber",
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=-1,
+            prompt="Whisper transcription job",
+            status="pending",
+        )
+        db.session.add_all([completed, placeholder])
+        db.session.commit()
+
+        manager = TranscriptionManager(
+            test_logger,
+            test_config,
+            db_session=db.session,
+            transcriber=MockTranscriber(
+                [
+                    Segment(start=0, end=1, text="one"),
+                    Segment(start=1, end=2, text="two"),
+                ]
+            ),
+        )
+        assert len(manager.transcribe(post)) == 2
+        calls = ModelCall.query.filter_by(post_id=post.id).all()
+        assert len(calls) == 1
+        assert calls[0].status == "success"
+        assert calls[0].last_segment_sequence_num == 1
+
+
+def test_transcribe_replaces_prior_successful_whisper_call_with_same_segment_count(
+    test_config: Config, test_logger: logging.Logger, app: Flask
+) -> None:
+    """Real collision path: prior successful Whisper row at (0, N-1) survives a
+    transcript clear, then re-transcription produces the same segment count N."""
+    with app.app_context():
+        feed = Feed(
+            title="Re-transcribe feed",
+            rss_url="https://example.com/retranscribe-success.xml",
+        )
+        post = Post(
+            feed=feed,
+            guid="retranscribe-prior-success",
+            title="Re-transcribe episode",
+            download_url="https://example.com/retranscribe-success.mp3",
+            unprocessed_audio_path="/tmp/retranscribe-success.mp3",
+        )
+        db.session.add_all([feed, post])
+        db.session.commit()
+
+        # First transcription completes and persists a successful Whisper call at (0, 1).
+        first_manager = TranscriptionManager(
+            test_logger,
+            test_config,
+            db_session=db.session,
+            transcriber=MockTranscriber(
+                [
+                    Segment(start=0, end=1, text="old one"),
+                    Segment(start=1, end=2, text="old two"),
+                ]
+            ),
+        )
+        assert len(first_manager.transcribe(post)) == 2
+        prior_calls = ModelCall.query.filter_by(post_id=post.id).all()
+        assert len(prior_calls) == 1
+        prior_call_id = prior_calls[0].id
+        assert prior_calls[0].status == "success"
+        assert prior_calls[0].first_segment_sequence_num == 0
+        assert prior_calls[0].last_segment_sequence_num == 1
+
+        # Simulate a full transcript clear that leaves the prior successful
+        # Whisper ModelCall row at (0, 1) behind.
+        TranscriptSegment.query.filter_by(post_id=post.id).delete()
+        db.session.commit()
+        assert TranscriptSegment.query.filter_by(post_id=post.id).count() == 0
+
+        # Re-transcription with the exact same segment count (2 -> range (0, 1))
+        # must complete and delete the old successful Whisper row.
+        second_manager = TranscriptionManager(
+            test_logger,
+            test_config,
+            db_session=db.session,
+            transcriber=MockTranscriber(
+                [
+                    Segment(start=0, end=1, text="fresh one"),
+                    Segment(start=1, end=2, text="fresh two"),
+                ]
+            ),
+        )
+        new_segments = second_manager.transcribe(post)
+        assert [seg.text for seg in new_segments] == ["fresh one", "fresh two"]
+
+        db.session.expire_all()
+        assert db.session.get(ModelCall, prior_call_id) is None
+        calls = ModelCall.query.filter_by(post_id=post.id).all()
+        assert len(calls) == 1
+        assert calls[0].id != prior_call_id
+        assert calls[0].status == "success"
+        assert calls[0].first_segment_sequence_num == 0
+        assert calls[0].last_segment_sequence_num == 1
+
+
 def test_transcribe_new_writes_transcript_in_chunks(
     test_config: Config,
     test_logger: logging.Logger,
