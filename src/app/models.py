@@ -196,6 +196,10 @@ class Post(db.Model):  # type: ignore[name-defined, misc]
         db.UniqueConstraint(
             "feed_id", "download_url", name="uq_post_feed_id_download_url"
         ),
+        # Non-unique index on guid: uq_post_feed_id_guid leads with feed_id, so
+        # lookups by guid alone (status polls, whitelist toggles, job joins on
+        # post_guid) would otherwise full-scan the post table.
+        db.Index("ix_post_guid", "guid"),
     )
 
     def audio_len_bytes(self) -> int:
