@@ -39,7 +39,6 @@ const LLM: &[Field] = &[
     field("classifier_chunk_overlap_seconds", Kind::Integer),
     field("classifier_output_format", Kind::Text),
     field("classifier_model", Kind::Text),
-    field("classifier_api_key", Kind::Text),
 ];
 const PROCESSING: &[Field] = &[
     field("num_segments_to_input_to_prompt", Kind::Integer),
@@ -165,12 +164,13 @@ fn update_section(
 ) -> RpcActionResult {
     require_settings_row(connection, table)?;
     let transaction = connection.unchecked_transaction().map_err(|_| db_error())?;
-    let skip_empty: &[&str] = if skip_empty_api_key {
-        &["llm_api_key", "classifier_api_key"]
-    } else {
-        &[]
-    };
-    apply_fields(&transaction, table, data, fields, skip_empty)?;
+    apply_fields(
+        &transaction,
+        table,
+        data,
+        fields,
+        skip_empty_api_key.then_some("llm_api_key"),
+    )?;
     transaction.commit().map_err(|_| db_error())?;
     Ok(Value::Null)
 }
@@ -195,7 +195,13 @@ fn update_whisper(connection: &Connection, data: &Map<String, Value>) -> RpcActi
         "groq" => WHISPER_GROQ,
         _ => &[],
     };
-    apply_fields(&transaction, "whisper_settings", data, fields, &["api_key"])?;
+    apply_fields(
+        &transaction,
+        "whisper_settings",
+        data,
+        fields,
+        Some("api_key"),
+    )?;
     transaction.commit().map_err(|_| db_error())?;
     Ok(Value::Null)
 }
@@ -227,13 +233,13 @@ fn apply_fields(
     table: &str,
     data: &Map<String, Value>,
     fields: &[Field],
-    skip_empty: &[&str],
+    skip_empty: Option<&str>,
 ) -> RpcActionResult {
     for field in fields {
         let Some(value) = data.get(field.api) else {
             continue;
         };
-        if skip_empty.contains(&field.api) && (value.is_null() || value.as_str() == Some("")) {
+        if skip_empty == Some(field.api) && (value.is_null() || value.as_str() == Some("")) {
             continue;
         }
         update_one(transaction, table, field.column, encode(value, field.kind)?)?;
@@ -461,9 +467,8 @@ mod tests {
                 classifier_max_chunk_seconds INTEGER,
                 classifier_chunk_overlap_seconds INTEGER NOT NULL,
                 classifier_output_format TEXT NOT NULL,
-                classifier_model TEXT,
-                classifier_api_key TEXT);
-             INSERT INTO llm_settings VALUES(1,NULL,'old',NULL,300,4096,3,5,NULL,0,NULL,1,0,0,0,'default',NULL,0,'offsets',NULL,'existing-clf-key');
+                classifier_model TEXT);
+             INSERT INTO llm_settings VALUES(1,NULL,'old',NULL,300,4096,3,5,NULL,0,NULL,1,0,0,0,'default',NULL,0,'offsets',NULL);
              CREATE TABLE whisper_settings(
                 id INTEGER PRIMARY KEY,whisper_type TEXT NOT NULL,remote_model TEXT NOT NULL,
                 remote_api_key TEXT,remote_base_url TEXT NOT NULL,remote_language TEXT NOT NULL,
@@ -509,8 +514,7 @@ mod tests {
                     "classifier_max_chunk_seconds": 7200,
                     "classifier_chunk_overlap_seconds": 900,
                     "classifier_output_format": "spans",
-                    "classifier_model": "openai/gpt-5-mini",
-                    "classifier_api_key": ""
+                    "classifier_model": "openai/gpt-5-mini"
                 },
                 "whisper": {"whisper_type": "remote", "model": "remote-new", "api_key": "secret"},
                 "notifications": {"enabled": "false", "apprise_urls": [" one ", "", 2]}
@@ -523,7 +527,6 @@ mod tests {
         assert_eq!(result["llm"]["classifier_chunk_overlap_seconds"], 900);
         assert_eq!(result["llm"]["classifier_output_format"], "spans");
         assert_eq!(result["llm"]["classifier_model"], "openai/gpt-5-mini");
-        assert_eq!(result["llm"]["classifier_api_key"], "existing-clf-key");
         assert_eq!(result["whisper"]["whisper_type"], "remote");
         assert_eq!(result["whisper"]["model"], "remote-new");
         assert_eq!(result["notifications"]["enabled"], true);

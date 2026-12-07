@@ -214,13 +214,6 @@ class Config(BaseModel):
             "When null, falls back to llm_model."
         ),
     )
-    classifier_api_key: str | None = Field(
-        default=DEFAULTS.CLASSIFIER_API_KEY,
-        description=(
-            "Optional API key override used only for ad classification when "
-            "classifier_model targets a different provider than llm_model."
-        ),
-    )
     enable_llm_chapter_fallback_tagging: bool = Field(
         default=DEFAULTS.ENABLE_LLM_CHAPTER_FALLBACK_TAGGING,
         description=(
@@ -301,7 +294,6 @@ class Config(BaseModel):
         return self.model_copy(
             update={
                 "llm_api_key": "X" * 10,
-                "classifier_api_key": "X" * 10 if self.classifier_api_key else None,
             },
             deep=True,
         )

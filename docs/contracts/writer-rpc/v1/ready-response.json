@@ -1,7 +1,7 @@
 {
   "version": 1,
   "backend": "rust",
-  "schema_revision": "d3a56ec73ed4",
+  "schema_revision": "08348116f946",
   "ready": true,
   "executor_ready": true,
   "queue_capacity": {
