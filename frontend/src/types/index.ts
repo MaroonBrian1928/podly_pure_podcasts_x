@@ -123,7 +123,6 @@ export interface JobManagerRun {
 
 export interface JobManagerStatus {
   run: JobManagerRun | null;
-  failed_queue_count?: number;
 }
 
 export interface FailedJobItem {

@@ -10,6 +10,7 @@ interface NeedsAttentionSectionProps {
   total: number;
   loadingMore: boolean;
   error: string | null;
+  notice?: string | null;
   retryingJobs: Set<string>;
   dismissingJobs: Set<string>;
   retryingAll: boolean;
@@ -45,6 +46,7 @@ export function NeedsAttentionSection({
   total,
   loadingMore,
   error,
+  notice,
   retryingJobs,
   dismissingJobs,
   retryingAll,
@@ -117,6 +119,12 @@ export function NeedsAttentionSection({
       {error && (
         <div className="border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700">
           {error}
+        </div>
+      )}
+
+      {notice && (
+        <div className="border-b border-blue-200 bg-blue-50 px-4 py-2 text-xs text-blue-800">
+          {notice}
         </div>
       )}
 

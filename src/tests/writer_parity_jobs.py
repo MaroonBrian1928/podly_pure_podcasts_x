@@ -40,6 +40,7 @@ _JOBS = (
     ("dismiss_failed_job", "dismiss_failed_job_non_failed_noop"),
     ("dismiss_failed_job", "dismiss_failed_job_missing_noop"),
     ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs"),
+    ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_cutoff"),
     ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_empty_noop"),
 )
 
@@ -270,6 +271,14 @@ WRITER_DIFFERENTIAL_CASES = (
         "source": "src/app/writer/actions/jobs.py:dismiss_all_failed_jobs_action",
     },
     {
+        "case_id": "action_dismiss_all_failed_jobs_cutoff",
+        "operation": "action",
+        "action": "dismiss_all_failed_jobs",
+        "owner_group": "job",
+        "owner": "dismiss_all_failed_jobs",
+        "source": "src/app/writer/actions/jobs.py:dismiss_all_failed_jobs_action",
+    },
+    {
         "case_id": "action_dismiss_all_failed_jobs_empty_noop",
         "operation": "action",
         "action": "dismiss_all_failed_jobs",
@@ -380,6 +389,7 @@ def _seed_case(pair: WriterParityPair, case_id: str) -> dict[str, Any]:
         "dismiss_already": "00000000-0000-0000-0000-000000000462",
         "dismiss_superseded": "00000000-0000-0000-0000-000000000463",
         "dismiss_unwhitelisted": "00000000-0000-0000-0000-000000000464",
+        "dismiss_after_cutoff": "00000000-0000-0000-0000-000000000465",
     }
     stale_reference_time = datetime.now(UTC).replace(tzinfo=None)
     for backend in (pair.python, pair.rust):
@@ -525,6 +535,31 @@ def _seed_case(pair: WriterParityPair, case_id: str) -> dict[str, Any]:
                     completed_at="2026-01-04 03:05:05.000000",
                     error_message="Unticked post failure",
                 )
+            elif case_id == "dismiss_all_failed_jobs_cutoff":
+                # Whitelist post_guids[1] too so we have two whitelisted failures:
+                # one at the cutoff and one arriving AFTER the cutoff.
+                connection.execute(
+                    "UPDATE post SET whitelisted=1 WHERE guid=?",
+                    (manifest.post_guids[1],),
+                )
+                _insert_job(
+                    connection,
+                    ids["dismiss_target"],
+                    manifest.post_guids[0],
+                    "failed",
+                    created_at="2026-01-04 03:04:05.000000",
+                    completed_at="2026-01-04 03:05:05.000000",
+                    error_message="At cutoff",
+                )
+                _insert_job(
+                    connection,
+                    ids["dismiss_after_cutoff"],
+                    manifest.post_guids[1],
+                    "failed",
+                    created_at="2026-01-04 03:06:00.000000",
+                    completed_at="2026-01-04 03:07:00.000000",
+                    error_message="Arrived after cutoff",
+                )
     return ids
 
 
@@ -661,6 +696,11 @@ def _transition_params(  # noqa: PLR0912 - action-specific parameter matrix
         return {"job_id": ids["dismiss_already"]}
     if case_id == "dismiss_failed_job_non_failed_noop":
         return {"job_id": manifest.job_ids[0]}
+    if case_id == "dismiss_all_failed_jobs_cutoff":
+        return {
+            "before_at": "2026-01-04T03:05:05",
+            "before_job_id": ids["dismiss_target"],
+        }
     if case_id == "dismiss_failed_job_missing_noop":
         return {"job_id": manifest.missing_job_id}
     return None
@@ -917,6 +957,9 @@ def _assert_field_effects(case_id: str, jobs: dict[str, dict[str, Any]]) -> None
         assert jobs["00000000-0000-0000-0000-000000000461"]["dismissed_at"] is not None
         assert jobs["00000000-0000-0000-0000-000000000463"]["dismissed_at"] is None
         assert jobs["00000000-0000-0000-0000-000000000464"]["dismissed_at"] is None
+    elif case_id == "dismiss_all_failed_jobs_cutoff":
+        assert jobs["00000000-0000-0000-0000-000000000461"]["dismissed_at"] is not None
+        assert jobs["00000000-0000-0000-0000-000000000465"]["dismissed_at"] is None
 
 
 def assert_writer_job_parity(observation: dict[str, Any]) -> None:

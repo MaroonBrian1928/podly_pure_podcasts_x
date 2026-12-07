@@ -348,33 +348,97 @@ def reassign_pending_jobs_action(params: dict[str, Any]) -> int:
     return reassigned
 
 
-_FAILED_QUEUE_JOB_IDS_SQL = text(
-    """
-    WITH ranked_jobs AS (
-        SELECT
-            pj.id,
-            pj.post_guid,
-            pj.status,
-            pj.dismissed_at,
-            ROW_NUMBER() OVER (
-                PARTITION BY pj.post_guid
-                ORDER BY pj.created_at DESC, pj.id DESC
-            ) AS rn
-        FROM processing_job pj
+_NORM_FAILED_AT_EXPR = """
+CASE
+    WHEN instr(replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' '), '.') > 0
+        THEN replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ')
+    ELSE replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ') || '.000000'
+END
+"""
+
+
+def _normalize_cutoff_timestamp(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("before_at must be an ISO timestamp string")
+    parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(UTC).replace(tzinfo=None)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def _resolve_bulk_cutoff(
+    params: dict[str, Any],
+) -> tuple[str | None, str | None, bool]:
+    """Return ``(cutoff_ts, cutoff_job_id, missing_cutoff_job)``."""
+    raw_before_at = params.get("before_at")
+    raw_before_job_id = params.get("before_job_id")
+    cutoff_job_id = (
+        str(raw_before_job_id)
+        if raw_before_job_id is not None and str(raw_before_job_id) != ""
+        else None
     )
-    SELECT rj.id
-    FROM ranked_jobs rj
-    WHERE rj.rn = 1
-      AND rj.status = 'failed'
-      AND rj.dismissed_at IS NULL
-      AND EXISTS (
-          SELECT 1
-          FROM post p
-          WHERE p.guid = rj.post_guid
-            AND p.whitelisted = 1
-      )
-    """
-)
+    if raw_before_at is not None and raw_before_at != "":
+        return _normalize_cutoff_timestamp(raw_before_at), cutoff_job_id, False
+    if cutoff_job_id is not None:
+        row = db.session.execute(
+            text(
+                "SELECT COALESCE(completed_at, started_at, created_at) "
+                "FROM processing_job WHERE id = :job_id"
+            ),
+            {"job_id": cutoff_job_id},
+        ).first()
+        if row is None or row[0] is None:
+            return None, cutoff_job_id, True
+        return _normalize_cutoff_timestamp(str(row[0])), cutoff_job_id, False
+    return None, None, False
+
+
+def _failed_queue_job_ids_for_cutoff(
+    cutoff_ts: str | None, cutoff_job_id: str | None
+) -> list[str]:
+    cutoff_clause = ""
+    bind: dict[str, Any] = {}
+    if cutoff_ts is not None:
+        bind["cutoff_ts"] = cutoff_ts
+        if cutoff_job_id is not None:
+            bind["cutoff_job_id"] = cutoff_job_id
+            cutoff_clause = (
+                " AND (rj.norm_failed_at < :cutoff_ts "
+                "OR (rj.norm_failed_at = :cutoff_ts AND rj.id <= :cutoff_job_id))"
+            )
+        else:
+            cutoff_clause = " AND rj.norm_failed_at <= :cutoff_ts"
+
+    sql = text(
+        f"""
+        WITH ranked_jobs AS (
+            SELECT
+                pj.id,
+                pj.post_guid,
+                pj.status,
+                pj.dismissed_at,
+                {_NORM_FAILED_AT_EXPR} AS norm_failed_at,
+                ROW_NUMBER() OVER (
+                    PARTITION BY pj.post_guid
+                    ORDER BY pj.created_at DESC, pj.id DESC
+                ) AS rn
+            FROM processing_job pj
+        )
+        SELECT rj.id
+        FROM ranked_jobs rj
+        WHERE rj.rn = 1
+          AND rj.status = 'failed'
+          AND rj.dismissed_at IS NULL
+          AND EXISTS (
+              SELECT 1
+              FROM post p
+              WHERE p.guid = rj.post_guid
+                AND p.whitelisted = 1
+          )
+          {cutoff_clause}
+        """
+    )
+    return [row[0] for row in db.session.execute(sql, bind).all()]
 
 
 def dismiss_failed_job_action(params: dict[str, Any]) -> dict[str, Any]:
@@ -426,12 +490,17 @@ def dismiss_failed_job_action(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def dismiss_all_failed_jobs_action(params: dict[str, Any]) -> dict[str, Any]:
-    """Dismiss every currently queued failed job (latest job per whitelisted post).
+    """Dismiss currently queued failed jobs up to an optional cutoff.
 
     Only sets ``processing_job.dismissed_at``; leaves all other fields untouched.
+    When ``before_at`` and/or ``before_job_id`` are supplied, failures that
+    arrived after that cutoff are left untouched in the queue.
     """
-    del params
-    job_ids = [row[0] for row in db.session.execute(_FAILED_QUEUE_JOB_IDS_SQL).all()]
+    cutoff_ts, cutoff_job_id, missing_cutoff_job = _resolve_bulk_cutoff(params)
+    if missing_cutoff_job:
+        return {"dismissed_count": 0}
+
+    job_ids = _failed_queue_job_ids_for_cutoff(cutoff_ts, cutoff_job_id)
     if not job_ids:
         return {"dismissed_count": 0}
 

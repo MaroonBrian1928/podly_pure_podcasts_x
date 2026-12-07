@@ -532,6 +532,33 @@ def try_list_failed_jobs(
     return payload
 
 
+def try_count_failed_jobs(*, db_path: Path) -> dict[str, Any] | None:
+    """Read-only count of undismissed latest failed jobs via the Rust sidecar."""
+    if not rust_jobs_enabled():
+        return None
+
+    try:
+        payload = run_podly_tools(
+            [
+                "jobs",
+                "failed-count",
+                "--db",
+                str(db_path),
+            ]
+        )
+    except RustSidecarError:
+        LOGGER.exception(
+            "Rust failed jobs count failed; falling back to Python behavior"
+        )
+        return None
+
+    count = payload.get("count")
+    if not isinstance(count, int):
+        LOGGER.error("Rust failed jobs count returned invalid payload: %r", payload)
+        return None
+    return payload
+
+
 def try_get_jobs_manager_status(*, db_path: Path) -> dict[str, Any] | None:
     """Read-only snapshot of the singleton jobs-manager run via the Rust
     sidecar. Returns the full ``{"run": <snapshot or null>}`` envelope so the

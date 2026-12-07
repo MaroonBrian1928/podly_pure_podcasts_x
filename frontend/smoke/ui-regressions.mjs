@@ -138,7 +138,10 @@ async function openPage(viewport) {
   await page.route('**/api/jobs/active*', (r) => r.fulfill({ json: jobs }));
   await page.route('**/api/config', (r) => r.fulfill({ json: config }));
   await page.route('**/api/jobs/all*', (r) => r.fulfill({ json: jobs }));
-  await page.route('**/api/jobs/failed*', (r) =>
+  await page.route('**/api/jobs/failed/count', (r) =>
+    r.fulfill({ json: { count: 0 } })
+  );
+  await page.route('**/api/jobs/failed?*', (r) =>
     r.fulfill({ json: { items: [], total: 0, limit: 50, offset: 0 } })
   );
   await page.route('**/api/jobs/cleanup/preview', (r) =>
@@ -148,7 +151,6 @@ async function openPage(viewport) {
     r.fulfill({
       json: {
         run: null,
-        failed_queue_count: 0,
       },
     })
   );
@@ -318,11 +320,14 @@ await scenario('jobs page needs attention queue (desktop)', { width: 1280, heigh
   let dismissedId = null;
   let retriedGuid = null;
 
-  await page.route('**/api/jobs/failed*', (r) =>
+  await page.route('**/api/jobs/failed?*', (r) =>
     r.fulfill({ json: { items: queue, total: queue.length, limit: 50, offset: 0 } })
   );
+  await page.route('**/api/jobs/failed/count', (r) =>
+    r.fulfill({ json: { count: queue.length } })
+  );
   await page.route('**/api/job-manager/status', (r) =>
-    r.fulfill({ json: { run: null, failed_queue_count: queue.length } })
+    r.fulfill({ json: { run: null } })
   );
   await page.route('**/api/jobs/*/dismiss', (r) => {
     const match = r.request().url().match(/\/api\/jobs\/([^/]+)\/dismiss/);

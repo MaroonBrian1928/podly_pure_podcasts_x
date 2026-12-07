@@ -106,6 +106,7 @@ def cleanup_missing_audio_paths_action(params: dict[str, Any]) -> int:
                 latest_job.error_message = None
                 latest_job.started_at = None
                 latest_job.completed_at = None
+                latest_job.dismissed_at = None
                 # Drop the previous run's stage history and reseed step 0 from
                 # the requeue moment so the UI reports the new queue wait and
                 # doesn't surface stale per-stage timings from the prior run.

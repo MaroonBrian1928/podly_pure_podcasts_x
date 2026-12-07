@@ -16,6 +16,7 @@ from app.post_cleanup import cleanup_processed_posts, count_cleanup_candidates
 from app.runtime_config import config as runtime_config
 from shared.processing_paths import get_instance_dir
 from shared.rust_sidecar import (
+    try_count_failed_jobs,
     try_get_jobs_manager_status,
     try_list_active_jobs,
     try_list_all_jobs,
@@ -72,10 +73,19 @@ def api_job_manager_status() -> ResponseReturnValue:
     if rust_payload is not None:
         return flask.jsonify(rust_payload)
     run_snapshot = build_run_status_snapshot(db.session)
-    failed_queue_count = count_failed_jobs_queue(db.session)
-    return flask.jsonify(
-        {"run": run_snapshot, "failed_queue_count": failed_queue_count}
-    )
+    return flask.jsonify({"run": run_snapshot})
+
+
+@jobs_bp.route("/api/jobs/failed/count", methods=["GET"])
+def api_count_failed_jobs() -> ResponseReturnValue:
+    _, error_response = require_admin("view failed jobs")
+    if error_response:
+        return error_response
+
+    rust_result = try_count_failed_jobs(db_path=get_instance_dir() / "sqlite3.db")
+    if rust_result is not None:
+        return flask.jsonify(rust_result)
+    return flask.jsonify({"count": count_failed_jobs_queue(db.session)})
 
 
 @jobs_bp.route("/api/jobs/failed", methods=["GET"])
@@ -143,10 +153,28 @@ def api_dismiss_all_failed_jobs() -> ResponseReturnValue:
     if error_response:
         return error_response
 
+    payload = request.get_json(silent=True)
+    before_at = payload.get("before_at") if isinstance(payload, dict) else None
+    before_job_id = payload.get("before_job_id") if isinstance(payload, dict) else None
+
     try:
-        result = get_jobs_manager().dismiss_all_failed_jobs()
+        result = get_jobs_manager().dismiss_all_failed_jobs(
+            before_at=before_at,
+            before_job_id=before_job_id,
+        )
         db.session.expire_all()
         return flask.jsonify(result), 200
+    except ValueError as e:
+        return (
+            flask.jsonify(
+                {
+                    "status": "error",
+                    "error_code": "INVALID_CUTOFF",
+                    "message": str(e),
+                }
+            ),
+            400,
+        )
     except Exception as e:  # noqa: BLE001
         logger.error("Failed to dismiss all failed jobs: %s", e)
         return (
@@ -167,14 +195,37 @@ def api_retry_all_failed_jobs() -> ResponseReturnValue:
     if error_response:
         return error_response
 
+    payload = request.get_json(silent=True)
+    before_at = payload.get("before_at") if isinstance(payload, dict) else None
+    before_job_id = payload.get("before_job_id") if isinstance(payload, dict) else None
+    raw_limit = payload.get("limit") if isinstance(payload, dict) else None
+    try:
+        limit = int(raw_limit) if raw_limit is not None else 100
+    except TypeError, ValueError:
+        limit = 100
+
     user_id = getattr(user, "id", None)
     try:
         result = get_jobs_manager().retry_all_failed_jobs(
             requested_by_user_id=user_id,
             billing_user_id=user_id,
+            before_at=before_at,
+            before_job_id=before_job_id,
+            limit=limit,
         )
         db.session.expire_all()
         return flask.jsonify(result), 200
+    except ValueError as e:
+        return (
+            flask.jsonify(
+                {
+                    "status": "error",
+                    "error_code": "INVALID_CUTOFF",
+                    "message": str(e),
+                }
+            ),
+            400,
+        )
     except Exception as e:  # noqa: BLE001
         logger.error("Failed to retry all failed jobs: %s", e)
         return (

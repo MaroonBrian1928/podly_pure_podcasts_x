@@ -27,6 +27,7 @@ from app.writer.protocol import WriteResult
 from shared.rust_sidecar import (
     RUST_JOBS_ENABLED_ENV,
     RUST_TOOLS_BIN_ENV,
+    try_count_failed_jobs,
     try_get_jobs_manager_status,
     try_list_failed_jobs,
 )
@@ -337,10 +338,15 @@ def test_failed_queue_listing_rules_and_rust_sidecar_parity(
         assert page2["total"] == 2
         assert [i["job_id"] for i in page2["items"]] == ["job-multi-2"]
 
-        # Verify status payload includes failed_queue_count
+        # Verify status payload stays lightweight (no failed_queue_count on 1s poll)
         status_resp = client.get("/api/job-manager/status")
         assert status_resp.status_code == 200
-        assert status_resp.get_json()["failed_queue_count"] == 2
+        assert "failed_queue_count" not in status_resp.get_json()
+
+        # Verify dedicated count endpoint
+        count_resp = client.get("/api/jobs/failed/count")
+        assert count_resp.status_code == 200
+        assert count_resp.get_json() == {"count": 2}
 
         # Verify Rust sidecar parity when binary is available (CI builds podly_tools)
         rust_bin = os.environ.get(RUST_TOOLS_BIN_ENV)
@@ -350,9 +356,12 @@ def test_failed_queue_listing_rules_and_rust_sidecar_parity(
             assert rust_failed is not None
             assert rust_failed == payload
 
+            rust_count = try_count_failed_jobs(db_path=db_path)
+            assert rust_count == {"count": 2}
+
             rust_status = try_get_jobs_manager_status(db_path=db_path)
             assert rust_status is not None
-            assert rust_status["failed_queue_count"] == 2
+            assert "failed_queue_count" not in rust_status
             assert rust_status == status_resp.get_json()
 
 
@@ -559,7 +568,7 @@ def test_dismiss_error_cases_and_bulk_dismiss_and_retry(
             assert not_failed.status_code == 400
             assert not_failed.get_json()["error_code"] == "NOT_FAILED"
 
-            # Bulk retry queues ep-2 and ep-1 (newest first)
+            # Bulk retry respects cutoff and per-call cap
             retried_guids: list[str] = []
 
             def fake_start(
@@ -578,25 +587,71 @@ def test_dismiss_error_cases_and_bulk_dismiss_and_retry(
                 "app.jobs_manager._scheduler_app_context",
                 return_value=app.app_context(),
             ):
-                retry_resp = client.post("/api/jobs/failed/retry-all")
-            assert retry_resp.status_code == 200
-            retry_data = retry_resp.get_json()
-            assert retry_data["retried_count"] == 2
-            assert retried_guids == ["ep-2", "ep-1"]
+                # Cap of 1 retries only the newest job and reports remaining_count=1
+                capped_resp = client.post(
+                    "/api/jobs/failed/retry-all",
+                    json={"limit": 1},
+                )
+                assert capped_resp.status_code == 200
+                capped_data = capped_resp.get_json()
+                assert capped_data["retried_count"] == 1
+                assert capped_data["remaining_count"] == 1
+                assert retried_guids == ["ep-2"]
 
-            # Bulk dismiss dismisses only the 2 whitelisted latest failed jobs
-            dismiss_all_resp = client.post("/api/jobs/failed/dismiss-all")
-            assert dismiss_all_resp.status_code == 200
-            assert dismiss_all_resp.get_json()["dismissed_count"] == 2
+                # Cutoff at job-1 excludes newer job-2 (which arrived after cutoff)
+                retried_guids.clear()
+                cutoff_retry = client.post(
+                    "/api/jobs/failed/retry-all",
+                    json={
+                        "before_at": (base + timedelta(minutes=1)).isoformat(),
+                        "before_job_id": "job-1",
+                    },
+                )
+                assert cutoff_retry.status_code == 200
+                assert cutoff_retry.get_json()["retried_count"] == 1
+                assert cutoff_retry.get_json()["remaining_count"] == 0
+                assert retried_guids == ["ep-1"]
+
+            # Bulk dismiss with cutoff at job-1 dismisses ONLY job-1; newer job-2 stays in queue
+            dismiss_cutoff_resp = client.post(
+                "/api/jobs/failed/dismiss-all",
+                json={
+                    "before_at": (base + timedelta(minutes=1)).isoformat(),
+                    "before_job_id": "job-1",
+                },
+            )
+            assert dismiss_cutoff_resp.status_code == 200
+            assert dismiss_cutoff_resp.get_json()["dismissed_count"] == 1
 
         db.session.expire_all()
         job1 = db.session.get(ProcessingJob, "job-1")
         job2 = db.session.get(ProcessingJob, "job-2")
         job_unticked = db.session.get(ProcessingJob, "job-unticked")
         assert job1 is not None and job1.dismissed_at is not None
-        assert job2 is not None and job2.dismissed_at is not None
+        # Newer failure arriving after cutoff stayed in queue untouched
+        assert job2 is not None and job2.dismissed_at is None
         # Non-whitelisted job was NOT touched
         assert job_unticked is not None and job_unticked.dismissed_at is None
+        assert count_failed_jobs_queue(db.session) == 1
+
+        # Dismiss remaining job-2 with its cutoff clears the queue
+        with (
+            mock.patch("app.routes.jobs_routes.get_jobs_manager", return_value=manager),
+            mock.patch(
+                "app.jobs_manager.writer_client.action",
+                side_effect=_fake_writer_action,
+            ),
+        ):
+            dismiss_rest = client.post(
+                "/api/jobs/failed/dismiss-all",
+                json={
+                    "before_at": (base + timedelta(minutes=3)).isoformat(),
+                    "before_job_id": "job-2",
+                },
+            )
+            assert dismiss_rest.status_code == 200
+            assert dismiss_rest.get_json()["dismissed_count"] == 1
+        db.session.expire_all()
         assert count_failed_jobs_queue(db.session) == 0
 
 
@@ -627,6 +682,7 @@ def test_failed_queue_endpoints_require_admin_auth(
 
     endpoints = [
         ("GET", "/api/jobs/failed"),
+        ("GET", "/api/jobs/failed/count"),
         ("POST", "/api/jobs/job-auth/dismiss"),
         ("POST", "/api/jobs/failed/dismiss-all"),
         ("POST", "/api/jobs/failed/retry-all"),
@@ -667,6 +723,7 @@ def test_failed_queue_endpoints_require_admin_auth(
         ),
     ):
         assert admin_client.get("/api/jobs/failed").status_code == 200
+        assert admin_client.get("/api/jobs/failed/count").status_code == 200
         assert admin_client.post("/api/jobs/failed/retry-all").status_code == 200
         assert admin_client.post("/api/jobs/job-auth/dismiss").status_code == 200
         assert admin_client.post("/api/jobs/failed/dismiss-all").status_code == 200

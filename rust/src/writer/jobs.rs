@@ -52,7 +52,7 @@ pub fn execute(
         "mark_auto_retry_attempted" => mark_auto_retry_attempted(transaction, params),
         "reassign_pending_jobs" => reassign_pending_jobs(transaction, params),
         "dismiss_failed_job" => dismiss_failed_job(transaction, params),
-        "dismiss_all_failed_jobs" => dismiss_all_failed_jobs(transaction),
+        "dismiss_all_failed_jobs" => dismiss_all_failed_jobs(transaction, params),
         _ => Err(error(
             "unsupported_action",
             "writer action is not registered",
@@ -520,40 +520,115 @@ fn dismiss_failed_job(
     }))
 }
 
-fn dismiss_all_failed_jobs(transaction: &Transaction<'_>) -> RpcActionResult {
+fn normalize_cutoff_timestamp(value: &Value) -> Result<String, RpcError> {
+    let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(error(
+            "invalid_params",
+            "before_at must be an ISO timestamp string",
+        ));
+    };
+    let parsed = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f"))
+        .or_else(|_| {
+            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .map(|date| date.and_hms_opt(0, 0, 0).expect("midnight is valid"))
+        })
+        .or_else(|_| {
+            chrono::DateTime::parse_from_rfc3339(raw).map(|dt| dt.with_timezone(&Utc).naive_utc())
+        })
+        .map_err(|_| error("invalid_params", "Invalid isoformat string"))?;
+    Ok(format_database_time(parsed))
+}
+
+fn dismiss_all_failed_jobs(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let cutoff_job_id = params
+        .get("before_job_id")
+        .filter(|value| !value.is_null())
+        .map(py_string)
+        .filter(|value| !value.is_empty());
+
+    let cutoff_ts = match params.get("before_at") {
+        Some(value) if !value.is_null() && value.as_str() != Some("") => {
+            Some(normalize_cutoff_timestamp(value)?)
+        }
+        _ => match cutoff_job_id.as_deref() {
+            Some(job_id) => {
+                let raw: Option<String> = transaction
+                    .query_row(
+                        "SELECT COALESCE(completed_at, started_at, created_at)
+                         FROM processing_job WHERE id = ?1",
+                        [job_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(database_error)?
+                    .flatten();
+                let Some(raw) = raw else {
+                    return Ok(json!({"dismissed_count": 0}));
+                };
+                Some(normalize_cutoff_timestamp(&Value::String(raw))?)
+            }
+            None => None,
+        },
+    };
+
+    let mut sql_params: Vec<SqlValue> = vec![SqlValue::Text(database_now())];
+    let cutoff_clause = match (&cutoff_ts, &cutoff_job_id) {
+        (Some(ts), Some(job_id)) => {
+            sql_params.push(SqlValue::Text(ts.clone()));
+            sql_params.push(SqlValue::Text(job_id.clone()));
+            " AND (rj.norm_failed_at < ?2 OR (rj.norm_failed_at = ?2 AND rj.id <= ?3))"
+        }
+        (Some(ts), None) => {
+            sql_params.push(SqlValue::Text(ts.clone()));
+            " AND rj.norm_failed_at <= ?2"
+        }
+        (None, _) => "",
+    };
+
+    let sql = format!(
+        "WITH ranked_jobs AS (
+             SELECT
+                 pj.id,
+                 pj.post_guid,
+                 pj.status,
+                 pj.dismissed_at,
+                 CASE
+                     WHEN instr(replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' '), '.') > 0
+                         THEN replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ')
+                     ELSE replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ') || '.000000'
+                 END AS norm_failed_at,
+                 ROW_NUMBER() OVER (
+                     PARTITION BY pj.post_guid
+                     ORDER BY pj.created_at DESC, pj.id DESC
+                 ) AS rn
+             FROM processing_job pj
+         )
+         UPDATE processing_job
+         SET dismissed_at = ?1
+         WHERE status = 'failed'
+           AND dismissed_at IS NULL
+           AND id IN (
+               SELECT rj.id
+               FROM ranked_jobs rj
+               WHERE rj.rn = 1
+                 AND rj.status = 'failed'
+                 AND rj.dismissed_at IS NULL
+                 AND EXISTS (
+                     SELECT 1
+                     FROM post p
+                     WHERE p.guid = rj.post_guid
+                       AND p.whitelisted = 1
+                 )
+                 {cutoff_clause}
+           )"
+    );
+
     let count = transaction
-        .execute(
-            "WITH ranked_jobs AS (
-                 SELECT
-                     pj.id,
-                     pj.post_guid,
-                     pj.status,
-                     pj.dismissed_at,
-                     ROW_NUMBER() OVER (
-                         PARTITION BY pj.post_guid
-                         ORDER BY pj.created_at DESC, pj.id DESC
-                     ) AS rn
-                 FROM processing_job pj
-             )
-             UPDATE processing_job
-             SET dismissed_at = ?1
-             WHERE status = 'failed'
-               AND dismissed_at IS NULL
-               AND id IN (
-                   SELECT rj.id
-                   FROM ranked_jobs rj
-                   WHERE rj.rn = 1
-                     AND rj.status = 'failed'
-                     AND rj.dismissed_at IS NULL
-                     AND EXISTS (
-                         SELECT 1
-                         FROM post p
-                         WHERE p.guid = rj.post_guid
-                           AND p.whitelisted = 1
-                     )
-               )",
-            [database_now()],
-        )
+        .execute(&sql, params_from_iter(sql_params))
         .map_err(database_error)?;
     Ok(json!({"dismissed_count": count}))
 }

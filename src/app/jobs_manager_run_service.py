@@ -354,6 +354,114 @@ def _sql_datetime_to_iso(value: Any) -> str | None:
     return str(value)
 
 
+def _normalize_cutoff_timestamp(raw: str) -> str:
+    parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(UTC).replace(tzinfo=None)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+_NORM_FAILED_AT_SQL = """
+CASE
+    WHEN instr(replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' '), '.') > 0
+        THEN replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ')
+    ELSE replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ') || '.000000'
+END
+"""
+
+
+def select_failed_queue_post_guids_for_retry(
+    session: Any,
+    *,
+    limit: int = 100,
+    before_at: str | None = None,
+    before_job_id: str | None = None,
+) -> tuple[list[str], int]:
+    """Return ``(post_guids, total_matching)`` in the failed queue up to a cutoff.
+
+    At most ``limit`` (clamped 1..=100) post GUIDs are returned, newest first,
+    so bulk retry stays bounded inside a single HTTP request.
+    """
+    clamped_limit = max(1, min(int(limit), 100))
+    cutoff_job_id = before_job_id.strip() if isinstance(before_job_id, str) else None
+    if cutoff_job_id == "":
+        cutoff_job_id = None
+
+    cutoff_ts: str | None = None
+    if isinstance(before_at, str) and before_at.strip():
+        cutoff_ts = _normalize_cutoff_timestamp(before_at)
+    elif cutoff_job_id is not None:
+        row = session.execute(
+            text(
+                "SELECT COALESCE(completed_at, started_at, created_at) "
+                "FROM processing_job WHERE id = :job_id"
+            ),
+            {"job_id": cutoff_job_id},
+        ).first()
+        if row is None or row[0] is None:
+            return [], 0
+        cutoff_ts = _normalize_cutoff_timestamp(str(row[0]))
+
+    cutoff_clause = ""
+    bind: dict[str, Any] = {"limit": clamped_limit}
+    if cutoff_ts is not None:
+        bind["cutoff_ts"] = cutoff_ts
+        if cutoff_job_id is not None:
+            bind["cutoff_job_id"] = cutoff_job_id
+            cutoff_clause = (
+                " AND (rj.norm_failed_at < :cutoff_ts "
+                "OR (rj.norm_failed_at = :cutoff_ts AND rj.id <= :cutoff_job_id))"
+            )
+        else:
+            cutoff_clause = " AND rj.norm_failed_at <= :cutoff_ts"
+
+    base_cte = f"""
+        WITH ranked_jobs AS (
+            SELECT
+                pj.id,
+                pj.post_guid,
+                pj.status,
+                pj.dismissed_at,
+                {_NORM_FAILED_AT_SQL} AS norm_failed_at,
+                ROW_NUMBER() OVER (
+                    PARTITION BY pj.post_guid
+                    ORDER BY pj.created_at DESC, pj.id DESC
+                ) AS rn
+            FROM processing_job pj
+        ),
+        matching AS (
+            SELECT rj.id, rj.post_guid, rj.norm_failed_at
+            FROM ranked_jobs rj
+            WHERE rj.rn = 1
+              AND rj.status = 'failed'
+              AND rj.dismissed_at IS NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM post p
+                  WHERE p.guid = rj.post_guid
+                    AND p.whitelisted = 1
+              )
+              {cutoff_clause}
+        )
+    """
+    total_matching = int(
+        session.execute(
+            text(f"{base_cte} SELECT COUNT(*) FROM matching"), bind
+        ).scalar()
+        or 0
+    )
+    if total_matching == 0:
+        return [], 0
+    rows = session.execute(
+        text(
+            f"{base_cte} SELECT post_guid FROM matching "
+            "ORDER BY norm_failed_at DESC, id DESC LIMIT :limit"
+        ),
+        bind,
+    ).all()
+    return [row[0] for row in rows], total_matching
+
+
 def count_failed_jobs_queue(session: Any) -> int:
     """Return the number of whitelisted episodes whose latest job failed and is undismissed."""
     result = session.execute(_FAILED_QUEUE_COUNT_SQL).scalar()

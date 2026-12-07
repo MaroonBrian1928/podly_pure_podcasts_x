@@ -113,14 +113,14 @@ function AppShell() {
     enabled: !!user && requireAuth && isAuthenticated,
     retry: false,
   });
-  const { data: jobsManagerStatus } = useQuery({
-    queryKey: ['jobs', 'manager-status'],
-    queryFn: jobsApi.getJobManagerStatus,
+  const { data: failedJobsCountData } = useQuery({
+    queryKey: ['jobs', 'failed-count'],
+    queryFn: jobsApi.getFailedJobsCount,
     enabled: showJobsNavQuery,
     refetchInterval: 30_000,
     retry: false,
   });
-  const failedQueueCount = jobsManagerStatus?.failed_queue_count ?? 0;
+  const failedQueueCount = failedJobsCountData?.count ?? 0;
 
   // Close mobile menu on route change
   useEffect(() => {

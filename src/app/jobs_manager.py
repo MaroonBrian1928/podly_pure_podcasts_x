@@ -19,6 +19,7 @@ from app.job_manager import JobManager as SingleJobManager
 from app.jobs_manager_run_service import (
     count_failed_jobs_queue,
     list_failed_jobs_queue,
+    select_failed_queue_post_guids_for_retry,
 )
 from app.memory_pressure import release_memory_to_os
 from app.models import Feed, JobsManagerRun, ModelCall, Post, ProcessingJob
@@ -752,9 +753,19 @@ class JobsManager:
             "message": "Failed job dismissed",
         }
 
-    def dismiss_all_failed_jobs(self) -> dict[str, Any]:
-        """Dismiss all currently queued failed jobs via the writer service."""
-        result = writer_client.action("dismiss_all_failed_jobs", {}, wait=True)
+    def dismiss_all_failed_jobs(
+        self,
+        *,
+        before_at: str | None = None,
+        before_job_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Dismiss currently queued failed jobs up to an optional cutoff."""
+        params: dict[str, Any] = {}
+        if before_at is not None:
+            params["before_at"] = before_at
+        if before_job_id is not None:
+            params["before_job_id"] = before_job_id
+        result = writer_client.action("dismiss_all_failed_jobs", params, wait=True)
         if not result or not result.success or not isinstance(result.data, dict):
             error_msg = getattr(result, "error", None) or "Unknown writer error"
             raise RuntimeError(f"Failed to dismiss failed jobs: {error_msg}")
@@ -771,23 +782,19 @@ class JobsManager:
         *,
         requested_by_user_id: int | None = None,
         billing_user_id: int | None = None,
+        before_at: str | None = None,
+        before_job_id: str | None = None,
+        limit: int = 100,
     ) -> dict[str, Any]:
-        """Re-queue all currently queued failed jobs using the standard start path."""
-        post_guids: list[str] = []
+        """Re-queue up to ``limit`` (max 100) queued failed jobs up to an optional cutoff."""
+        clamped_limit = max(1, min(int(limit), 100))
         with _scheduler_app_context():
-            offset = 0
-            page_size = 200
-            while True:
-                page = list_failed_jobs_queue(
-                    _db.session, limit=page_size, offset=offset
-                )
-                items = page["items"]
-                if not items:
-                    break
-                post_guids.extend(item["post_guid"] for item in items)
-                offset += len(items)
-                if offset >= page["total"]:
-                    break
+            post_guids, total_matching = select_failed_queue_post_guids_for_retry(
+                _db.session,
+                limit=clamped_limit,
+                before_at=before_at,
+                before_job_id=before_job_id,
+            )
 
         retried_count = 0
         skipped_count = 0
@@ -817,13 +824,21 @@ class JobsManager:
                 )
                 failed_count += 1
 
+        remaining_count = max(0, total_matching - len(post_guids))
+        message = (
+            f"Retried {retried_count} failed job{'s' if retried_count != 1 else ''}"
+        )
+        if remaining_count > 0:
+            message = f"{message} ({remaining_count} more remaining)"
+
         return {
             "status": "ok",
             "retried_count": retried_count,
             "skipped_count": skipped_count,
             "failed_count": failed_count,
+            "remaining_count": remaining_count,
             "job_ids": job_ids,
-            "message": f"Retried {retried_count} failed job{'s' if retried_count != 1 else ''}",
+            "message": message,
         }
 
     def cleanup_stale_jobs(self, older_than: timedelta) -> int:

@@ -200,6 +200,7 @@ enum JobsSubcommand {
     Active(JobsListArgs),
     All(JobsListArgs),
     Failed(JobsFailedArgs),
+    FailedCount(JobsStatusArgs),
     Status(JobsStatusArgs),
 }
 
@@ -837,6 +838,7 @@ fn run() -> Result<()> {
             JobsSubcommand::Active(args) => print_json(&render_jobs(args, true)?),
             JobsSubcommand::All(args) => print_json(&render_jobs(args, false)?),
             JobsSubcommand::Failed(args) => print_json(&render_failed_jobs(args)?),
+            JobsSubcommand::FailedCount(args) => print_json(&render_failed_jobs_count(args)?),
             JobsSubcommand::Status(args) => print_json(&render_jobs_status(args)?),
         },
         Commands::Posts(posts) => match posts.command {
@@ -3868,6 +3870,12 @@ fn count_failed_jobs_queue(conn: &Connection) -> Result<i64> {
     Ok(count)
 }
 
+fn render_failed_jobs_count(args: JobsStatusArgs) -> Result<Value> {
+    let conn = open_readonly_sqlite(&args.db)?;
+    let count = count_failed_jobs_queue(&conn)?;
+    Ok(json!({ "count": count }))
+}
+
 fn render_failed_jobs(args: JobsFailedArgs) -> Result<Value> {
     let conn = open_readonly_sqlite(&args.db)?;
     let limit = args.limit.clamp(1, 200);
@@ -3974,7 +3982,6 @@ const JOBS_MANAGER_SINGLETON_RUN_ID: &str = "jobs-manager-singleton";
 // fall through to either implementation.
 fn render_jobs_status(args: JobsStatusArgs) -> Result<Value> {
     let conn = open_readonly_sqlite(&args.db)?;
-    let failed_queue_count = count_failed_jobs_queue(&conn)?;
 
     let run = conn.query_row(
         "SELECT id, status, trigger, started_at, completed_at, updated_at,
@@ -4008,15 +4015,10 @@ fn render_jobs_status(args: JobsStatusArgs) -> Result<Value> {
         context_json_raw,
     ) = match run {
         Ok(values) => values,
-        // The Python jobs-manager-status route returns `{"run": null, "failed_queue_count": N}`
-        // when the singleton row hasn't been created yet; mirror that shape so
+        // The Python jobs-manager-status route returns `{"run": null}` when
+        // the singleton row hasn't been created yet; mirror that shape so
         // callers can pass our payload through unchanged.
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            return Ok(json!({
-                "run": Value::Null,
-                "failed_queue_count": failed_queue_count,
-            }))
-        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(json!({ "run": Value::Null })),
         Err(err) => return Err(err.into()),
     };
 
@@ -4085,8 +4087,7 @@ fn render_jobs_status(args: JobsStatusArgs) -> Result<Value> {
             "context": context_value,
             "counters_reset_at": counters_reset_at.map(|value| sqlite_datetime_to_iso(&value)),
             "progress_percentage": progress_percentage,
-        },
-        "failed_queue_count": failed_queue_count,
+        }
     }))
 }
 
@@ -9047,7 +9048,7 @@ mod tests {
             db: db_path.clone(),
         })
         .unwrap();
-        assert_eq!(response["failed_queue_count"], 1);
+        assert!(response.get("failed_queue_count").is_none());
         let run = response["run"].as_object().unwrap();
         assert_eq!(run["id"], "jobs-manager-singleton");
         // running > 0 → status "running"; idle override only kicks in when
@@ -9102,7 +9103,7 @@ mod tests {
 
         let response = render_jobs_status(JobsStatusArgs { db: db_path }).unwrap();
         assert_eq!(response["run"], Value::Null);
-        assert_eq!(response["failed_queue_count"], 0);
+        assert!(response.get("failed_queue_count").is_none());
     }
 
     #[test]
@@ -9143,7 +9144,7 @@ mod tests {
         drop(conn);
 
         let response = render_jobs_status(JobsStatusArgs { db: db_path }).unwrap();
-        assert_eq!(response["failed_queue_count"], 0);
+        assert!(response.get("failed_queue_count").is_none());
         let run = response["run"].as_object().unwrap();
         // No queued/running jobs left → idle override regardless of what
         // status the run row carries.
@@ -9216,7 +9217,7 @@ mod tests {
         assert_eq!(items1[0]["failed_at"], "2026-05-08T12:05:00");
 
         let page2 = render_failed_jobs(JobsFailedArgs {
-            db: db_path,
+            db: db_path.clone(),
             limit: 1,
             offset: 1,
         })
@@ -9226,6 +9227,9 @@ mod tests {
         assert_eq!(items2.len(), 1);
         assert_eq!(items2[0]["job_id"], "j-new-1");
         assert_eq!(items2[0]["attempt_count"], 2);
+
+        let count_resp = render_failed_jobs_count(JobsStatusArgs { db: db_path }).unwrap();
+        assert_eq!(count_resp, json!({ "count": 2 }));
     }
 
     fn seg(seq: i64, start: f64, end: f64) -> StatsTranscriptSegmentRow {
