@@ -300,6 +300,34 @@ class OpenAIWhisperTranscriber(Transcriber):
         return all_segments
 
     @staticmethod
+    def _match_chunk_speaker_labels(
+        chunk_labels: list[str],
+        chunk_embeddings: dict[str, list[float]],
+        merged_embeddings: dict[str, list[float]],
+    ) -> dict[str, str]:
+        """Assign chunk speaker labels to existing episode labels best-first."""
+        from podcast_processor.voiceprints import cosine_similarity
+
+        scored_pairs = sorted(
+            (
+                (score, label, global_label)
+                for label in chunk_labels
+                if (vec := chunk_embeddings.get(label)) is not None
+                for global_label, global_vec in merged_embeddings.items()
+                if len(vec) == len(global_vec)
+                and (score := cosine_similarity(vec, global_vec)) > 0.80
+            ),
+            key=lambda item: (-item[0], item[1], item[2]),
+        )
+        label_map: dict[str, str] = {}
+        used_global_labels: set[str] = set()
+        for _score, label, global_label in scored_pairs:
+            if label not in label_map and global_label not in used_global_labels:
+                label_map[label] = global_label
+                used_global_labels.add(global_label)
+        return label_map
+
+    @staticmethod
     def _reconcile_chunk_speakers(
         segments: list[Segment],
         chunk_embeddings: dict[str, list[float]],
@@ -308,39 +336,29 @@ class OpenAIWhisperTranscriber(Transcriber):
         next_speaker_number: int,
     ) -> int:
         """Map chunk-local diarization labels into episode-wide labels."""
-        from podcast_processor.voiceprints import cosine_similarity
-
         chunk_durations: dict[str, float] = {}
         for seg in segments:
             if seg.speaker_label:
                 chunk_durations[seg.speaker_label] = chunk_durations.get(
                     seg.speaker_label, 0.0
                 ) + max(0.0, float(seg.end) - float(seg.start))
-        label_map: dict[str, str] = {}
-        used_global_labels: set[str] = set()
-        for label in sorted(chunk_durations):
-            vec = chunk_embeddings.get(label)
-            best_label: str | None = None
-            best_score = 0.80
-            if vec is not None:
-                for global_label, global_vec in merged_embeddings.items():
-                    if global_label in used_global_labels or len(vec) != len(
-                        global_vec
-                    ):
-                        continue
-                    score = cosine_similarity(vec, global_vec)
-                    if score > best_score:
-                        best_label, best_score = global_label, score
-            if best_label is None:
-                best_label = f"SPEAKER_{next_speaker_number:02d}"
+        chunk_labels = sorted(chunk_durations)
+        label_map = OpenAIWhisperTranscriber._match_chunk_speaker_labels(
+            chunk_labels,
+            chunk_embeddings,
+            merged_embeddings,
+        )
+        for label in chunk_labels:
+            if label not in label_map:
+                label_map[label] = f"SPEAKER_{next_speaker_number:02d}"
                 next_speaker_number += 1
-            label_map[label] = best_label
-            used_global_labels.add(best_label)
-            if vec is not None:
-                dur = chunk_durations[label]
-                if dur > merged_speaker_durations.get(best_label, -1.0):
-                    merged_embeddings[best_label] = vec
-                    merged_speaker_durations[best_label] = dur
+            vec = chunk_embeddings.get(label)
+            mapped_label = label_map[label]
+            if vec is not None and chunk_durations[
+                label
+            ] > merged_speaker_durations.get(mapped_label, -1.0):
+                merged_embeddings[mapped_label] = vec
+                merged_speaker_durations[mapped_label] = chunk_durations[label]
         for seg in segments:
             if seg.speaker_label in label_map:
                 seg.speaker_label = label_map[seg.speaker_label]

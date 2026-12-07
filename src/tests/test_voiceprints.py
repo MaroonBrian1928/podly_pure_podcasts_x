@@ -298,6 +298,39 @@ def test_openai_transcriber_reconciles_chunk_local_speaker_labels(
     )
 
 
+def test_reconcile_chunk_speakers_assigns_best_cosine_first() -> None:
+    vec_a = [0.82, math.sqrt(1.0 - 0.82**2), 0.0]
+    vec_b = [0.99, math.sqrt(1.0 - 0.99**2), 0.0]
+    segments = [
+        Segment(start=0.0, end=5.0, text="a", speaker_label="A"),
+        Segment(start=5.0, end=10.0, text="b", speaker_label="B"),
+    ]
+    merged_embeddings = {
+        "SPEAKER_00": [1.0, 0.0, 0.0],
+        "SPEAKER_01": [0.0, 1.0, 0.0],
+    }
+    merged_durations = {"SPEAKER_00": 10.0, "SPEAKER_01": 10.0}
+
+    assert cosine_similarity(vec_a, merged_embeddings["SPEAKER_00"]) == pytest.approx(
+        0.82
+    )
+    assert cosine_similarity(vec_b, merged_embeddings["SPEAKER_00"]) == pytest.approx(
+        0.99
+    )
+
+    next_num = OpenAIWhisperTranscriber._reconcile_chunk_speakers(
+        segments,
+        {"A": vec_a, "B": vec_b},
+        merged_embeddings,
+        merged_durations,
+        2,
+    )
+
+    assert [seg.speaker_label for seg in segments] == ["SPEAKER_02", "SPEAKER_00"]
+    assert next_num == 3
+    assert merged_embeddings["SPEAKER_02"] == vec_a
+
+
 # ---------------------------------------------------------------------------
 # 2. Canonical space & L2-normalised float32 storage
 # ---------------------------------------------------------------------------
