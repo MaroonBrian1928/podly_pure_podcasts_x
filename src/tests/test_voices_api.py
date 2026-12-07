@@ -1,0 +1,505 @@
+"""Tests for Voices page API endpoints, unknown grouping, clip time mapping, and auth."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+from flask import Flask, g
+
+from app.auth import AuthSettings
+from app.auth.service import AuthenticatedUser
+from app.extensions import db
+from app.models import (
+    Feed,
+    Identification,
+    ModelCall,
+    Post,
+    SpeakerIdentity,
+    SpeakerVoiceprint,
+    TranscriptSegment,
+    User,
+)
+from app.routes.voices_routes import voices_bp
+from podcast_processor.voiceprints import (
+    CANONICAL_WESPEAKER_SPACE,
+    UnknownClusterNode,
+    group_unknown_voiceprints,
+    map_original_range_to_processed,
+    pack_embedding,
+    select_speaker_clips,
+)
+
+
+def _make_voices_app(tmp_path: Path, *, require_auth: bool = False) -> Flask:
+    app = Flask(__name__)
+    app.config["TESTING"] = True
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{tmp_path / 'voices_api.db'}"
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    app.config["AUTH_SETTINGS"] = AuthSettings(
+        require_auth=require_auth,
+        admin_username="admin",
+        admin_password="secret" if require_auth else None,
+    )
+    db.init_app(app)
+    app.register_blueprint(voices_bp)
+    return app
+
+
+def _vec_angle(deg: float) -> tuple[float, float, float, float]:
+    rad = math.radians(deg)
+    return (math.cos(rad), math.sin(rad), 0.0, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# 1. Unknown voice grouping
+# ---------------------------------------------------------------------------
+
+
+def test_group_unknown_voiceprints_connected_components_and_space_separation() -> None:
+    # A (0 deg) ~ B (35 deg, cos=0.819 >= 0.80) ~ C (70 deg, cos(B,C)=0.819 >= 0.80)
+    # Transitive chain connects A, B, C into one group across 3 posts.
+    # D (115 deg, cos(C,D)=cos(45)=0.707 < 0.80) -> separate singleton group.
+    # E (0 deg, different space) -> separate singleton group despite identical vector!
+    nodes = [
+        UnknownClusterNode(
+            10, 1, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(0)
+        ),
+        UnknownClusterNode(
+            11, 2, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(35)
+        ),
+        UnknownClusterNode(
+            12, 3, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(70)
+        ),
+        UnknownClusterNode(
+            13, 4, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(115)
+        ),
+        UnknownClusterNode(14, 5, "SPEAKER_00", "other-space", 4, _vec_angle(0)),
+    ]
+
+    groups = group_unknown_voiceprints(nodes)
+    assert len(groups) == 3
+
+    # Largest group (3 episodes) comes first
+    assert groups[0].group_number == 10
+    assert groups[0].voiceprint_ids == (10, 11, 12)
+    assert groups[0].post_ids == (1, 2, 3)
+
+    singleton_ids = {g.voiceprint_ids for g in groups[1:]}
+    assert singleton_ids == {(13,), (14,)}
+
+
+# ---------------------------------------------------------------------------
+# 2. Original-to-processed time mapping & clip selection
+# ---------------------------------------------------------------------------
+
+
+def test_map_original_range_to_processed_subtracts_removed_ad_windows() -> None:
+    removed = [(30.0, 60.0), (120.0, 150.0)]
+
+    # Before first ad -> unchanged
+    assert map_original_range_to_processed(10.0, 18.0, removed) == (10.0, 18.0)
+
+    # After first ad (30s removed) -> shifted left by 30s
+    assert map_original_range_to_processed(100.0, 108.0, removed) == (70.0, 78.0)
+
+    # After both ads (60s removed) -> shifted left by 60s
+    assert map_original_range_to_processed(200.0, 208.5, removed) == (140.0, 148.5)
+
+    # Partially overlapping an ad window (25..40 overlaps 30..60) -> keeps 25..30
+    assert map_original_range_to_processed(25.0, 40.0, removed) == (25.0, 30.0)
+
+    # Completely inside an ad window -> None
+    assert map_original_range_to_processed(35.0, 50.0, removed) is None
+
+
+def test_select_speaker_clips_skips_ads_coalesces_turns_and_caps_duration() -> None:
+    segments = [
+        # Ad segment by SPEAKER_00 -> must be excluded
+        SimpleNamespace(
+            id=1,
+            sequence_num=0,
+            start_time=30.0,
+            end_time=55.0,
+            speaker_label="SPEAKER_00",
+            text="Buy mattress promo code PODLY.",
+        ),
+        # Two short consecutive non-ad turns by SPEAKER_00 after the 30s ad -> coalesce to 8s
+        SimpleNamespace(
+            id=2,
+            sequence_num=1,
+            start_time=70.0,
+            end_time=74.0,
+            speaker_label="SPEAKER_00",
+            text="Welcome back to the show.",
+        ),
+        SimpleNamespace(
+            id=3,
+            sequence_num=2,
+            start_time=74.5,
+            end_time=78.5,
+            speaker_label="SPEAKER_00",
+            text="Today we are talking about audio.",
+        ),
+        # Different speaker
+        SimpleNamespace(
+            id=4,
+            sequence_num=3,
+            start_time=80.0,
+            end_time=88.0,
+            speaker_label="SPEAKER_01",
+            text="Thanks for having me on.",
+        ),
+        # Very long non-ad segment by SPEAKER_00 -> playback capped to 10s
+        SimpleNamespace(
+            id=5,
+            sequence_num=4,
+            start_time=100.0,
+            end_time=125.0,
+            speaker_label="SPEAKER_00",
+            text="This is a much longer monologue segment.",
+        ),
+    ]
+
+    clips = select_speaker_clips(
+        segments,
+        "SPEAKER_00",
+        ad_segment_ids={1},
+        removed_windows=[(30.0, 60.0)],
+        max_clips=3,
+    )
+    assert len(clips) == 2
+    # Sweet-spot 8.5s coalesced clip ranks ahead of 10s capped clip
+    assert (
+        clips[0].text == "Welcome back to the show. Today we are talking about audio."
+    )
+    assert clips[0].processed_start == 40.0
+    assert clips[0].processed_end == 48.5
+    assert clips[0].duration_seconds == 8.5
+
+    assert clips[1].text == "This is a much longer monologue segment."
+    assert clips[1].processed_start == 70.0
+    assert clips[1].processed_end == 80.0  # capped at 10s
+    assert clips[1].duration_seconds == 10.0
+
+
+# ---------------------------------------------------------------------------
+# 3. Voices REST API workflow (catalogue, review queue, assign, reject, rename, merge)
+# ---------------------------------------------------------------------------
+
+
+def test_voices_api_full_catalogue_review_and_actions_flow(tmp_path: Path) -> None:
+    app = _make_voices_app(tmp_path, require_auth=False)
+    processed_mp3 = tmp_path / "ep1_processed.mp3"
+    processed_mp3.write_bytes(b"fake-mp3-data")
+
+    with app.app_context():
+        db.create_all()
+        feed1 = Feed(title="Show Alpha", rss_url="https://example.com/alpha.xml")
+        feed2 = Feed(title="Show Beta", rss_url="https://example.com/beta.xml")
+        db.session.add_all([feed1, feed2])
+        db.session.flush()
+
+        post1 = Post(
+            feed_id=feed1.id,
+            guid="guid-alpha-1",
+            download_url="https://example.com/a1.mp3",
+            title="Alpha Ep 1",
+            whitelisted=True,
+            processed_audio_path=str(processed_mp3),
+            removed_ad_windows=[[10.0, 30.0]],
+            original_duration_seconds=120.0,
+        )
+        post2 = Post(
+            feed_id=feed2.id,
+            guid="guid-beta-1",
+            download_url="https://example.com/b1.mp3",
+            title="Beta Ep 1",
+            whitelisted=True,
+        )
+        post3 = Post(
+            feed_id=feed2.id,
+            guid="guid-beta-2",
+            download_url="https://example.com/b2.mp3",
+            title="Beta Ep 2",
+            whitelisted=True,
+        )
+        db.session.add_all([post1, post2, post3])
+        db.session.flush()
+
+        # Transcript segments & ad identification on post1
+        mc = ModelCall(
+            post_id=post1.id,
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=2,
+            model_name="test-llm",
+            prompt="p",
+            status="success",
+        )
+        db.session.add(mc)
+        db.session.flush()
+
+        seg_ad = TranscriptSegment(
+            post_id=post1.id,
+            sequence_num=0,
+            start_time=10.0,
+            end_time=30.0,
+            text="Sponsor read!",
+            speaker_label="SPEAKER_01",
+        )
+        seg_clean = TranscriptSegment(
+            post_id=post1.id,
+            sequence_num=1,
+            start_time=45.0,
+            end_time=53.0,
+            text="Hello listeners, great topic today.",
+            speaker_label="SPEAKER_01",
+        )
+        seg_host = TranscriptSegment(
+            post_id=post1.id,
+            sequence_num=2,
+            start_time=55.0,
+            end_time=65.0,
+            text="Host intro segment.",
+            speaker_label="SPEAKER_00",
+        )
+        db.session.add_all([seg_ad, seg_clean, seg_host])
+        db.session.flush()
+        db.session.add(
+            Identification(
+                transcript_segment_id=seg_ad.id,
+                model_call_id=mc.id,
+                label="ad",
+                confidence=0.95,
+            )
+        )
+
+        # Identities
+        alice = SpeakerIdentity(name="Host Alice")
+        alice_dup = SpeakerIdentity(name="Alice Dup")
+        db.session.add_all([alice, alice_dup])
+        db.session.flush()
+
+        # Voiceprints:
+        # - post1 SPEAKER_00: verified Host Alice
+        # - post1 SPEAKER_01: unknown (vec near [0, 1, 0, 0])
+        # - post2 SPEAKER_00: unknown (vec near [0, 1, 0, 0]) -> should group with post1 SPEAKER_01!
+        # - post3 SPEAKER_00: review suggestion for Alice Dup
+        # - post3 SPEAKER_01: unknown (vec near [0, 0.99, 0.14, 0]) -> will auto-match when group assigned!
+        b_alice, dim = pack_embedding([1.0, 0.0, 0.0, 0.0])
+        b_unk_a, _ = pack_embedding([0.0, 1.0, 0.0, 0.0])
+        b_unk_b, _ = pack_embedding([0.0, 0.98, 0.19, 0.0])
+        b_review, _ = pack_embedding([0.55, 0.0, 0.835, 0.0])
+        b_other, _ = pack_embedding([0.0, 0.0, 0.0, 1.0])
+
+        vp_alice = SpeakerVoiceprint(
+            post_id=post1.id,
+            speaker_label="SPEAKER_00",
+            model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+            space=CANONICAL_WESPEAKER_SPACE,
+            dim=dim,
+            embedding=b_alice,
+            source="server",
+            identity_id=alice.id,
+            match_status="verified",
+        )
+        vp_unk_1 = SpeakerVoiceprint(
+            post_id=post1.id,
+            speaker_label="SPEAKER_01",
+            model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+            space=CANONICAL_WESPEAKER_SPACE,
+            dim=dim,
+            embedding=b_unk_a,
+            source="server",
+            match_status="unknown",
+        )
+        vp_unk_2 = SpeakerVoiceprint(
+            post_id=post2.id,
+            speaker_label="SPEAKER_00",
+            model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+            space=CANONICAL_WESPEAKER_SPACE,
+            dim=dim,
+            embedding=b_unk_b,
+            source="server",
+            match_status="unknown",
+        )
+        vp_review = SpeakerVoiceprint(
+            post_id=post3.id,
+            speaker_label="SPEAKER_00",
+            model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+            space=CANONICAL_WESPEAKER_SPACE,
+            dim=dim,
+            embedding=b_review,
+            source="server",
+            identity_id=alice_dup.id,
+            match_score=0.55,
+            match_status="review",
+        )
+        vp_solo = SpeakerVoiceprint(
+            post_id=post3.id,
+            speaker_label="SPEAKER_01",
+            model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+            space=CANONICAL_WESPEAKER_SPACE,
+            dim=dim,
+            embedding=b_other,
+            source="server",
+            match_status="unknown",
+        )
+        db.session.add_all([vp_alice, vp_unk_1, vp_unk_2, vp_review, vp_solo])
+        db.session.commit()
+
+        client = app.test_client()
+
+        # 1. GET /api/voices (catalogue)
+        res_cat = client.get("/api/voices")
+        assert res_cat.status_code == 200
+        cat_data = res_cat.get_json()
+        assert cat_data["summary"]["identity_count"] == 2
+        assert cat_data["summary"]["review_count"] == 1
+        assert cat_data["summary"]["unknown_group_count"] == 2
+        alice_entry = next(
+            i for i in cat_data["identities"] if i["name"] == "Host Alice"
+        )
+        assert alice_entry["appearance_count"] == 1
+        assert alice_entry["appearances"][0]["talk_seconds"] == 10.0
+
+        # Filter catalogue by feed_id
+        res_cat_feed = client.get(f"/api/voices?feed_id={feed1.id}")
+        assert res_cat_feed.status_code == 200
+        assert [i["name"] for i in res_cat_feed.get_json()["identities"]] == [
+            "Host Alice"
+        ]
+
+        # 2. GET /api/voices/review-queue
+        res_q = client.get("/api/voices/review-queue")
+        assert res_q.status_code == 200
+        q_data = res_q.get_json()
+        assert len(q_data["review_cards"]) == 1
+        assert q_data["review_cards"][0]["suggested_identity_name"] == "Alice Dup"
+
+        # Unknown group combines vp_unk_1 (post1, feed1) + vp_unk_2 (post2, feed2)
+        assert len(q_data["unknown_groups"]) == 2
+        multi_group = q_data["unknown_groups"][0]
+        assert multi_group["episode_count"] == 2
+        assert multi_group["feed_count"] == 2
+        assert set(multi_group["voiceprint_ids"]) == {vp_unk_1.id, vp_unk_2.id}
+        # Clip from post1 skipped the ad segment and mapped 45..53 -> 25..33 (20s ad removed)
+        assert len(multi_group["clips"]) == 1
+        clip = multi_group["clips"][0]
+        assert clip["text"] == "Hello listeners, great topic today."
+        assert clip["processed_start"] == 25.0
+        assert clip["processed_end"] == 33.0
+        assert clip["audio_available"] is True
+        assert clip["audio_url"] == "/api/posts/guid-alpha-1/audio"
+
+        # 3. POST /api/voices/assign on the unknown group -> creates "Guest Bob" and verifies both
+        res_assign = client.post(
+            "/api/voices/assign",
+            json={"voiceprint_ids": [vp_unk_1.id], "name": "Guest Bob"},
+        )
+        assert res_assign.status_code == 200
+        assign_data = res_assign.get_json()
+        assert assign_data["identity_name"] == "Guest Bob"
+        assert assign_data["updated"] == 1
+        # Auto-rematch should immediately pick up vp_unk_2 as 'auto' for Guest Bob!
+        assert assign_data["match_summary"]["auto"] >= 1
+        db.session.expire_all()
+        vp_unk_2_refreshed = db.session.get(SpeakerVoiceprint, vp_unk_2.id)
+        assert vp_unk_2_refreshed is not None
+        assert vp_unk_2_refreshed.match_status == "auto"
+        assert vp_unk_2_refreshed.identity is not None
+        assert vp_unk_2_refreshed.identity.name == "Guest Bob"
+
+        # 4. POST /api/voices/reject ("not this person") on review card
+        res_reject = client.post(
+            "/api/voices/reject", json={"voiceprint_ids": [vp_review.id]}
+        )
+        assert res_reject.status_code == 200
+        assert res_reject.get_json()["updated"] == 1
+        db.session.expire_all()
+        vp_rev_refreshed = db.session.get(SpeakerVoiceprint, vp_review.id)
+        assert vp_rev_refreshed is not None
+        assert vp_rev_refreshed.identity_id is None
+        assert vp_rev_refreshed.match_status == "unknown"
+
+        # 5. PATCH /api/voices/identities/<id> (rename)
+        res_rename = client.patch(
+            f"/api/voices/identities/{alice.id}", json={"name": "Alice Primary"}
+        )
+        assert res_rename.status_code == 200
+        assert res_rename.get_json()["name"] == "Alice Primary"
+
+        # Duplicate rename fails with 400
+        res_dup = client.patch(
+            f"/api/voices/identities/{alice_dup.id}", json={"name": "Alice Primary"}
+        )
+        assert res_dup.status_code == 400
+
+        # 6. POST /api/voices/identities/merge (merge Guest Bob into Alice Primary)
+        bob_id = assign_data["identity_id"]
+        res_merge = client.post(
+            "/api/voices/identities/merge",
+            json={"source_identity_id": bob_id, "target_identity_id": alice.id},
+        )
+        assert res_merge.status_code == 200
+        assert res_merge.get_json()["reassigned"] == 2
+        db.session.expire_all()
+        assert db.session.get(SpeakerIdentity, bob_id) is None
+
+
+# ---------------------------------------------------------------------------
+# 4. Admin-only auth enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_voices_api_enforces_admin_auth(tmp_path: Path) -> None:
+    app = _make_voices_app(tmp_path, require_auth=True)
+    with app.app_context():
+        db.create_all()
+        admin = User(username="admin", password_hash="x", role="admin")
+        regular = User(username="listener", password_hash="x", role="user")
+        db.session.add_all([admin, regular])
+        db.session.commit()
+        admin_id = admin.id
+        regular_id = regular.id
+
+    active_user: dict[str, AuthenticatedUser | None] = {"current": None}
+
+    @app.before_request
+    def _inject_user() -> None:
+        g.current_user = active_user["current"]
+
+    client = app.test_client()
+
+    # Unauthenticated -> 401
+    assert client.get("/api/voices").status_code == 401
+    assert client.get("/api/voices/review-queue").status_code == 401
+    assert (
+        client.post(
+            "/api/voices/assign", json={"voiceprint_ids": [1], "name": "X"}
+        ).status_code
+        == 401
+    )
+
+    # Regular user -> 403
+    active_user["current"] = AuthenticatedUser(
+        id=regular_id, username="listener", role="user"
+    )
+    assert client.get("/api/voices").status_code == 403
+    assert client.get("/api/voices/review-queue").status_code == 403
+    assert (
+        client.post(
+            "/api/voices/assign", json={"voiceprint_ids": [1], "name": "X"}
+        ).status_code
+        == 403
+    )
+    assert client.post("/api/voices/match", json={}).status_code == 403
+
+    # Admin user -> 200
+    active_user["current"] = AuthenticatedUser(
+        id=admin_id, username="admin", role="admin"
+    )
+    assert client.get("/api/voices").status_code == 200
+    assert client.get("/api/voices/review-queue").status_code == 200
+    assert client.post("/api/voices/match", json={}).status_code == 200
