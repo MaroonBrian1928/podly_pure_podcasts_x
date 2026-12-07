@@ -267,6 +267,17 @@ def build_writer_voiceprints_case(
                     "identity_name": None,
                     "match_status": None,
                 },
+                {
+                    "post_id": post_id,
+                    "speaker_label": "SPEAKER_02",
+                    "model": "pyannote/wespeaker-voxceleb-resnet34-LM",
+                    "space": "wespeaker-resnet34-lm",
+                    "dim": 4,
+                    "embedding_b64": _sample_embedding_b64((0.0, 0.0, 1.0, 0.0)),
+                    "clean_seconds": 15.0,
+                    "identity_name": "Guest Suggestion",
+                    "match_status": "review",
+                },
             ]
         }
     elif case_id == "voiceprints_name_speaker":

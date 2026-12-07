@@ -19,7 +19,7 @@ from podcast_processor.voiceprints import (
 
 logger = logging.getLogger("global_logger")
 
-_VALID_IMPORT_STATUSES = frozenset({"verified", "auto"})
+_VALID_IMPORT_STATUSES = frozenset({"verified", "auto", "review"})
 
 
 def _resolve_post_id(record: dict[str, Any]) -> int | None:
@@ -210,7 +210,9 @@ def import_voiceprints_jsonl(path: Path) -> dict[str, Any]:
         imported += int((res.data or {}).get("upserted") or 0)
 
     backfilled_windows = _backfill_post_removed_ad_windows(removed_windows_by_post)
-    match_counts = run_matching_all(rematch_all=False, logger=logger)
+    match_counts = run_matching_all(
+        rematch_all=False, only_unassigned=True, logger=logger
+    )
     return {
         "imported": imported,
         "skipped": skipped,

@@ -136,7 +136,10 @@ Each line of the JSONL import file has the shape:
 ```
 
 `post_guid` may be supplied instead of `post_id`; `clean_seconds`, `identity`,
-`status` (`"verified"` or `"auto"`), and `removed_ad_windows` are optional.
+`status` (`"verified"`, `"auto"`, or `"review"`), and `removed_ad_windows` are
+optional. Importing with `"status": "review"` and an `"identity"` creates the
+identity and stores the voiceprint as a review suggestion (excluded from
+matching centroids) so it appears in the Voices review queue for confirmation.
 When `removed_ad_windows` is provided and the post has no stored cut windows
 yet, Podly stores it on the post with `cut_stats_source="backfill"`. After
 importing backfill rows, Podly automatically runs matching for rows without an

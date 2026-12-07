@@ -11,7 +11,7 @@ from typing import Any
 from app.extensions import db
 from app.models import Post, SpeakerIdentity, SpeakerVoiceprint
 
-_VALID_BACKFILL_STATUSES = frozenset({"verified", "auto"})
+_VALID_BACKFILL_STATUSES = frozenset({"verified", "auto", "review"})
 _VALID_MATCH_STATUSES = frozenset({"auto", "verified", "review", "unknown"})
 
 
@@ -165,7 +165,9 @@ def _resolve_backfill_identity(item: dict[str, Any]) -> tuple[int | None, str | 
         not isinstance(match_status, str)
         or match_status not in _VALID_BACKFILL_STATUSES
     ):
-        raise ValueError("match_status for named backfill must be 'verified' or 'auto'")
+        raise ValueError(
+            "match_status for named backfill must be 'verified', 'auto', or 'review'"
+        )
     return int(identity.id), match_status
 
 

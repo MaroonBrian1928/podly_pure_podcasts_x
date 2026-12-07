@@ -724,3 +724,152 @@ def test_removed_windows_fallback_uses_chapter_data_chapters_removed(
             (60.0, 120.0),
             (300.0, 330.0),
         ]
+
+
+# ---------------------------------------------------------------------------
+# 6. High-volume (>40k segments) SQLite variable limit & /voices SPA route
+# ---------------------------------------------------------------------------
+
+
+def test_review_queue_handles_over_40k_segments_without_sqlite_variable_limit(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    app = _make_voices_app(tmp_path, require_auth=False)
+    db_file = tmp_path / "voices_api.db"
+
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="Large Feed", rss_url="https://example.com/large.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = Post(
+            feed_id=feed.id,
+            guid="guid-large-40k",
+            download_url="https://example.com/large.mp3",
+            title="Huge Episode",
+            whitelisted=True,
+            removed_ad_windows=[],
+        )
+        db.session.add(post)
+        db.session.flush()
+        mc = ModelCall(
+            post_id=post.id,
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=41999,
+            model_name="test-llm",
+            prompt="p",
+            status="success",
+        )
+        db.session.add(mc)
+        db.session.flush()
+
+        blob, dim = pack_embedding([1.0, 0.0, 0.0, 0.0])
+        db.session.add(
+            SpeakerVoiceprint(
+                post_id=post.id,
+                speaker_label="SPEAKER_00",
+                model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+                space=CANONICAL_WESPEAKER_SPACE,
+                dim=dim,
+                embedding=blob,
+                source="server",
+                match_status="unknown",
+            )
+        )
+        db.session.commit()
+        post_id = post.id
+        mc_id = mc.id
+
+    # Bulk-insert 42,000 transcript segments + 5,000 ad identifications (well over
+    # SQLite's 32,766 SQLITE_MAX_VARIABLE_NUMBER limit).
+    with sqlite3.connect(db_file) as conn:
+        seg_rows: list[tuple[int, int, float, float, str, str]] = []
+        # 5,000 long ad-labelled segments (12s each) that MUST be excluded
+        for seq in range(5_000):
+            start = float(seq * 12)
+            seg_rows.append(
+                (post_id, seq, start, start + 12.0, f"Ad read {seq}", "SPEAKER_00")
+            )
+        # 1 ideal 8s non-ad segment for SPEAKER_00
+        target_seq = 5_000
+        seg_rows.append(
+            (
+                post_id,
+                target_seq,
+                70_000.0,
+                70_008.0,
+                "Target clean speaker clip!",
+                "SPEAKER_00",
+            )
+        )
+        # 36,999 short filler segments for another speaker to push total > 40,000
+        for seq in range(5_001, 42_000):
+            start = float(71_000 + seq)
+            seg_rows.append((post_id, seq, start, start + 0.8, "filler", "SPEAKER_99"))
+
+        conn.executemany(
+            "INSERT INTO transcript_segment(post_id, sequence_num, start_time, end_time, text, speaker_label) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            seg_rows,
+        )
+        ad_seg_ids = conn.execute(
+            "SELECT id FROM transcript_segment WHERE post_id = ? AND sequence_num < 5000",
+            (post_id,),
+        ).fetchall()
+        conn.executemany(
+            "INSERT INTO identification(transcript_segment_id, model_call_id, label, confidence) "
+            "VALUES (?, ?, 'ad', 0.99)",
+            [(seg_id, mc_id) for (seg_id,) in ad_seg_ids],
+        )
+        conn.commit()
+
+    with app.app_context():
+        client = app.test_client()
+        resp = client.get("/api/voices/review-queue")
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert len(data["unknown_groups"]) == 1
+        clips = data["unknown_groups"][0]["clips"]
+        assert len(clips) == 1
+        assert clips[0]["text"] == "Target clean speaker clip!"
+        assert clips[0]["processed_start"] == 70_000.0
+        assert clips[0]["processed_end"] == 70_008.0
+
+
+def test_direct_navigation_to_voices_spa_returns_200(tmp_path: Path) -> None:
+    from app.routes.main_routes import main_bp
+
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    templates_dir = Path(__file__).resolve().parents[1] / "app" / "templates"
+
+    # Case 1: With built SPA static/index.html (production Docker layout)
+    (static_dir / "index.html").write_text("<!doctype html><div id='root'></div>")
+    app_static = Flask(
+        __name__,
+        static_folder=str(static_dir),
+        template_folder=str(templates_dir),
+    )
+    app_static.config["TESTING"] = True
+    app_static.config["SQLALCHEMY_DATABASE_URI"] = (
+        f"sqlite:///{tmp_path / 'spa_static.db'}"
+    )
+    app_static.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    db.init_app(app_static)
+    app_static.register_blueprint(main_bp)
+
+    with app_static.app_context():
+        db.create_all()
+        client = app_static.test_client()
+        assert client.get("/voices").status_code == 200
+        assert b"root" in client.get("/voices").data
+        assert client.get("/voices/review").status_code == 200
+
+    # Case 2: Without static/index.html (local dev template fallback)
+    (static_dir / "index.html").unlink()
+    with app_static.app_context():
+        client = app_static.test_client()
+        assert client.get("/voices").status_code == 200
+        assert client.get("/voices/catalogue").status_code == 200

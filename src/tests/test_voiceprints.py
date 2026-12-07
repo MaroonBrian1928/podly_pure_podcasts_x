@@ -836,6 +836,72 @@ def test_voiceprints_cli_import_backfills_removed_ad_windows_without_overwriting
         assert p2.cut_stats_source == "recorded"
 
 
+def test_voiceprints_cli_import_accepts_review_status_and_excludes_from_centroids(
+    tmp_path: Path,
+) -> None:
+    from app.routes.voices_routes import voices_bp
+
+    app = _make_test_app(tmp_path)
+    app.register_blueprint(voices_bp)
+    with app.app_context():
+        db.create_all()
+        post1, post2 = _seed_feed_and_posts(2)
+
+        jsonl_path = tmp_path / "review_import.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "post_id": post1.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [1.0, 0.0, 0.0, 0.0],
+                    "identity": "Derek Thompson",
+                    "status": "review",
+                }
+            ),
+            json.dumps(
+                {
+                    "post_id": post2.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [1.0, 0.0, 0.0, 0.0],
+                }
+            ),
+        ]
+        jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        runner = app.test_cli_runner()
+        res = runner.invoke(args=["voiceprints", "import", str(jsonl_path)])
+        assert res.exit_code == 0, res.output
+        summary = json.loads(res.output)
+        assert summary["imported"] == 2
+        assert summary["skipped"] == 0
+
+        db.session.expire_all()
+        vp1 = SpeakerVoiceprint.query.filter_by(
+            post_id=post1.id, speaker_label="SPEAKER_00"
+        ).one()
+        vp2 = SpeakerVoiceprint.query.filter_by(
+            post_id=post2.id, speaker_label="SPEAKER_00"
+        ).one()
+
+        # Imported 'review' suggestion must be preserved and appear in the review queue.
+        assert vp1.match_status == "review"
+        assert vp1.identity is not None
+        assert vp1.identity.name == "Derek Thompson"
+
+        # 'review' rows must NOT be used for centroids, so post2 stays unknown.
+        assert vp2.match_status == "unknown"
+        assert vp2.identity_id is None
+
+        client = app.test_client()
+        queue_resp = client.get("/api/voices/review-queue")
+        assert queue_resp.status_code == 200
+        review_cards = queue_resp.get_json()["review_cards"]
+        assert len(review_cards) == 1
+        assert review_cards[0]["suggested_identity_name"] == "Derek Thompson"
+
+
 # ---------------------------------------------------------------------------
 # 7. Stats API includes speaker identity & status (Python + Rust parity)
 # ---------------------------------------------------------------------------

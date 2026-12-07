@@ -808,10 +808,18 @@ def run_matching_for_post(
 def run_matching_all(
     *,
     rematch_all: bool = False,
+    only_unassigned: bool = False,
     config: VoiceprintMatchConfig | None = None,
     logger: logging.Logger | None = None,
 ) -> dict[str, int]:
-    """Run voiceprint matching across all eligible voiceprints."""
+    """Run voiceprint matching across all eligible voiceprints.
+
+    When ``only_unassigned=True`` (used after backfill import), only rows with
+    ``identity_id is None`` are matched so imported ``review`` suggestions are
+    preserved intact. When ``rematch_all=False`` and ``only_unassigned=False``,
+    existing ``review`` suggestions with an ``identity_id`` are only updated if
+    promoted to ``auto`` (never demoted to ``unknown``).
+    """
     from app.extensions import db
     from app.models import SpeakerVoiceprint
 
@@ -820,17 +828,28 @@ def run_matching_all(
         .order_by(SpeakerVoiceprint.post_id, SpeakerVoiceprint.id)
         .all()
     )
-    target_ids = {
-        int(row.id)
-        for row in all_rows
-        if (
-            row.match_status != "verified"
-            if rematch_all
-            else row.match_status not in ("verified", "auto")
-        )
-    }
+    if rematch_all:
+        target_ids = {int(row.id) for row in all_rows if row.match_status != "verified"}
+    elif only_unassigned:
+        target_ids = {int(row.id) for row in all_rows if row.identity_id is None}
+    else:
+        target_ids = {
+            int(row.id)
+            for row in all_rows
+            if row.match_status not in ("verified", "auto")
+        }
     if not target_ids:
         return {"matched": 0, "auto": 0, "review": 0, "unknown": 0, "updated": 0}
+
+    preserved_review_ids = (
+        {
+            int(row.id)
+            for row in all_rows
+            if row.match_status == "review" and row.identity_id is not None
+        }
+        if not rematch_all
+        else set()
+    )
 
     decisions, counts = _run_matching_for_rows(
         all_rows,
@@ -838,6 +857,21 @@ def run_matching_all(
         seed_auto=not rematch_all,
         config=config,
     )
+    if preserved_review_ids:
+        filtered: list[MatchDecision] = []
+        counts = {"matched": 0, "auto": 0, "review": 0, "unknown": 0}
+        for decision in decisions:
+            if (
+                decision.voiceprint_id in preserved_review_ids
+                and decision.match_status != "auto"
+            ):
+                continue
+            filtered.append(decision)
+            counts["matched"] += 1
+            if decision.match_status in counts:
+                counts[decision.match_status] += 1
+        decisions = filtered
+
     updated = _persist_match_decisions(decisions)
     counts["updated"] = updated
     if logger is not None:

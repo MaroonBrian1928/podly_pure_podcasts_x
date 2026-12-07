@@ -44,30 +44,61 @@ logger = logging.getLogger("global_logger")
 voices_bp = Blueprint("voices", __name__)
 
 
+_SQL_IN_CHUNK_SIZE = 500
+_CLIP_CANDIDATE_SQL_LIMIT = 25
+
+
+def _chunked_ints(values: set[int] | Sequence[int], size: int = _SQL_IN_CHUNK_SIZE):
+    items = sorted(values)
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
 def _talk_seconds_by_post_label(
     post_ids: set[int],
 ) -> dict[tuple[int, str], float]:
     if not post_ids:
         return {}
-    rows = (
-        db.session.query(
-            TranscriptSegment.post_id,
-            TranscriptSegment.speaker_label,
-            func.sum(TranscriptSegment.end_time - TranscriptSegment.start_time),
-        )
-        .filter(
-            TranscriptSegment.post_id.in_(post_ids),
-            TranscriptSegment.speaker_label.isnot(None),
-            TranscriptSegment.end_time > TranscriptSegment.start_time,
-        )
-        .group_by(TranscriptSegment.post_id, TranscriptSegment.speaker_label)
-        .all()
-    )
     totals: dict[tuple[int, str], float] = {}
-    for post_id, label, seconds in rows:
-        if isinstance(label, str) and label.strip() and seconds is not None:
-            totals[(int(post_id), label.strip())] = round(float(seconds), 1)
+    for batch in _chunked_ints(post_ids):
+        rows = (
+            db.session.query(
+                TranscriptSegment.post_id,
+                TranscriptSegment.speaker_label,
+                func.sum(TranscriptSegment.end_time - TranscriptSegment.start_time),
+            )
+            .filter(
+                TranscriptSegment.post_id.in_(batch),
+                TranscriptSegment.speaker_label.isnot(None),
+                TranscriptSegment.end_time > TranscriptSegment.start_time,
+            )
+            .group_by(TranscriptSegment.post_id, TranscriptSegment.speaker_label)
+            .all()
+        )
+        for post_id, label, seconds in rows:
+            if isinstance(label, str) and label.strip() and seconds is not None:
+                totals[(int(post_id), label.strip())] = round(float(seconds), 1)
     return totals
+
+
+def _transcript_end_by_post(post_ids: set[int]) -> dict[int, float]:
+    if not post_ids:
+        return {}
+    ends: dict[int, float] = {}
+    for batch in _chunked_ints(post_ids):
+        rows = (
+            db.session.query(
+                TranscriptSegment.post_id,
+                func.max(TranscriptSegment.end_time),
+            )
+            .filter(TranscriptSegment.post_id.in_(batch))
+            .group_by(TranscriptSegment.post_id)
+            .all()
+        )
+        for post_id, max_end in rows:
+            if max_end is not None:
+                ends[int(post_id)] = float(max_end)
+    return ends
 
 
 def _serialize_appearance(
@@ -174,22 +205,31 @@ def _parse_chapter_removed_windows(raw: Any) -> list[tuple[float, float]] | None
 
 
 def _estimate_original_duration_seconds(
-    post: Post, segments: Sequence[TranscriptSegment]
+    post: Post,
+    segments: Sequence[TranscriptSegment] = (),
+    *,
+    transcript_end_override: float | None = None,
 ) -> float:
     if (
         post.original_duration_seconds is not None
         and post.original_duration_seconds > 0
     ):
         return float(post.original_duration_seconds)
-    transcript_end = max((float(seg.end_time) for seg in segments), default=0.0)
+    transcript_end = (
+        float(transcript_end_override)
+        if transcript_end_override is not None
+        else max((float(seg.end_time) for seg in segments), default=0.0)
+    )
     post_duration = float(post.duration or 0.0)
     return max(transcript_end, post_duration)
 
 
 def _removed_windows_for_post(
     post: Post,
-    segments: Sequence[TranscriptSegment],
+    segments: Sequence[TranscriptSegment] = (),
     audio_processor: AudioProcessor | None = None,
+    *,
+    transcript_end_override: float | None = None,
 ) -> list[tuple[float, float]]:
     stored = _parse_stored_removed_windows(post.removed_ad_windows)
     if stored is not None:
@@ -199,7 +239,9 @@ def _removed_windows_for_post(
     if chapter_cuts is not None:
         return chapter_cuts
 
-    original_seconds = _estimate_original_duration_seconds(post, segments)
+    original_seconds = _estimate_original_duration_seconds(
+        post, segments, transcript_end_override=transcript_end_override
+    )
     if original_seconds <= 0:
         return []
 
@@ -216,64 +258,110 @@ def _removed_windows_for_post(
     )
 
 
-def _load_segments_and_ads(
-    post_ids: set[int],
-) -> tuple[dict[int, list[TranscriptSegment]], dict[int, set[int]]]:
-    if not post_ids:
-        return {}, {}
-    segments = (
+def _load_non_ad_candidate_segments(
+    post_id: int,
+    speaker_label: str,
+    *,
+    limit: int = _CLIP_CANDIDATE_SQL_LIMIT,
+) -> list[TranscriptSegment]:
+    """Fetch only the longest non-ad candidate segments for one (post_id, speaker_label).
+
+    Uses ``NOT EXISTS`` against ``identification`` so no large ``IN (...)``
+    bind-variable list is ever built, even on posts with tens of thousands of
+    transcript segments. If the longest single segment is shorter than 6s, also
+    fetches up to 4 following consecutive turns around the top candidates so
+    short consecutive sentences can still be coalesced into 6-10s clips.
+    """
+    non_ad_clause = (
+        ~db.session.query(Identification.id)
+        .filter(
+            Identification.transcript_segment_id == TranscriptSegment.id,
+            Identification.label == "ad",
+        )
+        .exists()
+    )
+    longest = (
         db.session.query(TranscriptSegment)
-        .filter(TranscriptSegment.post_id.in_(post_ids))
-        .order_by(TranscriptSegment.post_id, TranscriptSegment.sequence_num)
+        .filter(
+            TranscriptSegment.post_id == post_id,
+            TranscriptSegment.speaker_label == speaker_label,
+            TranscriptSegment.end_time > TranscriptSegment.start_time,
+            non_ad_clause,
+        )
+        .order_by((TranscriptSegment.end_time - TranscriptSegment.start_time).desc())
+        .limit(limit)
         .all()
     )
-    segments_by_post: dict[int, list[TranscriptSegment]] = defaultdict(list)
-    seg_to_post: dict[int, int] = {}
-    for seg in segments:
-        post_id = int(seg.post_id)
-        segments_by_post[post_id].append(seg)
-        seg_to_post[int(seg.id)] = post_id
+    if not longest:
+        return []
 
-    ad_ids_by_post: dict[int, set[int]] = defaultdict(set)
-    if seg_to_post:
-        ad_rows = (
-            db.session.query(Identification.transcript_segment_id)
+    max_single_len = max(float(s.end_time) - float(s.start_time) for s in longest)
+    if max_single_len >= 6.0:
+        return longest
+
+    by_id: dict[int, TranscriptSegment] = {int(seg.id): seg for seg in longest}
+    for seed in longest[:3]:
+        seq = int(seed.sequence_num)
+        neighbors = (
+            db.session.query(TranscriptSegment)
             .filter(
-                Identification.transcript_segment_id.in_(seg_to_post.keys()),
-                Identification.label == "ad",
+                TranscriptSegment.post_id == post_id,
+                TranscriptSegment.speaker_label == speaker_label,
+                TranscriptSegment.sequence_num > seq,
+                TranscriptSegment.sequence_num <= seq + 4,
+                TranscriptSegment.end_time > TranscriptSegment.start_time,
+                non_ad_clause,
             )
+            .order_by(TranscriptSegment.sequence_num.asc())
             .all()
         )
-        for (seg_id,) in ad_rows:
-            post_id = seg_to_post.get(int(seg_id))
-            if post_id is not None:
-                ad_ids_by_post[post_id].add(int(seg_id))
-    return segments_by_post, ad_ids_by_post
+        for neighbor in neighbors:
+            by_id[int(neighbor.id)] = neighbor
+    return list(by_id.values())
 
 
 def _clips_for_group_appearances(
     group_rows: Sequence[tuple[SpeakerVoiceprint, Post, Feed]],
-    segments_by_post: dict[int, list[TranscriptSegment]],
-    ad_ids_by_post: dict[int, set[int]],
+    transcript_ends_by_post: dict[int, float],
+    removed_windows_cache: dict[int, list[tuple[float, float]]],
     max_clips: int = 3,
     audio_processor: AudioProcessor | None = None,
 ) -> list[dict[str, Any]]:
-    # Gather clips per appearance first so multi-episode groups play samples across episodes.
+    # Prioritize appearances whose processed audio exists on disk so multi-episode
+    # groups only query the minimum number of episodes needed to collect max_clips.
+    prioritized = sorted(
+        group_rows,
+        key=lambda item: (
+            not bool(
+                item[1].processed_audio_path
+                and Path(item[1].processed_audio_path).is_file()
+            ),
+            int(item[0].id),
+        ),
+    )
+
     per_appearance: list[list[dict[str, Any]]] = []
-    for vp, post, feed in group_rows:
+    max_appearances_to_probe = max(max_clips * 2, 3)
+    for vp, post, feed in prioritized:
+        if len(per_appearance) >= max_appearances_to_probe:
+            break
         post_id = int(post.id)
-        segs = segments_by_post.get(post_id, [])
+        label = vp.speaker_label.strip()
+        segs = _load_non_ad_candidate_segments(post_id, label)
         if not segs:
             continue
-        ad_ids = ad_ids_by_post.get(post_id, set())
-        removed_windows = _removed_windows_for_post(
-            post, segs, audio_processor=audio_processor
-        )
+        if post_id not in removed_windows_cache:
+            removed_windows_cache[post_id] = _removed_windows_for_post(
+                post,
+                audio_processor=audio_processor,
+                transcript_end_override=transcript_ends_by_post.get(post_id, 0.0),
+            )
+        removed_windows = removed_windows_cache[post_id]
         clips = select_speaker_clips(
             segs,
-            vp.speaker_label,
-            ad_ids,
-            removed_windows,
+            label,
+            ad_segment_ids=set(),
+            removed_windows=removed_windows,
             max_clips=max_clips,
         )
         if not clips:
@@ -289,7 +377,7 @@ def _clips_for_group_appearances(
                     "post_guid": post.guid,
                     "post_title": post.title,
                     "feed_title": feed.title,
-                    "speaker_label": vp.speaker_label.strip(),
+                    "speaker_label": label,
                     "original_start": clip.original_start,
                     "original_end": clip.original_end,
                     "processed_start": clip.processed_start,
@@ -484,7 +572,8 @@ def api_voices_review_queue() -> flask.Response:
         needed_post_ids.update(group.post_ids)
 
     talk_seconds_map = _talk_seconds_by_post_label(needed_post_ids)
-    segments_by_post, ad_ids_by_post = _load_segments_and_ads(needed_post_ids)
+    transcript_ends_by_post = _transcript_end_by_post(needed_post_ids)
+    removed_windows_cache: dict[int, list[tuple[float, float]]] = {}
     audio_processor = AudioProcessor(
         config=runtime_config,
         logger=logger,
@@ -496,8 +585,8 @@ def api_voices_review_queue() -> flask.Response:
         appearance = _serialize_appearance(vp, post, feed, talk_seconds_map)
         clips = _clips_for_group_appearances(
             [(vp, post, feed)],
-            segments_by_post,
-            ad_ids_by_post,
+            transcript_ends_by_post,
+            removed_windows_cache,
             max_clips=3,
             audio_processor=audio_processor,
         )
@@ -537,8 +626,8 @@ def api_voices_review_queue() -> flask.Response:
 
         clips = _clips_for_group_appearances(
             group_tuples,
-            segments_by_post,
-            ad_ids_by_post,
+            transcript_ends_by_post,
+            removed_windows_cache,
             max_clips=3,
             audio_processor=audio_processor,
         )

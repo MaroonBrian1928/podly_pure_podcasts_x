@@ -291,13 +291,15 @@ fn upsert_voiceprints_backfill(
                 let id = get_or_create_identity(transaction, name, &now)?;
                 let status = match raw_status {
                     None | Some(Value::Null) => "verified",
-                    Some(Value::String(s)) if s == "verified" || s == "auto" => s.as_str(),
-                    _ => {
-                        return Err(error(
-                            "invalid_params",
-                            "match_status for named backfill must be 'verified' or 'auto'",
-                        ))
+                    Some(Value::String(s))
+                        if matches!(s.as_str(), "verified" | "auto" | "review") =>
+                    {
+                        s.as_str()
                     }
+                    _ => return Err(error(
+                        "invalid_params",
+                        "match_status for named backfill must be 'verified', 'auto', or 'review'",
+                    )),
                 };
                 (Some(id), Some(status))
             }
