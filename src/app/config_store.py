@@ -127,7 +127,6 @@ def ensure_defaults() -> None:
             "classifier_max_chunk_seconds": DEFAULTS.CLASSIFIER_MAX_CHUNK_SECONDS,
             "classifier_chunk_overlap_seconds": DEFAULTS.CLASSIFIER_CHUNK_OVERLAP_SECONDS,
             "classifier_output_format": DEFAULTS.CLASSIFIER_OUTPUT_FORMAT,
-            "classifier_model": DEFAULTS.CLASSIFIER_MODEL,
         },
     )
 
@@ -269,7 +268,6 @@ def read_combined() -> dict[str, Any]:
             "classifier_max_chunk_seconds": llm.classifier_max_chunk_seconds,
             "classifier_chunk_overlap_seconds": llm.classifier_chunk_overlap_seconds,
             "classifier_output_format": llm.classifier_output_format,
-            "classifier_model": llm.classifier_model,
         },
         "whisper": whisper_payload,
         "processing": {
@@ -330,7 +328,6 @@ def _update_section_llm(data: dict[str, Any]) -> None:
         "classifier_max_chunk_seconds",
         "classifier_chunk_overlap_seconds",
         "classifier_output_format",
-        "classifier_model",
     ]:
         if key in data:
             new_val = data[key]
@@ -691,9 +688,6 @@ def to_pydantic_config() -> PydanticConfig:
         classifier_output_format=_parse_classifier_output_format(
             data["llm"].get("classifier_output_format")
         ),
-        classifier_model=(str(data["llm"]["classifier_model"]).strip() or None)
-        if data["llm"].get("classifier_model") is not None
-        else None,
         output=data["output"],
         processing=data["processing"],
         background_update_interval_minute=data["app"].get(
@@ -921,12 +915,6 @@ def _apply_classifier_env_overrides(cfg: PydanticConfig) -> None:
                 "Ignoring invalid CLASSIFIER_OUTPUT_FORMAT=%r (expected offsets|spans)",
                 env_output_format,
             )
-
-    env_classifier_model = os.environ.get("CLASSIFIER_MODEL")
-    if env_classifier_model:
-        stripped_model = env_classifier_model.strip()
-        if stripped_model:
-            cfg.classifier_model = stripped_model
 
 
 def _apply_remote_whisper_runtime_overrides(whisper: RemoteWhisperConfig) -> None:

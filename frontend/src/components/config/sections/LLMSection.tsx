@@ -36,7 +36,6 @@ export default function LLMSection() {
   const maxInputPerCallReadOnly = isFieldReadOnly('llm.llm_max_input_tokens_per_call');
   const maxInputPerMinReadOnly = isFieldReadOnly('llm.llm_max_input_tokens_per_minute');
   const serviceTierReadOnly = isFieldReadOnly('llm.llm_service_tier');
-  const classifierModelReadOnly = isFieldReadOnly('llm.classifier_model');
   const classifierOutputFormatReadOnly = isFieldReadOnly('llm.classifier_output_format');
   const classifierMaxChunkReadOnly = isFieldReadOnly('llm.classifier_max_chunk_seconds');
   const classifierChunkOverlapReadOnly = isFieldReadOnly('llm.classifier_chunk_overlap_seconds');
@@ -143,7 +142,7 @@ export default function LLMSection() {
                 <p className="text-sm font-medium text-gray-800">Classifier preset</p>
                 <p className="text-xs text-gray-600">
                   Switch between default segment-chunked classification and whole-episode (one-shot)
-                  spans mode without changing your classifier model override.
+                  spans mode without changing your LLM model.
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -184,26 +183,6 @@ export default function LLMSection() {
           </div>
 
           <div className="grid gap-5 sm:grid-cols-2">
-            <Field
-              label="Classifier model override (optional)"
-              hint="Used only for ad classification. Leave blank to use the main LLM model."
-              envMeta={getEnvHint('llm.classifier_model')}
-            >
-              <input
-                list="llm-model-datalist"
-                className="input"
-                type="text"
-                placeholder="e.g. openai/gpt-5-mini"
-                value={pending?.llm?.classifier_model ?? ''}
-                onChange={(e) =>
-                  setField(
-                    ['llm', 'classifier_model'],
-                    e.target.value === '' ? null : e.target.value
-                  )
-                }
-                disabled={classifierModelReadOnly}
-              />
-            </Field>
             <Field
               label="Output format"
               hint="'offsets' returns per-segment timestamps; 'spans' returns whole-episode start/end ad windows."

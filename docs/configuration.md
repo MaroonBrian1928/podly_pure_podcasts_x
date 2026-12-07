@@ -118,16 +118,15 @@ of the Config page sets how much padding goes around each bleep.
 ## Ad classifier presets (whole-episode / one-shot mode)
 
 By default, Podly classifies ads in segment-count chunks using the `offsets`
-output format and `LLM_MODEL`. For large-context models (such as
-`openai/gpt-5-mini`), you can configure the existing LLM classifier for
-whole-episode classification via Settings > Advanced > LLM (**Whole-episode
-(one-shot) preset** / **Chunked (default)**) or environment variables:
+output format. For large-context models (such as `gemini/gemini-3-flash-preview`),
+you can configure the existing LLM classifier for whole-episode classification
+via Settings > Advanced > LLM (**Whole-episode (one-shot) preset** / **Chunked
+(default)**) or environment variables:
 
 ```env
 CLASSIFIER_MAX_CHUNK_SECONDS=7200
 CLASSIFIER_CHUNK_OVERLAP_SECONDS=900
 CLASSIFIER_OUTPUT_FORMAT=spans
-CLASSIFIER_MODEL=openai/gpt-5-mini
 ```
 
 - `CLASSIFIER_MAX_CHUNK_SECONDS`: optional duration-based chunk ceiling in
@@ -139,8 +138,6 @@ CLASSIFIER_MODEL=openai/gpt-5-mini
   the model returns start/end timestamp spans mapped to transcript segments by
   segment midpoint, using the interleaved speaker + INA stream when both are
   available and CSV otherwise.
-- `CLASSIFIER_MODEL`: optional model override used only for ad classification
-  (defaults to `LLM_MODEL` when unset).
 
 ## UI flags
 

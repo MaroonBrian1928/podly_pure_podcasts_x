@@ -161,7 +161,7 @@ class AdClassifier:
             if tokens_per_minute is None:
                 # Use model-specific defaults
                 self.rate_limiter = configure_rate_limiter_for_model(
-                    self._effective_model()
+                    self.config.llm_model
                 )
             else:
                 # Use custom limit
@@ -229,13 +229,6 @@ class AdClassifier:
                 config, self.logger, token_limiter=self.rate_limiter
             )
             self.logger.info("Repeat-ad detection enabled")
-
-    def _effective_model(self) -> str:
-        """Return the model name to use for ad classification calls."""
-        override = getattr(self.config, "classifier_model", None)
-        if override is not None and isinstance(override, str) and override.strip():
-            return override.strip()
-        return self.config.llm_model
 
     def _is_spans_mode(self) -> bool:
         """Return True when configured for whole-episode spans output format."""
@@ -1498,7 +1491,7 @@ class AdClassifier:
         # Count tokens (reuse the existing token counting logic from rate limiter)
         if self.rate_limiter:
             token_count = self.rate_limiter.count_tokens(
-                messages, self._effective_model()
+                messages, self.config.llm_model
             )
         else:
             # Fallback token estimation if no rate limiter
@@ -1735,7 +1728,7 @@ class AdClassifier:
         user_prompt_str: str,
     ) -> ModelCall | None:
         """Get an existing ModelCall or create a new one via writer."""
-        model = self._effective_model()
+        model = self.config.llm_model
         result = writer_client.action(
             "upsert_model_call",
             {
@@ -2112,7 +2105,6 @@ class AdClassifier:
         retry_attempts_value: int,
         model_call_id: int | None,
         attempt_service_tier: str | None,
-        model_name: str | None = None,
     ) -> dict[str, Any]:
         """Assemble the writer payload for a successful ModelCall update,
         including token usage and estimated cost when the provider reports usage.
@@ -2150,7 +2142,7 @@ class AdClassifier:
         from podcast_processor.llm_model_call_utils import compute_estimated_cost_usd
 
         cost = compute_estimated_cost_usd(
-            model_name=model_name or self._effective_model() or "",
+            model_name=getattr(self.config, "llm_model", "") or "",
             service_tier=attempt_service_tier,
             prompt=None,
             usage=usage,
@@ -2323,7 +2315,6 @@ class AdClassifier:
                     retry_attempts_value=retry_attempts_value,
                     model_call_id=model_call_obj.id,
                     attempt_service_tier=attempt_service_tier,
-                    model_name=model_call_obj.model_name,
                 )
                 success_res = writer_client.update(
                     "ModelCall",

@@ -207,13 +207,6 @@ class Config(BaseModel):
             "or 'spans' (whole-episode start/end timestamp spans)."
         ),
     )
-    classifier_model: str | None = Field(
-        default=DEFAULTS.CLASSIFIER_MODEL,
-        description=(
-            "Optional model override used only for ad classification. "
-            "When null, falls back to llm_model."
-        ),
-    )
     enable_llm_chapter_fallback_tagging: bool = Field(
         default=DEFAULTS.ENABLE_LLM_CHAPTER_FALLBACK_TAGGING,
         description=(

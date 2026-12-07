@@ -217,7 +217,6 @@ def _params_for_case(case_id: str) -> dict[str, Any]:
                     "classifier_max_chunk_seconds": 7200,
                     "classifier_chunk_overlap_seconds": 900,
                     "classifier_output_format": "spans",
-                    "classifier_model": "openai/gpt-5-mini",
                 },
                 "whisper": {"whisper_type": "test"},
                 "processing": {

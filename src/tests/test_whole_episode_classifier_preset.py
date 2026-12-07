@@ -460,7 +460,6 @@ def test_default_config_is_byte_identical_in_prompts_and_chunks(app: Any) -> Non
         assert config.classifier_max_chunk_seconds is None
         assert config.classifier_chunk_overlap_seconds == 0
         assert config.classifier_output_format == "offsets"
-        assert config.classifier_model is None
 
         segments_data = [
             {
@@ -543,7 +542,7 @@ def test_default_config_is_byte_identical_in_prompts_and_chunks(app: Any) -> Non
         ] == [(0, 2, config.llm_model), (2, 4, config.llm_model)]
 
 
-def test_spans_mode_end_to_end_enriched_golden_prompt_and_model_override(
+def test_spans_mode_end_to_end_enriched_golden_prompt_and_cost_tracking(
     app: Any,
 ) -> None:
     inputs = json.loads((GOLDEN_DIR / "inputs.json").read_text(encoding="utf-8"))
@@ -556,8 +555,7 @@ def test_spans_mode_end_to_end_enriched_golden_prompt_and_model_override(
         )
 
         config = _make_live_test_config()
-        config.llm_model = "gemini/gemini-2.5-flash"
-        config.classifier_model = "openai/gpt-5-mini"
+        config.llm_model = "gemini/gemini-3-flash-preview"
         config.classifier_max_chunk_seconds = 7200
         config.classifier_chunk_overlap_seconds = 900
         config.classifier_output_format = "spans"
@@ -617,7 +615,7 @@ def test_spans_mode_end_to_end_enriched_golden_prompt_and_model_override(
             )
 
         assert len(captured_args) == 1
-        assert captured_args[0]["model"] == "openai/gpt-5-mini"
+        assert captured_args[0]["model"] == "gemini/gemini-3-flash-preview"
         assert captured_args[0]["response_format"] is OneShotResponse
         assert captured_args[0]["messages"] == [
             {
@@ -633,11 +631,11 @@ def test_spans_mode_end_to_end_enriched_golden_prompt_and_model_override(
                 ),
             },
         ]
-        assert cost_models == ["openai/gpt-5-mini"]
+        assert cost_models == ["gemini/gemini-3-flash-preview"]
 
         model_calls = db.session.query(ModelCall).filter_by(post_id=post.id).all()
         assert len(model_calls) == 1
-        assert model_calls[0].model_name == "openai/gpt-5-mini"
+        assert model_calls[0].model_name == "gemini/gemini-3-flash-preview"
         assert model_calls[0].status == "success"
 
         idents = (
@@ -861,7 +859,6 @@ def test_classifier_settings_db_roundtrip_and_env_overrides(
         assert combined["llm"]["classifier_max_chunk_seconds"] is None
         assert combined["llm"]["classifier_chunk_overlap_seconds"] == 0
         assert combined["llm"]["classifier_output_format"] == "offsets"
-        assert combined["llm"]["classifier_model"] is None
 
         updated = update_combined(
             {
@@ -869,37 +866,31 @@ def test_classifier_settings_db_roundtrip_and_env_overrides(
                     "classifier_max_chunk_seconds": 7200,
                     "classifier_chunk_overlap_seconds": 900,
                     "classifier_output_format": "spans",
-                    "classifier_model": "openai/gpt-5-mini",
                 }
             }
         )
         assert updated["llm"]["classifier_max_chunk_seconds"] == 7200
         assert updated["llm"]["classifier_chunk_overlap_seconds"] == 900
         assert updated["llm"]["classifier_output_format"] == "spans"
-        assert updated["llm"]["classifier_model"] == "openai/gpt-5-mini"
 
         cfg = to_pydantic_config()
         assert cfg.classifier_max_chunk_seconds == 7200
         assert cfg.classifier_chunk_overlap_seconds == 900
         assert cfg.classifier_output_format == "spans"
-        assert cfg.classifier_model == "openai/gpt-5-mini"
 
         monkeypatch.setenv("CLASSIFIER_MAX_CHUNK_SECONDS", "3600")
         monkeypatch.setenv("CLASSIFIER_CHUNK_OVERLAP_SECONDS", "300")
         monkeypatch.setenv("CLASSIFIER_OUTPUT_FORMAT", "offsets")
-        monkeypatch.setenv("CLASSIFIER_MODEL", "openai/gpt-5")
 
         _apply_top_level_env_overrides(cfg)
         assert cfg.classifier_max_chunk_seconds == 3600
         assert cfg.classifier_chunk_overlap_seconds == 300
         assert cfg.classifier_output_format == "offsets"
-        assert cfg.classifier_model == "openai/gpt-5"
 
         meta = _build_env_override_metadata(updated)
         assert meta["llm.classifier_max_chunk_seconds"]["read_only"] is True
         assert meta["llm.classifier_chunk_overlap_seconds"]["read_only"] is True
         assert meta["llm.classifier_output_format"]["read_only"] is True
-        assert meta["llm.classifier_model"]["read_only"] is True
 
         cleaned, stripped = _strip_env_overridden_fields(
             {
@@ -907,7 +898,6 @@ def test_classifier_settings_db_roundtrip_and_env_overrides(
                     "classifier_max_chunk_seconds": 1200,
                     "classifier_chunk_overlap_seconds": 60,
                     "classifier_output_format": "spans",
-                    "classifier_model": "other",
                 }
             }
         )
@@ -916,5 +906,4 @@ def test_classifier_settings_db_roundtrip_and_env_overrides(
             "llm.classifier_max_chunk_seconds",
             "llm.classifier_chunk_overlap_seconds",
             "llm.classifier_output_format",
-            "llm.classifier_model",
         }

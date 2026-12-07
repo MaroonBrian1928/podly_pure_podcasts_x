@@ -3,7 +3,6 @@ export const ENV_FIELD_LABELS: Record<string, string> = {
   'llm.llm_api_key': 'LLM API Key',
   'llm.llm_model': 'LLM Model',
   'llm.openai_base_url': 'LLM Base URL',
-  'llm.classifier_model': 'Classifier Model Override',
   'llm.classifier_output_format': 'Classifier Output Format',
   'llm.classifier_max_chunk_seconds': 'Classifier Max Chunk Duration (sec)',
   'llm.classifier_chunk_overlap_seconds': 'Classifier Chunk Overlap (sec)',

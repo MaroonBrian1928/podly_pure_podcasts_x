@@ -199,11 +199,6 @@ def _hydrate_llm_config(data: dict[str, Any]) -> None:
         "classifier_output_format",
         llm.get("classifier_output_format"),
     )
-    llm["classifier_model"] = getattr(
-        runtime_config,
-        "classifier_model",
-        llm.get("classifier_model"),
-    )
 
 
 def _hydrate_whisper_config(data: dict[str, Any]) -> None:
@@ -341,7 +336,6 @@ _SIMPLE_LLM_ENV_MAP: dict[str, str] = {
     "CLASSIFIER_MAX_CHUNK_SECONDS": "llm.classifier_max_chunk_seconds",
     "CLASSIFIER_CHUNK_OVERLAP_SECONDS": "llm.classifier_chunk_overlap_seconds",
     "CLASSIFIER_OUTPUT_FORMAT": "llm.classifier_output_format",
-    "CLASSIFIER_MODEL": "llm.classifier_model",
 }
 
 
