@@ -225,12 +225,6 @@ fn clear_post_processing_data_keep_transcript(
     transaction
         .execute("DELETE FROM audio_segment WHERE post_id=?1", [post_id])
         .map_err(database_error)?;
-    transaction
-        .execute(
-            "DELETE FROM speaker_voiceprint WHERE post_id=?1 AND source='server'",
-            [post_id],
-        )
-        .map_err(database_error)?;
     delete_non_whisper_model_calls(transaction, post_id)?;
     transaction
         .execute("DELETE FROM processing_job WHERE post_guid=?1", [guid])
@@ -783,6 +777,9 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         schema(&connection);
         seed_graph(&connection, 3);
+        connection
+            .execute("INSERT INTO speaker_voiceprint(post_id,source) VALUES (1,'server')", [])
+            .unwrap();
         let transaction = connection.transaction().unwrap();
         clear_post_processing_data_keep_transcript(
             &transaction,
@@ -790,6 +787,10 @@ mod tests {
         )
         .unwrap();
         transaction.commit().unwrap();
+        assert_eq!(
+            connection.query_row("SELECT COUNT(*) FROM speaker_voiceprint", [], |row| row.get::<_, i64>(0)).unwrap(),
+            1
+        );
         assert_eq!(
             connection
                 .query_row("SELECT COUNT(*) FROM transcript_segment", [], |row| row
