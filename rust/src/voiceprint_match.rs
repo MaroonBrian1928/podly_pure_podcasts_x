@@ -216,6 +216,14 @@ pub fn run(args: MatchArgs) -> Result<Value> {
         .map(|row| row.id)
         .collect();
     let seed_auto = !args.rematch_all || args.post_id.is_some();
+    let preserved_reviews: HashSet<i64> = if args.post_id.is_none() && !args.rematch_all {
+        rows.iter()
+            .filter(|row| row.status.as_deref() == Some("review") && row.identity_id.is_some())
+            .map(|row| row.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut gallery = Vec::new();
     let mut by_post: BTreeMap<i64, Vec<Voiceprint>> = BTreeMap::new();
     let mut claims: ExistingClaims = HashMap::new();
@@ -235,7 +243,11 @@ pub fn run(args: MatchArgs) -> Result<Value> {
                 claims.entry((row.post_id, identity)).or_default().push((
                     row.label.clone(),
                     verified,
-                    row.score.unwrap_or(0.0),
+                    if verified {
+                        1.0
+                    } else {
+                        row.score.unwrap_or(0.0)
+                    },
                 ));
             }
         }
@@ -296,15 +308,7 @@ pub fn run(args: MatchArgs) -> Result<Value> {
                 seed.identity_id = decision.identity_id;
                 gallery.push(seed);
             }
-            if args.post_id.is_none()
-                && !args.rematch_all
-                && rows.iter().any(|row| {
-                    row.id == decision.id
-                        && row.status.as_deref() == Some("review")
-                        && row.identity_id.is_some()
-                })
-                && decision.match_status != "auto"
-            {
+            if preserved_reviews.contains(&decision.id) && decision.match_status != "auto" {
                 continue;
             }
             decisions.push(decision);

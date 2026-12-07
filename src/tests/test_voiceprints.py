@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import sqlite3
 import struct
 from pathlib import Path
@@ -517,38 +518,71 @@ def test_rejected_suggestion_stays_excluded_on_rematch(tmp_path: Path) -> None:
         assert persist.call_args.args[0][0].identity_id is None
 
 
+def _rust_tools_bin() -> Path | None:
+    env = os.environ.get("PODLY_RUST_TOOLS_BIN")
+    if env and Path(env).exists():
+        return Path(env)
+    repo_root = Path(__file__).resolve().parents[2]
+    for candidate in (
+        repo_root / "rust" / "target" / "release" / "podly_tools",
+        repo_root / "rust" / "target" / "debug" / "podly_tools",
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
 def test_rust_matcher_decisions_match_python_on_same_database(tmp_path: Path) -> None:
     from shared.rust_sidecar import try_match_voiceprints
+
+    binary = _rust_tools_bin()
+    if binary is None:
+        pytest.skip("podly_tools binary not built; skipping Rust matcher parity check")
 
     app = _make_test_app(tmp_path)
     with app.app_context():
         db.create_all()
-        posts = _seed_feed_and_posts(3)
+        posts = _seed_feed_and_posts(4)
         alice = SpeakerIdentity(name="Alice")
         bob = SpeakerIdentity(name="Bob")
-        db.session.add_all([alice, bob])
+        charlie = SpeakerIdentity(name="X")
+        db.session.add_all([alice, bob, charlie])
         db.session.flush()
-        fixtures = [
-            (posts[0], "A", (1.0, 0.0), alice.id, "verified"),
-            (posts[0], "B", (0.0, 1.0), bob.id, "verified"),
-            (posts[1], "A", (1.0, 0.0), None, "unknown"),
-            (posts[1], "B", (0.79, 0.61), None, "unknown"),
-            (posts[2], "A", (1.0, 0.0), alice.id, "auto"),
+        fixtures: list[
+            tuple[
+                Post,
+                str,
+                str,
+                str,
+                tuple[float, ...],
+                int | None,
+                str,
+                float | None,
+            ]
+        ] = [
+            (posts[0], "A", "model", "model", (1.0, 0.0), alice.id, "verified", None),
+            (posts[0], "B", "model", "model", (0.0, 1.0), bob.id, "verified", None),
+            (posts[1], "A", "model", "model", (1.0, 0.0), None, "unknown", None),
+            (posts[1], "B", "model", "model", (0.79, 0.61), None, "unknown", None),
+            (posts[2], "A", "model", "model", (1.0, 0.0), alice.id, "auto", 0.95),
+            (posts[3], "A", "m1", "m", (1.0, 0.0, 0.0), charlie.id, "verified", None),
+            (posts[3], "B", "m1", "m", (1.0, 0.05, 0.0), charlie.id, "verified", 0.9),
+            (posts[3], "A", "m2", "m", (0.7, 0.714, 0.0), None, "unknown", None),
         ]
-        for post, label, vec, identity_id, status in fixtures:
+        for post, label, model, space, vec, identity_id, status, score in fixtures:
             blob, dim = pack_embedding(vec)
             db.session.add(
                 SpeakerVoiceprint(
                     post_id=post.id,
                     speaker_label=label,
-                    model="model",
-                    space="model",
+                    model=model,
+                    space=space,
                     dim=dim,
                     embedding=blob,
                     source="server",
                     identity_id=identity_id,
                     match_status=status,
-                    match_score=0.95 if status == "auto" else None,
+                    match_score=score,
                 )
             )
         db.session.flush()
@@ -565,11 +599,11 @@ def test_rust_matcher_decisions_match_python_on_same_database(tmp_path: Path) ->
         rejected = {target.id: {alice.id}}
         modes = [
             (posts[1].id, False, False),
+            (posts[3].id, False, False),
             (None, False, False),
             (None, True, False),
             (None, False, True),
         ]
-        binary = Path(__file__).resolve().parents[2] / "rust/target/debug/podly_tools"
         with patch.dict(
             "os.environ",
             {
@@ -628,6 +662,10 @@ def test_rust_matcher_decisions_match_python_on_same_database(tmp_path: Path) ->
                         counts[decision.match_status] += 1
                 assert rust["counts"] == counts
                 assert len(rust["decisions"]) == len(expected)
+                if post_id == posts[3].id:
+                    assert len(expected) == 1
+                    assert expected[0].identity_id == charlie.id
+                    assert expected[0].match_status == "review"
                 for actual, decision in zip(rust["decisions"], expected, strict=True):
                     assert actual["id"] == decision.voiceprint_id
                     assert actual["identity_id"] == decision.identity_id
@@ -1228,8 +1266,6 @@ def test_post_stats_includes_speaker_identity_and_status(tmp_path: Path) -> None
 
         # When the Rust sidecar binary is built (e.g., under scripts/ci.sh),
         # verify the Rust stats path returns identical speaker identity fields.
-        import os
-
         from shared import rust_sidecar
 
         if os.environ.get("PODLY_RUST_TOOLS_BIN"):
