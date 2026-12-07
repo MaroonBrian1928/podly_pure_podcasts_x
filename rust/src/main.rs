@@ -6943,18 +6943,14 @@ fn plan_feed_refresh(args: FeedRefreshPlanArgs) -> Result<FeedRefreshPlanRespons
     let mut existing_post_updates = Vec::new();
     for entry in entries {
         let mut existing = posts_by_guid.get(entry.guid.as_str()).copied();
-        let mut repaired_guid: Option<&str> = None;
         if existing.is_none() {
+            // Legacy rows keep their stored guid: it is the item <guid> and
+            // enclosure path subscribers already have.
             existing = posts_by_url.get(entry.download_url.as_str()).copied();
-            if let Some(post) = existing {
-                if post.guid != entry.guid {
-                    repaired_guid = Some(entry.guid.as_str());
-                }
-            }
         }
 
         if let Some(post) = existing {
-            let update = existing_post_refresh_update(post, &entry, repaired_guid);
+            let update = existing_post_refresh_update(post, &entry);
             if let Some(update) = update {
                 existing_post_updates.push(update);
             }
@@ -7030,13 +7026,9 @@ fn query_refresh_posts(conn: &Connection, feed_id: i64) -> Result<Vec<FeedRefres
 fn existing_post_refresh_update(
     post: &FeedRefreshPostRow,
     entry: &ParsedFeedEntry,
-    repaired_guid: Option<&str>,
 ) -> Option<Value> {
     let mut update = serde_json::Map::new();
     update.insert("post_id".to_string(), json!(post.id));
-    if let Some(guid) = repaired_guid {
-        update.insert("guid".to_string(), json!(guid));
-    }
     if !entry.title.is_empty() && post.title != entry.title {
         update.insert("title".to_string(), json!(entry.title));
     }
@@ -8498,7 +8490,7 @@ mod tests {
     }
 
     #[test]
-    fn feed_refresh_plan_shapes_new_existing_archive_and_guid_repair() {
+    fn feed_refresh_plan_shapes_new_existing_archive_and_legacy_url_match() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("podly.sqlite");
         let xml_path = dir.path().join("feed.xml");
@@ -8598,7 +8590,7 @@ mod tests {
         assert_eq!(plan.existing_post_updates[0]["description"], "Changed desc");
         assert_eq!(plan.existing_post_updates[0]["duration"], 321);
         assert_eq!(plan.existing_post_updates[1]["post_id"], 2);
-        assert_eq!(plan.existing_post_updates[1]["guid"], "corrected-guid");
+        assert!(plan.existing_post_updates[1].get("guid").is_none());
     }
 
     #[test]

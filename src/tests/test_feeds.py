@@ -537,7 +537,7 @@ def test_refresh_feed_updates_existing_post_description(
 @mock.patch("app.feeds.writer_client")
 @mock.patch("app.feeds._should_auto_whitelist_new_posts")
 @mock.patch("app.feeds.fetch_feed")
-def test_refresh_feed_repairs_legacy_uuid5_guid_via_url_match(
+def test_refresh_feed_keeps_legacy_uuid5_guid_on_url_match(
     mock_fetch_feed,
     mock_should_auto_whitelist,
     mock_writer_client,
@@ -547,9 +547,9 @@ def test_refresh_feed_repairs_legacy_uuid5_guid_via_url_match(
 ):
     """When an existing post's stored guid is the legacy uuid5(NAMESPACE_URL,
     download_url) pattern but the upstream entry's audio URL matches that
-    download_url, refresh_feed must repair the existing post by updating
-    its guid to the real upstream value rather than treating the upstream
-    entry as a brand-new post (which would orphan the existing row).
+    download_url, refresh_feed must treat the entry as the existing post
+    (no duplicate) and keep the stored guid, which subscribers' podcast
+    apps already use as the item <guid> and enclosure path.
     """
     audio_url = "https://example.com/episode1.mp3"
     legacy_guid = str(uuid.uuid5(uuid.NAMESPACE_URL, audio_url))
@@ -560,7 +560,7 @@ def test_refresh_feed_repairs_legacy_uuid5_guid_via_url_match(
         id=42,
         guid=legacy_guid,
         download_url=audio_url,
-        title="Episode 1",
+        title="Old Episode 1 title",
         description="Episode 1 description",
         image_url=mock_feed.image_url,
         duration=3600,
@@ -582,7 +582,7 @@ def test_refresh_feed_repairs_legacy_uuid5_guid_via_url_match(
     updates = payload["existing_post_updates"]
     assert len(updates) == 1
     assert updates[0]["post_id"] == 42
-    assert updates[0]["guid"] == upstream_guid
+    assert "guid" not in updates[0]
 
 
 def test_refresh_feed_action_updates_existing_post_duration(app):

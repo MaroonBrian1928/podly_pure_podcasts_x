@@ -424,24 +424,20 @@ def _build_refresh_feed_payload(
     existing_post_updates = []
     for entry in feed_data.entries:
         existing_post = existing_posts.get(entry.id)
-        repaired_guid: str | None = None
         if existing_post is None:
             # GUID didn't match; try recovering by audio URL. This catches
             # posts whose stored guid was synthesized from the enclosure URL
-            # by the legacy `get_guid` fallback. Without this lookup, the
-            # corrected upstream guid would orphan the existing row and the
-            # episode would re-appear to subscribers as new.
+            # by the legacy `get_guid` fallback. The stored guid is kept:
+            # it is the item <guid> and enclosure path subscribers already
+            # have, and processing_job rows reference it, so rewriting it
+            # would make every legacy episode reappear as new in podcast apps.
             audio_url = find_audio_link(entry)
             if audio_url:
                 existing_post = existing_posts_by_url.get(audio_url)
-                if existing_post is not None and existing_post.guid != entry.id:
-                    repaired_guid = entry.id
         if existing_post is None:
             new_posts.append(_new_post_refresh_payload(feed, entry, oldest_post))
         else:
-            post_update = _existing_post_refresh_payload(
-                existing_post, entry, feed, repaired_guid=repaired_guid
-            )
+            post_update = _existing_post_refresh_payload(existing_post, entry, feed)
             if post_update:
                 existing_post_updates.append(post_update)
 
@@ -488,13 +484,8 @@ def _existing_post_refresh_payload(
     existing_post: Post,
     entry: feedparser.FeedParserDict,
     feed: Feed,
-    *,
-    repaired_guid: str | None = None,
 ) -> dict[str, Any]:
     post_update: dict[str, Any] = {"post_id": existing_post.id}
-
-    if repaired_guid is not None:
-        post_update["guid"] = repaired_guid
 
     updated_title = str(getattr(entry, "title", "") or "").strip()
     if updated_title and existing_post.title != updated_title:
