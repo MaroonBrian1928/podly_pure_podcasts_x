@@ -57,6 +57,17 @@ from podcast_processor.repeat_ad_finder import (
     tokenize,
 )
 from podcast_processor.repeat_ad_refiner import RepeatAdRefiner
+from podcast_processor.spans_output import (
+    OneShotAdSegment,
+    OneShotResponse,
+    deduplicate_spans,
+    parse_spans_response,
+)
+from podcast_processor.stream_builder import (
+    has_speaker_labels,
+    load_spans_prompts,
+    render_spans_user_prompt,
+)
 from podcast_processor.token_rate_limiter import (
     TokenRateLimiter,
     configure_rate_limiter_for_model,
@@ -65,6 +76,7 @@ from podcast_processor.transcribe import Segment, load_word_timestamps_by_sequen
 from podcast_processor.word_boundary_refiner import WordBoundaryRefiner
 from shared.config import Config, TestWhisperConfig
 from shared.llm_utils import (
+    model_supports_structured_outputs,
     model_uses_max_completion_tokens,
     normalize_completion_args_for_model,
 )
@@ -149,7 +161,7 @@ class AdClassifier:
             if tokens_per_minute is None:
                 # Use model-specific defaults
                 self.rate_limiter = configure_rate_limiter_for_model(
-                    self.config.llm_model
+                    self._effective_model()
                 )
             else:
                 # Use custom limit
@@ -218,6 +230,27 @@ class AdClassifier:
             )
             self.logger.info("Repeat-ad detection enabled")
 
+    def _effective_model(self) -> str:
+        """Return the model name to use for ad classification calls."""
+        override = getattr(self.config, "classifier_model", None)
+        if override is not None and isinstance(override, str) and override.strip():
+            return override.strip()
+        return self.config.llm_model
+
+    def _is_spans_mode(self) -> bool:
+        """Return True when configured for whole-episode spans output format."""
+        return getattr(self.config, "classifier_output_format", "offsets") == "spans"
+
+    def _max_chunk_seconds(self) -> int | None:
+        """Return configured duration chunk size in seconds, or None for segment chunking."""
+        value = getattr(self.config, "classifier_max_chunk_seconds", None)
+        return int(value) if value is not None else None
+
+    def _chunk_overlap_seconds(self) -> int:
+        """Return configured overlap in seconds between duration chunks."""
+        value = getattr(self.config, "classifier_chunk_overlap_seconds", 0)
+        return int(value) if value is not None else 0
+
     def classify(
         self,
         *,
@@ -259,60 +292,80 @@ class AdClassifier:
         )
 
         total_segments = len(transcript_segments)
+        is_spans = self._is_spans_mode()
+        max_chunk_seconds = self._max_chunk_seconds()
 
         try:
-            current_index = 0
-            next_overlap_segments: list[TranscriptSegment] = []
-            max_iterations = (
-                total_segments + 10
-            )  # Safety limit to prevent infinite loops
-            iteration_count = 0
-            while current_index < total_segments and iteration_count < max_iterations:
-                consumed_segments, next_overlap_segments = self._step(
-                    classify_params,
-                    next_overlap_segments,
-                    current_index,
-                    transcript_segments,
+            if max_chunk_seconds is not None:
+                self._classify_duration_chunks(
+                    classify_params=classify_params,
+                    transcript_segments=transcript_segments,
+                    max_chunk_seconds=max_chunk_seconds,
+                    is_spans=is_spans,
                 )
-                current_index += consumed_segments
-                iteration_count += 1
-                if consumed_segments == 0:
-                    self.logger.error(
-                        f"No progress made in iteration {iteration_count} for post {post.id}. "
-                        "Breaking to avoid infinite loop."
+            elif is_spans:
+                self._classify_segment_chunks_spans(
+                    classify_params=classify_params,
+                    transcript_segments=transcript_segments,
+                )
+            else:
+                current_index = 0
+                next_overlap_segments: list[TranscriptSegment] = []
+                max_iterations = (
+                    total_segments + 10
+                )  # Safety limit to prevent infinite loops
+                iteration_count = 0
+                while (
+                    current_index < total_segments and iteration_count < max_iterations
+                ):
+                    consumed_segments, next_overlap_segments = self._step(
+                        classify_params,
+                        next_overlap_segments,
+                        current_index,
+                        transcript_segments,
                     )
-                    break
+                    current_index += consumed_segments
+                    iteration_count += 1
+                    if consumed_segments == 0:
+                        self.logger.error(
+                            f"No progress made in iteration {iteration_count} for post {post.id}. "
+                            "Breaking to avoid infinite loop."
+                        )
+                        break
 
-            self._restore_deferred_marks()
+                self._restore_deferred_marks()
 
-            # Expand neighbors using bulk operations
+            # Expand neighbors using bulk operations (offsets mode only; spans
+            # mode emits full continuous windows with transition confidence
+            # gradients and midpoint-matched boundaries).
             # NOTE: Use self.db_session.query() instead of self.identification_query
             # to ensure all operations use the same session consistently.
-            ad_identifications = (
-                self.db_session.query(Identification)
-                .join(TranscriptSegment)
-                .filter(
-                    TranscriptSegment.post_id == post.id,
-                    Identification.label == "ad",
+            if not is_spans:
+                ad_identifications = (
+                    self.db_session.query(Identification)
+                    .join(TranscriptSegment)
+                    .filter(
+                        TranscriptSegment.post_id == post.id,
+                        Identification.label == "ad",
+                    )
+                    .all()
                 )
-                .all()
-            )
 
-            if ad_identifications:
-                # Get model_call from first identification
-                model_call = (
-                    ad_identifications[0].model_call if ad_identifications else None
-                )
-                if model_call:
-                    created = self.expand_neighbors_bulk(
-                        ad_identifications=ad_identifications,
-                        model_call=model_call,
-                        post_id=post.id,
-                        window=5,
+                if ad_identifications:
+                    # Get model_call from first identification
+                    model_call = (
+                        ad_identifications[0].model_call if ad_identifications else None
                     )
-                    self.logger.info(
-                        f"Created {created} neighbor identifications via bulk ops"
-                    )
+                    if model_call:
+                        created = self.expand_neighbors_bulk(
+                            ad_identifications=ad_identifications,
+                            model_call=model_call,
+                            post_id=post.id,
+                            window=5,
+                        )
+                        self.logger.info(
+                            f"Created {created} neighbor identifications via bulk ops"
+                        )
 
             # Pass 1.5: Detect repeated (dynamically-inserted) ads the
             # classifier missed. Runs before boundary refinement so the new ad
@@ -329,6 +382,568 @@ class AdClassifier:
             raise ClassificationIncompleteError(
                 f"Classification stopped before the end of the transcript: {e}"
             ) from e
+
+    def _build_duration_chunks(
+        self,
+        segments: list[TranscriptSegment],
+        *,
+        max_duration: int,
+        overlap: int,
+    ) -> list[list[TranscriptSegment]]:
+        """Split transcript segments into overlapping time-bounded chunks.
+
+        Mirrors live one-shot's ``_maybe_chunk_transcript`` semantics verbatim:
+        each chunk contains segments with ``start_time`` in
+        ``[chunk_start, chunk_start + max)``, advancing by ``max - overlap``
+        while ``chunk_start < last_end`` (no early stop).
+        """
+        if not segments:
+            return []
+
+        max_duration = max(1, int(max_duration))
+        overlap = max(0, int(overlap))
+        if overlap >= max_duration:
+            self.logger.warning(
+                "Invalid classifier chunk settings (overlap=%s, max_duration=%s). "
+                "Adjusting overlap to %s.",
+                overlap,
+                max_duration,
+                max_duration - 1,
+            )
+            overlap = max_duration - 1
+
+        first_start = float(segments[0].start_time)
+        last_end = float(segments[-1].end_time)
+        total_duration = last_end - first_start
+
+        if total_duration <= max_duration:
+            return [segments]
+
+        chunks: list[list[TranscriptSegment]] = []
+        chunk_start_time = first_start
+
+        while chunk_start_time < last_end:
+            chunk_end_time = chunk_start_time + max_duration
+            chunk_segments = [
+                s
+                for s in segments
+                if s.start_time >= chunk_start_time and s.start_time < chunk_end_time
+            ]
+            if chunk_segments:
+                chunks.append(chunk_segments)
+            chunk_start_time += max_duration - overlap
+
+        self.logger.info(
+            f"Split {total_duration:.0f}s transcript into {len(chunks)} chunks "
+            f"(max {max_duration}s each, {overlap}s overlap)"
+        )
+        return chunks
+
+    def _load_post_audio_segments(self, post: Post) -> list[AudioSegment]:
+        """Load all INA audio segments persisted for a post, ordered by start_time."""
+        if getattr(post, "id", None) is None:
+            return []
+        try:
+            rows = (
+                self.db_session.query(AudioSegment)
+                .filter(AudioSegment.post_id == post.id)
+                .order_by(AudioSegment.start_time.asc())
+                .all()
+            )
+            return rows if isinstance(rows, list) else []
+        except Exception:
+            self.logger.warning(
+                "Failed to load INA audio segments for spans prompt on post %s",
+                post.id,
+                exc_info=True,
+            )
+            return []
+
+    def _resolve_spans_prompt_context(
+        self,
+        *,
+        post: Post,
+        transcript_segments: list[TranscriptSegment],
+    ) -> tuple[str, bool, list[AudioSegment]]:
+        """Select verbatim spans system prompt (enriched vs CSV) and load INA segments."""
+        has_speakers = has_speaker_labels(transcript_segments)
+        audio_segments = self._load_post_audio_segments(post) if has_speakers else []
+        enriched = bool(has_speakers and audio_segments)
+        spans_system_prompt, _ = load_spans_prompts(enriched=enriched)
+        if enriched:
+            self.logger.info(
+                "Using enriched merged stream for spans classification (post %s)",
+                post.id,
+            )
+        else:
+            self.logger.info(
+                "Using CSV format for spans classification (post %s)",
+                post.id,
+            )
+        return spans_system_prompt, enriched, audio_segments
+
+    def _fit_subchunk_to_token_limit(
+        self,
+        *,
+        remaining_segments: list[TranscriptSegment],
+        max_sub_segments: int,
+        system_prompt: str,
+        build_prompt: Callable[[list[TranscriptSegment]], str],
+        post: Post,
+    ) -> tuple[list[TranscriptSegment], str, int]:
+        """Pick the largest prefix of ``remaining_segments`` (up to ``max_sub_segments``)
+        whose rendered prompt stays within configured/adaptive input token limits."""
+        target_count = min(max_sub_segments, len(remaining_segments))
+        sub_chunk = remaining_segments[:target_count]
+        user_prompt_str = build_prompt(sub_chunk)
+
+        has_limit = (
+            self.config.llm_max_input_tokens_per_call is not None
+            or self._adaptive_input_token_limit is not None
+        )
+        if not has_limit or self._validate_token_limit(user_prompt_str, system_prompt):
+            return sub_chunk, user_prompt_str, target_count
+
+        if target_count == 1:
+            self.logger.warning(
+                "Even single segment at transcript index %s exceeds token limit "
+                "for post %s. Proceeding with minimal chunk.",
+                sub_chunk[0].sequence_num,
+                post.id,
+            )
+            return sub_chunk, user_prompt_str, 1
+
+        # Binary-search for the largest prefix that fits within the token limit.
+        lo = 1
+        hi = target_count - 1
+        best_count = 1
+        best_chunk = remaining_segments[:1]
+        best_prompt = build_prompt(best_chunk)
+        best_fits = self._validate_token_limit(best_prompt, system_prompt)
+        if not best_fits:
+            self.logger.warning(
+                "Even single segment at transcript index %s exceeds token limit "
+                "for post %s. Proceeding with minimal chunk.",
+                best_chunk[0].sequence_num,
+                post.id,
+            )
+            return best_chunk, best_prompt, 1
+
+        lo = 2
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate_chunk = remaining_segments[:mid]
+            candidate_prompt = build_prompt(candidate_chunk)
+            if self._validate_token_limit(candidate_prompt, system_prompt):
+                best_count = mid
+                best_chunk = candidate_chunk
+                best_prompt = candidate_prompt
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        return best_chunk, best_prompt, best_count
+
+    def _shrink_after_tpm_error(
+        self,
+        *,
+        exc: LLMRequestTooLargeError,
+        consumed: int,
+        post_id: int,
+    ) -> int:
+        """Record an adaptive input token ceiling and compute the shrunk segment count."""
+        learned_limit = max(1, int(exc.limit * 0.9))
+        if self._adaptive_input_token_limit is None:
+            self._adaptive_input_token_limit = learned_limit
+        else:
+            self._adaptive_input_token_limit = min(
+                self._adaptive_input_token_limit,
+                learned_limit,
+            )
+        next_limit = max(
+            1,
+            min(
+                consumed - 1,
+                int(consumed * learned_limit / exc.requested),
+            ),
+        )
+        self.logger.warning(
+            "Provider rejected %s input segments for post %s (%s tokens "
+            "requested, TPM limit %s); rebuilding the chunk with at "
+            "most %s segments and a %s-token input ceiling",
+            consumed,
+            post_id,
+            exc.requested,
+            exc.limit,
+            next_limit,
+            self._adaptive_input_token_limit,
+        )
+        return next_limit
+
+    def _run_planned_chunk_with_shrink(
+        self,
+        *,
+        planned_chunk: list[TranscriptSegment],
+        system_prompt: str,
+        build_prompt_for_subchunk: Callable[[list[TranscriptSegment], int], str],
+        post: Post,
+        is_spans: bool,
+    ) -> tuple[list[OneShotAdSegment], ModelCall | None, int]:
+        """Process one planned chunk, shrinking/splitting on token, TPM, or output limits."""
+        chunk_spans: list[OneShotAdSegment] = []
+        last_model_call: ModelCall | None = None
+        executed = 0
+        sub_offset = 0
+
+        while sub_offset < len(planned_chunk):
+            remaining = planned_chunk[sub_offset:]
+            max_sub_segments = len(remaining)
+
+            while True:
+
+                def _build_prompt(
+                    sub_chunk: list[TranscriptSegment],
+                    *,
+                    _offset: int = sub_offset,
+                ) -> str:
+                    return build_prompt_for_subchunk(sub_chunk, _offset)
+
+                sub_chunk, user_prompt_str, consumed = (
+                    self._fit_subchunk_to_token_limit(
+                        remaining_segments=remaining,
+                        max_sub_segments=max_sub_segments,
+                        system_prompt=system_prompt,
+                        build_prompt=_build_prompt,
+                        post=post,
+                    )
+                )
+
+                try:
+                    if is_spans:
+                        model_call, spans = self._process_spans_chunk(
+                            chunk_segments=sub_chunk,
+                            system_prompt=system_prompt,
+                            user_prompt_str=user_prompt_str,
+                            post=post,
+                        )
+                        chunk_spans.extend(spans)
+                        last_model_call = model_call
+                        executed += 1
+                    else:
+                        self._process_chunk(
+                            chunk_segments=sub_chunk,
+                            system_prompt=system_prompt,
+                            user_prompt_str=user_prompt_str,
+                            post=post,
+                        )
+                    break
+                except ClassificationOutputTruncatedError as exc:
+                    if consumed <= 1:
+                        raise ClassificationIncompleteError(
+                            f"Classification of a single segment for post "
+                            f"{post.id} exceeds the output token limit."
+                        ) from exc
+                    max_sub_segments = max(1, consumed // 2)
+                    self.logger.warning(
+                        "Classification of %s segments for post %s hit the output "
+                        "token limit; rebuilding the chunk with at most %s segments",
+                        consumed,
+                        post.id,
+                        max_sub_segments,
+                    )
+                except LLMRequestTooLargeError as exc:
+                    if consumed <= 1:
+                        raise
+                    max_sub_segments = self._shrink_after_tpm_error(
+                        exc=exc, consumed=consumed, post_id=post.id
+                    )
+
+            sub_offset += consumed
+
+        return chunk_spans, last_model_call, executed
+
+    def _run_planned_chunks(
+        self,
+        *,
+        planned_chunks: list[list[TranscriptSegment]],
+        classify_params: ClassifyParams,
+        transcript_segments: list[TranscriptSegment],
+        is_spans: bool,
+    ) -> None:
+        """Execute a sequence of pre-planned chunks in either spans or offsets mode."""
+        post = classify_params.post
+        total_duration = float(transcript_segments[-1].end_time)
+
+        if is_spans:
+            effective_system_prompt, enriched, audio_segments = (
+                self._resolve_spans_prompt_context(
+                    post=post,
+                    transcript_segments=transcript_segments,
+                )
+            )
+        else:
+            effective_system_prompt = classify_params.system_prompt
+            enriched = False
+            audio_segments = []
+
+        all_spans: list[OneShotAdSegment] = []
+        last_model_call: ModelCall | None = None
+        executed_chunk_count = 0
+
+        for planned_idx, planned_chunk in enumerate(planned_chunks):
+            planned_len = len(planned_chunk)
+
+            def _build_for_chunk(
+                sub_chunk: list[TranscriptSegment],
+                sub_offset: int,
+                *,
+                _idx: int = planned_idx,
+                _len: int = planned_len,
+            ) -> str:
+                if is_spans:
+                    is_shrunk = sub_offset > 0 or len(sub_chunk) < _len
+                    total_chunks_label = (
+                        max(len(planned_chunks), 2)
+                        if is_shrunk
+                        else len(planned_chunks)
+                    )
+                    return render_spans_user_prompt(
+                        chunk=sub_chunk,
+                        post=post,
+                        total_duration=total_duration,
+                        chunk_index=_idx,
+                        total_chunks=total_chunks_label,
+                        enriched=enriched,
+                        audio_segments=audio_segments,
+                    )
+                return self._generate_user_prompt(
+                    current_chunk_db_segments=sub_chunk,
+                    all_transcript_segments=transcript_segments,
+                    post=post,
+                    user_prompt_template=classify_params.user_prompt_template,
+                    includes_start=sub_chunk[0].id == transcript_segments[0].id,
+                    includes_end=sub_chunk[-1].id == transcript_segments[-1].id,
+                )
+
+            chunk_spans, chunk_model_call, executed = (
+                self._run_planned_chunk_with_shrink(
+                    planned_chunk=planned_chunk,
+                    system_prompt=effective_system_prompt,
+                    build_prompt_for_subchunk=_build_for_chunk,
+                    post=post,
+                    is_spans=is_spans,
+                )
+            )
+            all_spans.extend(chunk_spans)
+            if chunk_model_call is not None:
+                last_model_call = chunk_model_call
+            executed_chunk_count += executed
+
+        if is_spans:
+            if executed_chunk_count > 1:
+                all_spans = deduplicate_spans(all_spans, logger=self.logger)
+            if all_spans and last_model_call is not None:
+                self._create_spans_identifications(
+                    ad_spans=all_spans,
+                    transcript_segments=transcript_segments,
+                    model_call=last_model_call,
+                )
+        else:
+            self._restore_deferred_marks()
+
+    def _classify_duration_chunks(
+        self,
+        *,
+        classify_params: ClassifyParams,
+        transcript_segments: list[TranscriptSegment],
+        max_chunk_seconds: int,
+        is_spans: bool,
+    ) -> None:
+        """Classify using duration-based chunking with token-limit rebuild/shrink fallback."""
+        planned_chunks = self._build_duration_chunks(
+            transcript_segments,
+            max_duration=max_chunk_seconds,
+            overlap=self._chunk_overlap_seconds(),
+        )
+        self._run_planned_chunks(
+            planned_chunks=planned_chunks,
+            classify_params=classify_params,
+            transcript_segments=transcript_segments,
+            is_spans=is_spans,
+        )
+
+    def _classify_segment_chunks_spans(
+        self,
+        *,
+        classify_params: ClassifyParams,
+        transcript_segments: list[TranscriptSegment],
+    ) -> None:
+        """Classify using segment-count chunking with spans output format."""
+        total_segments = len(transcript_segments)
+        per_chunk = max(1, classify_params.num_segments_per_prompt)
+        overlap_count = min(
+            max(0, classify_params.max_overlap_segments),
+            per_chunk - 1,
+        )
+        step = max(1, per_chunk - overlap_count)
+        planned_chunks: list[list[TranscriptSegment]] = []
+        idx = 0
+        while idx < total_segments:
+            chunk = transcript_segments[idx : idx + per_chunk]
+            if chunk:
+                planned_chunks.append(chunk)
+            if idx + per_chunk >= total_segments:
+                break
+            idx += step
+
+        self._run_planned_chunks(
+            planned_chunks=planned_chunks,
+            classify_params=classify_params,
+            transcript_segments=transcript_segments,
+            is_spans=True,
+        )
+
+    def _validate_spans_output(
+        self,
+        content: str | None,
+        *,
+        response: Any = None,
+    ) -> None:
+        """Raise unless content is a valid spans-mode JSON response."""
+        finish_reason = (
+            extract_litellm_finish_reason(response) if response is not None else None
+        )
+        if finish_reason == "content_filter":
+            raise ClassificationRefusedError(
+                "Provider withheld the classification (finish_reason=content_filter)."
+            )
+        if finish_reason == "length":
+            raise ClassificationOutputTruncatedError(
+                "Classification was cut off at the output token limit "
+                "(finish_reason=length)."
+            )
+        if not content or not content.strip():
+            raise InvalidClassificationOutputError("Classification response was empty.")
+        try:
+            parse_spans_response(content, logger=self.logger)
+        except ValueError as exc:
+            raise InvalidClassificationOutputError(
+                f"Classification response is not a valid spans list: {exc}"
+            ) from exc
+
+    def _process_spans_chunk(
+        self,
+        *,
+        chunk_segments: list[TranscriptSegment],
+        system_prompt: str,
+        post: Post,
+        user_prompt_str: str,
+    ) -> tuple[ModelCall, list[OneShotAdSegment]]:
+        """Process a single chunk in spans mode via the normal ModelCall pipeline."""
+        first_seq_num = chunk_segments[0].sequence_num
+        last_seq_num = chunk_segments[-1].sequence_num
+
+        self.logger.info(
+            f"Processing spans classification for post {post.id}, segments {first_seq_num}-{last_seq_num}."
+        )
+
+        model_call = self._get_or_create_model_call(
+            post=post,
+            first_seq_num=first_seq_num,
+            last_seq_num=last_seq_num,
+            user_prompt_str=user_prompt_str,
+        )
+        if not model_call:
+            raise ClassificationIncompleteError(
+                f"No ModelCall for post {post.id}, segments {first_seq_num}-{last_seq_num}."
+            )
+
+        def validate(content: str | None, response: Any = None) -> None:
+            self._validate_spans_output(content, response=response)
+
+        if self._should_call_llm(model_call) or self._stored_response_is_stale(
+            model_call, user_prompt_str, validate
+        ):
+            self._perform_llm_call(
+                model_call=model_call,
+                system_prompt=system_prompt,
+                validate=validate,
+            )
+        else:
+            oversized_error = LLMRequestTooLargeError.from_message(
+                model_call.error_message
+            )
+            if oversized_error is not None:
+                raise oversized_error
+
+        if model_call.status != "success" or not model_call.response:
+            raise ClassificationIncompleteError(
+                f"ModelCall {model_call.id} (post {post.id}, segments "
+                f"{first_seq_num}-{last_seq_num}) has no usable classification "
+                f"(status: {model_call.status})."
+            )
+
+        try:
+            spans = parse_spans_response(model_call.response, logger=self.logger)
+        except ValueError as exc:
+            self.had_parse_error = True
+            raise ClassificationIncompleteError(
+                f"Spans classification response for ModelCall {model_call.id} "
+                f"could not be parsed: {exc}"
+            ) from exc
+
+        return model_call, spans
+
+    def _create_spans_identifications(
+        self,
+        *,
+        ad_spans: list[OneShotAdSegment],
+        transcript_segments: list[TranscriptSegment],
+        model_call: ModelCall,
+    ) -> int:
+        """Map detected ad spans onto transcript segments using live's midpoint rule."""
+        if not ad_spans:
+            return 0
+
+        min_confidence = self.config.output.min_confidence
+        to_insert: list[dict[str, Any]] = []
+
+        for ts in transcript_segments:
+            best_confidence: float | None = None
+            ts_mid = (ts.start_time + ts.end_time) / 2
+
+            for ad_seg in ad_spans:
+                if ad_seg.start_time <= ts_mid < ad_seg.end_time:
+                    if best_confidence is None or ad_seg.confidence > best_confidence:
+                        best_confidence = ad_seg.confidence
+
+            if best_confidence is None:
+                continue
+
+            label = "ad" if best_confidence >= min_confidence else "ad_candidate"
+            to_insert.append(
+                {
+                    "transcript_segment_id": ts.id,
+                    "model_call_id": model_call.id,
+                    "label": label,
+                    "confidence": best_confidence,
+                }
+            )
+
+        if not to_insert:
+            return 0
+
+        inserted = self._insert_identifications_batched(to_insert)
+        ad_count = sum(1 for row in to_insert if row["label"] == "ad")
+        candidate_count = sum(1 for row in to_insert if row["label"] == "ad_candidate")
+        self.logger.info(
+            "Created %s identifications (%s ad, %s ad_candidate) from %s ad spans",
+            inserted,
+            ad_count,
+            candidate_count,
+            len(ad_spans),
+        )
+        return inserted
 
     def _step(
         self,
@@ -883,7 +1498,7 @@ class AdClassifier:
         # Count tokens (reuse the existing token counting logic from rate limiter)
         if self.rate_limiter:
             token_count = self.rate_limiter.count_tokens(
-                messages, self.config.llm_model
+                messages, self._effective_model()
             )
         else:
             # Fallback token estimation if no rate limiter
@@ -987,7 +1602,19 @@ class AdClassifier:
             # For older models and non-OpenAI models, use max_tokens
             completion_args["max_tokens"] = self.config.openai_max_tokens
 
-        completion_args["response_format"] = {"type": "json_object"}
+        if self._is_spans_mode():
+            if model_supports_structured_outputs(model_call_obj.model_name):
+                self.logger.info(
+                    f"Using structured outputs for model {model_call_obj.model_name}"
+                )
+                completion_args["response_format"] = OneShotResponse
+            else:
+                self.logger.info(
+                    f"Using JSON mode fallback for model {model_call_obj.model_name}"
+                )
+                completion_args["response_format"] = {"type": "json_object"}
+        else:
+            completion_args["response_format"] = {"type": "json_object"}
 
         normalize_completion_args_for_model(completion_args)
         apply_service_tier(completion_args, self.config)
@@ -1108,7 +1735,7 @@ class AdClassifier:
         user_prompt_str: str,
     ) -> ModelCall | None:
         """Get an existing ModelCall or create a new one via writer."""
-        model = self.config.llm_model
+        model = self._effective_model()
         result = writer_client.action(
             "upsert_model_call",
             {
@@ -1177,7 +1804,11 @@ class AdClassifier:
     def _handle_test_mode_call(self, model_call: ModelCall) -> None:
         """Handle LLM call in test mode."""
         self.logger.info("Test mode: Simulating successful LLM call for classify.")
-        test_response = AdSegmentPredictionList(ad_segments=[]).model_dump_json()
+        test_response = (
+            OneShotResponse(ad_segments=[]).model_dump_json()
+            if self._is_spans_mode()
+            else AdSegmentPredictionList(ad_segments=[]).model_dump_json()
+        )
         res = writer_client.update(
             "ModelCall",
             model_call.id,
@@ -1481,6 +2112,7 @@ class AdClassifier:
         retry_attempts_value: int,
         model_call_id: int | None,
         attempt_service_tier: str | None,
+        model_name: str | None = None,
     ) -> dict[str, Any]:
         """Assemble the writer payload for a successful ModelCall update,
         including token usage and estimated cost when the provider reports usage.
@@ -1518,7 +2150,7 @@ class AdClassifier:
         from podcast_processor.llm_model_call_utils import compute_estimated_cost_usd
 
         cost = compute_estimated_cost_usd(
-            model_name=getattr(self.config, "llm_model", "") or "",
+            model_name=model_name or self._effective_model() or "",
             service_tier=attempt_service_tier,
             prompt=None,
             usage=usage,
@@ -1691,6 +2323,7 @@ class AdClassifier:
                     retry_attempts_value=retry_attempts_value,
                     model_call_id=model_call_obj.id,
                     attempt_service_tier=attempt_service_tier,
+                    model_name=model_call_obj.model_name,
                 )
                 success_res = writer_client.update(
                     "ModelCall",
