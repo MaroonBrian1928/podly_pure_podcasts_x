@@ -35,27 +35,30 @@ def _history(offsets: list[tuple[int, str, float]]) -> list[dict[str, object]]:
     ]
 
 
-def test_extract_stage_durations_excludes_queue_and_completion_marker() -> None:
+def test_extract_stage_durations_sums_reentered_steps_and_excludes_queue() -> None:
+    # Step 2 is visited twice (40s + 30s = 70s); step 0 (Queued) and step 5
+    # ("Processing complete" at completed_at) are excluded.
     history = _history(
         [
             (0, "Queued", 0),
             (1, "Downloading episode", 30),
             (2, "Transcribing audio", 45),
-            (3, "Identifying ads", 165),
-            (4, "Processing audio", 225),
-            (5, "Processing complete", 255),
+            (3, "Identifying ads", 85),
+            (2, "Transcribing audio", 105),
+            (4, "Processing audio", 135),
+            (5, "Processing complete", 165),
         ]
     )
-    durations = extract_stage_durations(history, T0 + timedelta(seconds=255))
+    durations = extract_stage_durations(history, T0 + timedelta(seconds=165))
     assert {k: v[0] for k, v in durations.items()} == {
         1: 15.0,
-        2: 120.0,
-        3: 60.0,
+        2: 70.0,
+        3: 20.0,
         4: 30.0,
     }
 
 
-def test_build_stage_rates_separates_pipelines_and_filters_reuse_and_tiny() -> None:
+def test_build_stage_rates_separates_pipelines_and_filters_tiny_runs() -> None:
     samples = [
         # Real LLM run #1 (60m): s1=30s (0.5/m), s2=180s (3.0/m), s3=60s (1.0/m)
         (
@@ -84,7 +87,7 @@ def test_build_stage_rates_separates_pipelines_and_filters_reuse_and_tiny() -> N
             3600.0,
             "llm",
         ),
-        # Keep-transcript reprocess (near-zero s1=0.1s & s2=0.2s) and explicit reuse
+        # Keep-transcript reprocess (near-zero s1=0.1s & s2=0.2s) filtered by cutoffs
         (
             _history(
                 [
@@ -97,19 +100,7 @@ def test_build_stage_rates_separates_pipelines_and_filters_reuse_and_tiny() -> N
             3600.0,
             "llm",
         ),
-        (
-            _history(
-                [
-                    (1, "Downloading episode", 0),
-                    (2, "Reused existing transcript", 30),
-                    (3, "Identifying ads", 40),
-                ]
-            ),
-            T0 + timedelta(seconds=100),
-            3600.0,
-            "llm",
-        ),
-        # Chapter-mode run (step 2 = 3s) must stay isolated from LLM step 2
+        # Chapter-mode run (step 2 = 3s) stays isolated from LLM step 2
         (
             _history(
                 [
@@ -123,7 +114,7 @@ def test_build_stage_rates_separates_pipelines_and_filters_reuse_and_tiny() -> N
             3600.0,
             "chapter",
         ),
-        # Missing duration must be skipped
+        # Missing duration skipped
         (
             _history([(2, "Transcribing audio", 0)]),
             T0 + timedelta(seconds=999),
@@ -137,15 +128,24 @@ def test_build_stage_rates_separates_pipelines_and_filters_reuse_and_tiny() -> N
     assert rates["chapter"][4] == pytest.approx(0.5)
 
 
-def test_estimate_job_history_fallbacks_overrun_and_missing_stage_start() -> None:
-    rates = {"llm": {1: 0.5, 2: 2.0, 3: 1.0, 4: 0.5}}  # 30m -> 15, 60, 30, 15
-    expected_default = sum(DEFAULT_STAGE_SECONDS["llm"][s] for s in (1, 2, 3, 4))
+def test_estimate_job_llm_step5_majority_basis_overrun_and_missing_start() -> None:
+    # Full 5-stage LLM rates (30m -> s1=15, s2=60, s3=30, s4=15, s5=10; total=130)
+    rates = {"llm": {1: 0.5, 2: 2.0, 3: 1.0, 4: 0.5, 5: 1 / 3}}
+    expected_default = sum(DEFAULT_STAGE_SECONDS["llm"].values())  # includes step 5!
 
-    # Pending from history, no history, missing duration
+    # LLM pending job with default total_steps=4 MUST still include step 5 (chapters)
     pending = JobInput(
-        job_id="p1", status="pending", duration_seconds=1800.0, created_at=T0
+        job_id="p1",
+        status="pending",
+        current_step=0,
+        total_steps=4,
+        duration_seconds=1800.0,
+        created_at=T0,
+        pipeline="llm",
     )
-    assert estimate_job(pending, rates, now=T0) == (120.0, 120.0, "history", False)
+    assert estimate_job(pending, rates, now=T0) == (130.0, 130.0, "history", False)
+
+    # No history or missing duration -> fallback over all 5 LLM steps
     assert estimate_job(pending, {}, now=T0) == (
         expected_default,
         expected_default,
@@ -162,12 +162,49 @@ def test_estimate_job_history_fallbacks_overrun_and_missing_stage_start() -> Non
         False,
     )
 
-    # Running mid-stage (20s into 60s step 2 -> 40 + 30 + 15 = 85s) & overrun
+    # Majority-history check: when only step 1 (15s) has history and steps 2..5
+    # (180s) come from fallback, most of the estimate is fallback -> "fallback".
+    minority_rates = {"llm": {1: 0.5}}
+    assert estimate_job(pending, minority_rates, now=T0) == (
+        195.0,
+        195.0,
+        "fallback",
+        False,
+    )
+    # When steps 1..4 (120s) come from history and only step 5 (15s) is default,
+    # >50% comes from history -> "history".
+    majority_rates = {"llm": {1: 0.5, 2: 2.0, 3: 1.0, 4: 0.5}}
+    assert estimate_job(pending, majority_rates, now=T0) == (
+        135.0,
+        135.0,
+        "history",
+        False,
+    )
+
+    # Running on step 4 where ONLY steps 1..3 had history: remaining is 100%
+    # fallback (step 4 + step 5 defaults = 45s) -> must be "fallback"!
+    running_s4 = JobInput(
+        job_id="r-s4",
+        status="running",
+        current_step=4,
+        total_steps=5,
+        duration_seconds=1800.0,
+        started_at=T0,
+        stage_history=_history([(4, "Processing audio", 0)]),
+    )
+    assert estimate_job(running_s4, {"llm": {1: 0.5, 2: 2.0, 3: 1.0}}, now=T0) == (
+        150.0,
+        45.0,
+        "fallback",
+        False,
+    )
+
+    # Running mid-stage (20s into 60s step 2 -> 40 + 30 + 15 + 10 = 95s) & overrun
     mid = JobInput(
         job_id="r-mid",
         status="running",
         current_step=2,
-        total_steps=4,
+        total_steps=5,
         duration_seconds=1800.0,
         started_at=T0,
         stage_history=_history(
@@ -175,14 +212,14 @@ def test_estimate_job_history_fallbacks_overrun_and_missing_stage_start() -> Non
         ),
     )
     assert estimate_job(mid, rates, now=T0 + timedelta(seconds=35)) == (
-        120.0,
-        85.0,
+        130.0,
+        95.0,
         "history",
         False,
     )
     assert estimate_job(mid, rates, now=T0 + timedelta(seconds=600)) == (
-        120.0,
-        MIN_RUNNING_REMAINING_SECONDS + 45.0,
+        130.0,
+        MIN_RUNNING_REMAINING_SECONDS + 55.0,
         "history",
         True,
     )
@@ -191,39 +228,39 @@ def test_estimate_job_history_fallbacks_overrun_and_missing_stage_start() -> Non
     final = JobInput(
         job_id="r-final",
         status="running",
-        current_step=4,
-        total_steps=4,
+        current_step=5,
+        total_steps=5,
         duration_seconds=1800.0,
         started_at=T0,
-        stage_history=_history([(4, "Processing audio", 100)]),
+        stage_history=_history([(5, "Generating chapters", 100)]),
     )
     assert estimate_job(final, rates, now=T0 + timedelta(seconds=900)) == (
-        120.0,
+        130.0,
         MIN_RUNNING_REMAINING_SECONDS,
         "history",
         True,
     )
 
-    # Missing stage-start on later stage: must not use job.started_at, rough, no overrun
+    # Missing stage-start on later stage: never use job.started_at, rough, no overrun
     missing_start = JobInput(
         job_id="r-missing",
         status="running",
         current_step=3,
-        total_steps=4,
+        total_steps=5,
         duration_seconds=1800.0,
         started_at=T0 - timedelta(minutes=10),
         stage_history=_history([(1, "Downloading episode", -600)]),
     )
     assert estimate_job(missing_start, rates, now=T0) == (
-        120.0,
-        45.0,
+        130.0,
+        55.0,
         "fallback",
         False,
     )
 
 
 def test_queue_eta_follows_single_worker_fifo_order() -> None:
-    rates = {"llm": {1: 0.25, 2: 0.25, 3: 0.25, 4: 0.25}}  # 60m -> 60s
+    rates = {"chapter": {1: 0.25, 2: 0.25, 3: 0.25, 4: 0.25}}  # 60m -> 60s
     jobs = [
         JobInput(
             job_id="running-1",
@@ -233,19 +270,22 @@ def test_queue_eta_follows_single_worker_fifo_order() -> None:
             duration_seconds=3600.0,  # s3 elapsed 5s -> 10 + 15 = 25s
             created_at=T0 - timedelta(minutes=10),
             started_at=T0 - timedelta(seconds=40),
-            stage_history=_history([(3, "Identifying ads", -5)]),
+            stage_history=_history([(3, "Chapters filtered", -5)]),
+            pipeline="chapter",
         ),
         JobInput(
             job_id="pending-newer",
             status="pending",
             duration_seconds=3600.0,  # 60s
             created_at=T0 - timedelta(minutes=1),
+            pipeline="chapter",
         ),
         JobInput(
             job_id="pending-older",
             status="pending",
             duration_seconds=1800.0,  # 30s
             created_at=T0 - timedelta(minutes=5),
+            pipeline="chapter",
         ),
     ]
     estimates = estimate_queue(jobs, rates, now=T0)
@@ -254,46 +294,61 @@ def test_queue_eta_follows_single_worker_fifo_order() -> None:
     assert estimates["pending-newer"]["eta_at"] == "2026-06-01T12:01:55Z"
 
 
-def test_stage_rates_cache_and_full_queue_enrichment(app) -> None:
+def test_ttl_rate_cache_job_meta_cache_and_shared_guid_dedup(app) -> None:
     clear_stage_rate_cache()
     with app.app_context():
-        feed = Feed(
-            title="ETA Feed",
-            rss_url="https://example.com/eta.xml",
-            ad_detection_strategy="llm",
+        # Two feeds sharing the same episode GUIDs with different durations!
+        f1 = Feed(
+            title="Feed A",
+            rss_url="https://example.com/a.xml",
+            ad_detection_strategy="chapter",
         )
-        db.session.add(feed)
+        f2 = Feed(
+            title="Feed B",
+            rss_url="https://example.com/b.xml",
+            ad_detection_strategy="chapter",
+        )
+        db.session.add_all([f1, f2])
         db.session.commit()
 
         db.session.add_all(
             [
+                # Completed shared-guid post: Feed A (whitelisted, 60m) vs Feed B (not whitelisted, 10m)
                 Post(
-                    feed_id=feed.id,
-                    guid="done-1",
-                    title="Done 1",
-                    download_url="https://example.com/d1.mp3",
-                    duration=3000,
+                    feed_id=f1.id,
+                    guid="shared-done",
+                    title="Shared Done A",
+                    download_url="https://example.com/a-done.mp3",
                     original_duration_seconds=3600.0,
                     whitelisted=True,
                 ),
                 Post(
-                    feed_id=feed.id,
-                    guid="done-2",
-                    title="Done 2",
-                    download_url="https://example.com/d2.mp3",
-                    original_duration_seconds=3600.0,
-                    whitelisted=True,
+                    feed_id=f2.id,
+                    guid="shared-done",
+                    title="Shared Done B",
+                    download_url="https://example.com/b-done.mp3",
+                    original_duration_seconds=600.0,
+                    whitelisted=False,
                 ),
+                # Pending shared-guid post: Feed A (10m) vs Feed B (60m)
                 Post(
-                    feed_id=feed.id,
-                    guid="p1-guid",
-                    title="Pending 1",
-                    download_url="https://example.com/p1.mp3",
+                    feed_id=f1.id,
+                    guid="shared-pending",
+                    title="Shared Pending A",
+                    download_url="https://example.com/a-p.mp3",
                     duration=600,  # 10 min -> 50s at 5 s/min
                     whitelisted=True,
                 ),
                 Post(
-                    feed_id=feed.id,
+                    feed_id=f2.id,
+                    guid="shared-pending",
+                    title="Shared Pending B",
+                    download_url="https://example.com/b-p.mp3",
+                    duration=3600,  # 60 min -> 300s at 5 s/min
+                    whitelisted=True,
+                ),
+                Post(
+                    feed_id=f1.id,
                     guid="p2-guid",
                     title="Pending 2",
                     download_url="https://example.com/p2.mp3",
@@ -309,7 +364,7 @@ def test_stage_rates_cache_and_full_queue_enrichment(app) -> None:
             [
                 ProcessingJob(
                     id="job-done-1",
-                    post_guid="done-1",
+                    post_guid="shared-done",
                     status="completed",
                     current_step=4,
                     total_steps=4,
@@ -318,27 +373,20 @@ def test_stage_rates_cache_and_full_queue_enrichment(app) -> None:
                     completed_at=base_done + timedelta(seconds=300),
                     stage_history=[
                         {
-                            "step": 0,
-                            "step_name": "Queued",
-                            "started_at": (
-                                base_done - timedelta(seconds=10)
-                            ).isoformat(),
-                        },
-                        {
                             "step": 1,
                             "step_name": "Downloading episode",
                             "started_at": base_done.isoformat(),
                         },
                         {
                             "step": 2,
-                            "step_name": "Transcribing audio",
+                            "step_name": "Reading chapters",
                             "started_at": (
                                 base_done + timedelta(seconds=60)
                             ).isoformat(),
                         },
                         {
                             "step": 3,
-                            "step_name": "Identifying ads",
+                            "step_name": "Chapters filtered",
                             "started_at": (
                                 base_done + timedelta(seconds=180)
                             ).isoformat(),
@@ -354,7 +402,7 @@ def test_stage_rates_cache_and_full_queue_enrichment(app) -> None:
                 ),
                 ProcessingJob(
                     id="job-p1",
-                    post_guid="p1-guid",
+                    post_guid="shared-pending",
                     status="pending",
                     current_step=0,
                     total_steps=4,
@@ -372,57 +420,54 @@ def test_stage_rates_cache_and_full_queue_enrichment(app) -> None:
         )
         db.session.commit()
 
-        with mock.patch.object(
-            job_eta,
-            "_fetch_completed_samples",
-            wraps=job_eta._fetch_completed_samples,
-        ) as fetch_spy:
-            r1 = load_stage_rates(db.session)
-            r2 = load_stage_rates(db.session)
-            # Sliced enrichment still accounts for job-p1 ahead of job-p2 and reuses cache.
-            enriched = enrich_jobs_with_estimates(
+        fake_clock = [1000.0]
+        with (
+            mock.patch.object(
+                job_eta.time, "monotonic", side_effect=lambda: fake_clock[0]
+            ),
+            mock.patch.object(
+                job_eta,
+                "_fetch_completed_samples",
+                wraps=job_eta._fetch_completed_samples,
+            ) as fetch_spy,
+            mock.patch.object(
+                job_eta, "_resolve_posts_by_guid", wraps=job_eta._resolve_posts_by_guid
+            ) as post_spy,
+        ):
+            # First call populates both caches; shared-done resolves to whitelisted
+            # 60-min post (5.0 s/min total) and is NOT double-counted.
+            first = enrich_jobs_with_estimates(
                 [
-                    {"job_id": "job-p2", "status": "pending"},
+                    {"job_id": "job-p1", "status": "pending", "feed_title": "Feed A"},
+                    {"job_id": "job-p2", "status": "pending", "feed_title": "Feed A"},
                     {"job_id": "job-done-1", "status": "completed"},
                 ],
                 db.session,
                 now=T0,
             )
-            assert r1 == r2
             assert fetch_spy.call_count == 1
-            assert enriched[0]["eta_at"] == "2026-06-01T12:02:30Z"
-            assert enriched[0]["estimate_basis"] == "history"
-            assert enriched[0]["is_overrun"] is False
-            assert enriched[1]["estimated_total_seconds"] is None
-            assert enriched[1]["is_overrun"] is None
+            # post_spy called twice on cold start: once for unseen active jobs, once for completed samples
+            assert post_spy.call_count == 2
+            # job-p1 matches Feed A (10m -> 50s) and is counted ONCE, so job-p2 (20m -> 100s) finishes at +150s
+            assert first[0]["estimated_total_seconds"] == 50.0
+            assert first[0]["eta_at"] == "2026-06-01T12:00:50Z"
+            assert first[1]["estimated_total_seconds"] == 100.0
+            assert first[1]["eta_at"] == "2026-06-01T12:02:30Z"
+            assert first[2]["estimated_total_seconds"] is None
 
-            # A new completed job invalidates the cache and refreshes rates.
-            db.session.add(
-                ProcessingJob(
-                    id="job-done-2",
-                    post_guid="done-2",
-                    status="completed",
-                    current_step=4,
-                    total_steps=4,
-                    created_at=T0 - timedelta(minutes=5),
-                    started_at=T0 - timedelta(minutes=5),
-                    completed_at=T0,
-                    stage_history=[
-                        {
-                            "step": 1,
-                            "step_name": "Downloading episode",
-                            "started_at": (T0 - timedelta(minutes=5)).isoformat(),
-                        },
-                        {
-                            "step": 2,
-                            "step_name": "Transcribing audio",
-                            "started_at": (T0 - timedelta(minutes=3)).isoformat(),
-                        },
-                    ],
-                )
+            # Subsequent polls within 60s TTL hit BOTH caches: zero Post queries, zero sample fetches!
+            fake_clock[0] = 1030.0
+            second = enrich_jobs_with_estimates(
+                [{"job_id": "job-p2", "status": "pending", "feed_title": "Feed A"}],
+                db.session,
+                now=T0,
             )
-            db.session.commit()
+            assert fetch_spy.call_count == 1
+            assert post_spy.call_count == 2
+            assert second[0]["eta_at"] == "2026-06-01T12:02:30Z"
 
-            r3 = load_stage_rates(db.session)
+            # After 60s TTL expires, rate cache refreshes (but active job meta stays cached!)
+            fake_clock[0] = 1065.0
+            load_stage_rates(db.session)
             assert fetch_spy.call_count == 2
-            assert r3["llm"][1] == pytest.approx(1.5)  # median(1.0, 2.0)
+            assert post_spy.call_count == 3  # only from _fetch_completed_samples

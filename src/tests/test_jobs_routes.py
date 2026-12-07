@@ -252,12 +252,13 @@ def test_active_jobs_returns_history_based_estimates_and_queue_etas(app, monkeyp
     assert response.status_code == 200
     by_id = {row["job_id"]: row for row in response.get_json()}
     assert set(by_id) == {"p-first", "p-second"}
-    # 60-min completed episode took 240s (4s/min) -> 30-min episodes estimate 120s each
-    assert by_id["p-first"]["estimated_total_seconds"] == 120.0
-    assert by_id["p-first"]["estimated_remaining_seconds"] == 120.0
+    # 60-min completed episode took 240s across steps 1..4 (4s/min) -> 30-min LLM
+    # episodes estimate 120s (steps 1..4 from history) + 15s (step 5 default) = 135s
+    assert by_id["p-first"]["estimated_total_seconds"] == 135.0
+    assert by_id["p-first"]["estimated_remaining_seconds"] == 135.0
     assert by_id["p-first"]["estimate_basis"] == "history"
     assert by_id["p-first"]["is_overrun"] is False
-    assert by_id["p-second"]["estimated_total_seconds"] == 120.0
+    assert by_id["p-second"]["estimated_total_seconds"] == 135.0
     assert by_id["p-second"]["estimate_basis"] == "history"
     assert by_id["p-second"]["eta_at"] > by_id["p-first"]["eta_at"]
 
