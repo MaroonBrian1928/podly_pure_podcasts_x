@@ -212,6 +212,7 @@ interface EpisodeRowProps {
   showWhitelistUi: boolean;
   canModifyEpisodes: boolean;
   isWhitelistPending: boolean;
+  originalAudioRetentionDays?: number;
   onToggleExpanded: (guid: string) => void;
   onWhitelistToggle: (episode: Episode) => void;
 }
@@ -227,6 +228,7 @@ function EpisodeRow({
   showWhitelistUi,
   canModifyEpisodes,
   isWhitelistPending,
+  originalAudioRetentionDays = 0,
   onToggleExpanded,
   onWhitelistToggle,
 }: EpisodeRowProps) {
@@ -384,6 +386,8 @@ function EpisodeRow({
                   episodeGuid={episode.guid}
                   isWhitelisted={episode.whitelisted}
                   hasProcessedAudio={episode.has_processed_audio}
+                  hasUnprocessedAudio={episode.has_unprocessed_audio}
+                  originalAudioRetentionDays={originalAudioRetentionDays}
                   feedId={feedId}
                   canModifyEpisodes={canModifyEpisodes}
                   className="min-w-[100px] shrink-0"

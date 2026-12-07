@@ -18,6 +18,7 @@ pub(super) const CLEANUP_ACTIONS: &[&str] = &[
     "prepare_post_for_auto_retry",
     "cleanup_processed_post",
     "cleanup_processed_post_files_only",
+    "cleanup_original_audio_only",
 ];
 
 // SQLAlchemy JSON defaults to none_as_null=False, so assigning Python None stores JSON text `null`.
@@ -43,6 +44,7 @@ pub fn execute(
         "cleanup_processed_post_files_only" => {
             cleanup_processed_post_files_only(transaction, params)
         }
+        "cleanup_original_audio_only" => cleanup_original_audio_only(transaction, params),
         _ => Err(error(
             "unsupported_action",
             "writer action is not registered",
@@ -174,13 +176,15 @@ fn clear_post_processing_data(
     params: &Map<String, Value>,
 ) -> RpcActionResult {
     let post_id = lookup_post_id(transaction, params, false)?;
-    clear_post_processing_data_inner(transaction, post_id)?;
+    let preserve_unprocessed = params.get("preserve_unprocessed").is_some_and(truthy);
+    clear_post_processing_data_inner(transaction, post_id, preserve_unprocessed)?;
     Ok(json!({"post_id": post_id}))
 }
 
 fn clear_post_processing_data_inner(
     transaction: &Transaction<'_>,
     post_id: i64,
+    preserve_unprocessed: bool,
 ) -> Result<(), RpcError> {
     let guid = post_guid(transaction, post_id)?;
     delete_identifications_for_post(transaction, post_id)?;
@@ -196,15 +200,21 @@ fn clear_post_processing_data_inner(
     transaction
         .execute("DELETE FROM processing_job WHERE post_guid=?1", [guid])
         .map_err(database_error)?;
+    let sql = if preserve_unprocessed {
+        "UPDATE post SET processed_audio_path=NULL,
+            duration=NULL,chapter_data=NULL,bleep_windows=?1,
+            removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
+            transcript_word_timestamps=?1,refined_ad_boundaries=?1,
+            refined_ad_boundaries_updated_at=NULL WHERE id=?2"
+    } else {
+        "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
+            duration=NULL,chapter_data=NULL,bleep_windows=?1,
+            removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
+            transcript_word_timestamps=?1,refined_ad_boundaries=?1,
+            refined_ad_boundaries_updated_at=NULL WHERE id=?2"
+    };
     transaction
-        .execute(
-            "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
-                duration=NULL,chapter_data=NULL,bleep_windows=?1,
-                removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
-                transcript_word_timestamps=?1,refined_ad_boundaries=?1,
-                refined_ad_boundaries_updated_at=NULL WHERE id=?2",
-            rusqlite::params![SQLALCHEMY_JSON_NULL, post_id],
-        )
+        .execute(sql, rusqlite::params![SQLALCHEMY_JSON_NULL, post_id])
         .map_err(database_error)?;
     Ok(())
 }
@@ -214,6 +224,7 @@ fn clear_post_processing_data_keep_transcript(
     params: &Map<String, Value>,
 ) -> RpcActionResult {
     let post_id = lookup_post_id(transaction, params, false)?;
+    let preserve_unprocessed = params.get("preserve_unprocessed").is_some_and(truthy);
     let guid = post_guid(transaction, post_id)?;
     delete_identifications_for_post(transaction, post_id)?;
     transaction
@@ -223,14 +234,19 @@ fn clear_post_processing_data_keep_transcript(
     transaction
         .execute("DELETE FROM processing_job WHERE post_guid=?1", [guid])
         .map_err(database_error)?;
+    let sql = if preserve_unprocessed {
+        "UPDATE post SET processed_audio_path=NULL,
+            duration=NULL,chapter_data=NULL,bleep_windows=?1,
+            removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
+            refined_ad_boundaries=?1,refined_ad_boundaries_updated_at=NULL WHERE id=?2"
+    } else {
+        "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
+            duration=NULL,chapter_data=NULL,bleep_windows=?1,
+            removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
+            refined_ad_boundaries=?1,refined_ad_boundaries_updated_at=NULL WHERE id=?2"
+    };
     transaction
-        .execute(
-            "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
-                duration=NULL,chapter_data=NULL,bleep_windows=?1,
-                removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
-                refined_ad_boundaries=?1,refined_ad_boundaries_updated_at=NULL WHERE id=?2",
-            rusqlite::params![SQLALCHEMY_JSON_NULL, post_id],
-        )
+        .execute(sql, rusqlite::params![SQLALCHEMY_JSON_NULL, post_id])
         .map_err(database_error)?;
     Ok(json!({"post_id": post_id}))
 }
@@ -266,7 +282,7 @@ fn cleanup_processed_post(
     params: &Map<String, Value>,
 ) -> RpcActionResult {
     let post_id = lookup_post_id(transaction, params, true)?;
-    clear_post_processing_data_inner(transaction, post_id)?;
+    clear_post_processing_data_inner(transaction, post_id, false)?;
     transaction
         .execute("UPDATE post SET whitelisted=0 WHERE id=?1", [post_id])
         .map_err(database_error)?;
@@ -301,6 +317,56 @@ fn cleanup_processed_post_files_only(
         .execute(
             "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
                 whitelisted=0 WHERE id=?1",
+            [post_id],
+        )
+        .map_err(database_error)?;
+    Ok(json!({"post_id": post_id}))
+}
+
+fn cleanup_original_audio_only(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let post_id = lookup_post_id(transaction, params, true)?;
+    let (guid, unprocessed): (String, Option<String>) = transaction
+        .query_row(
+            "SELECT guid,unprocessed_audio_path FROM post WHERE id=?1",
+            [post_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(database_error)?;
+    let has_active_job: bool = transaction
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM processing_job
+                WHERE post_guid=?1 AND status IN ('pending','running')
+             )",
+            [&guid],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    let latest_status: Option<String> = transaction
+        .query_row(
+            "SELECT status FROM processing_job
+             WHERE post_guid=?1
+             ORDER BY created_at DESC NULLS LAST, id DESC LIMIT 1",
+            [&guid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if has_active_job || latest_status.as_deref() != Some("completed") {
+        return Ok(json!({"post_id": post_id}));
+    }
+    if let Some(path) = unprocessed {
+        let path = Path::new(&path);
+        if path.exists() && path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    transaction
+        .execute(
+            "UPDATE post SET unprocessed_audio_path=NULL WHERE id=?1",
             [post_id],
         )
         .map_err(database_error)?;
@@ -977,5 +1043,127 @@ mod tests {
             )
             .unwrap();
         assert_eq!(run, ("pending".into(), 0));
+    }
+
+    #[test]
+    fn cleanup_original_audio_only_unlinks_unprocessed_and_preserves_rest() {
+        let temp = TempDir::new().unwrap();
+        let input = temp.path().join("orig.mp3");
+        let output = temp.path().join("proc.mp3");
+        fs::write(&input, b"orig").unwrap();
+        fs::write(&output, b"proc").unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
+        schema(&connection);
+        connection
+            .execute(
+                "UPDATE post SET unprocessed_audio_path=?1,processed_audio_path=?2 WHERE id=1",
+                rusqlite::params![
+                    input.to_string_lossy().into_owned(),
+                    output.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap();
+        seed_graph(&connection, 1);
+        let transaction = connection.transaction().unwrap();
+        assert_eq!(
+            cleanup_original_audio_only(
+                &transaction,
+                &Map::from_iter([("post_id".to_owned(), json!(1))]),
+            )
+            .unwrap(),
+            json!({"post_id":1})
+        );
+        transaction.commit().unwrap();
+        assert!(!input.exists());
+        assert!(output.is_file());
+        let row: (Option<String>, String, i64, i64) = connection
+            .query_row(
+                "SELECT unprocessed_audio_path,processed_audio_path,whitelisted,duration FROM post WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, output.to_string_lossy().into_owned(), 1, 42));
+        let job_status: String = connection
+            .query_row("SELECT status FROM processing_job", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(job_status, "completed");
+    }
+
+    #[test]
+    fn cleanup_original_audio_only_skips_failed_pending_and_running_jobs() {
+        for status in ["failed", "pending", "running"] {
+            let temp = TempDir::new().unwrap();
+            let input = temp.path().join("orig.mp3");
+            let output = temp.path().join("proc.mp3");
+            fs::write(&input, b"orig").unwrap();
+            fs::write(&output, b"proc").unwrap();
+            let mut connection = Connection::open_in_memory().unwrap();
+            schema(&connection);
+            connection
+                .execute(
+                    "UPDATE post SET unprocessed_audio_path=?1,processed_audio_path=?2 WHERE id=1",
+                    rusqlite::params![
+                        input.to_string_lossy().into_owned(),
+                        output.to_string_lossy().into_owned(),
+                    ],
+                )
+                .unwrap();
+            seed_graph(&connection, 1);
+            connection
+                .execute("UPDATE processing_job SET status=?1", [status])
+                .unwrap();
+            let transaction = connection.transaction().unwrap();
+            assert_eq!(
+                cleanup_original_audio_only(
+                    &transaction,
+                    &Map::from_iter([("post_id".to_owned(), json!(1))]),
+                )
+                .unwrap(),
+                json!({"post_id":1})
+            );
+            transaction.commit().unwrap();
+            assert!(input.is_file(), "status={status} should keep file");
+            let unprocessed: Option<String> = connection
+                .query_row(
+                    "SELECT unprocessed_audio_path FROM post WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                unprocessed,
+                Some(input.to_string_lossy().into_owned()),
+                "status={status} should keep path"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_post_processing_data_can_preserve_unprocessed_audio_path() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        schema(&connection);
+        seed_graph(&connection, 2);
+        let transaction = connection.transaction().unwrap();
+        assert_eq!(
+            clear_post_processing_data(
+                &transaction,
+                &Map::from_iter([
+                    ("post_id".to_owned(), json!(1)),
+                    ("preserve_unprocessed".to_owned(), json!(true)),
+                ]),
+            )
+            .unwrap(),
+            json!({"post_id":1})
+        );
+        transaction.commit().unwrap();
+        let row: (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT unprocessed_audio_path,processed_audio_path FROM post WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (Some("/missing/input.mp3".into()), None));
     }
 }

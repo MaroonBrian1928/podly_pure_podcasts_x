@@ -53,6 +53,7 @@ const APP: &[Field] = &[
     field("background_update_interval_minute", Kind::Integer),
     field("automatically_whitelist_new_episodes", Kind::Boolean),
     field("post_cleanup_retention_days", Kind::Integer),
+    field("original_audio_retention_days", Kind::Integer),
     field(
         "number_of_episodes_to_whitelist_from_archive_of_new_feed",
         Kind::Integer,
@@ -480,11 +481,12 @@ mod tests {
              CREATE TABLE app_settings(
                 id INTEGER PRIMARY KEY,background_update_interval_minute INTEGER,
                 automatically_whitelist_new_episodes BOOLEAN NOT NULL,post_cleanup_retention_days INTEGER,
+                original_audio_retention_days INTEGER NOT NULL,
                 number_of_episodes_to_whitelist_from_archive_of_new_feed INTEGER NOT NULL,
                 enable_public_landing_page BOOLEAN NOT NULL,user_limit_total INTEGER,
                 autoprocess_on_download BOOLEAN NOT NULL,cost_rate_per_hour REAL NOT NULL,
                 whisper_cost_rate_per_hour REAL NOT NULL,ina_cost_rate_per_hour REAL NOT NULL);
-             INSERT INTO app_settings VALUES(1,30,1,5,1,0,NULL,0,0.04,0.04,0.0);
+             INSERT INTO app_settings VALUES(1,30,1,5,0,1,0,NULL,0,0.04,0.04,0.0);
              CREATE TABLE notification_settings(
                 id INTEGER PRIMARY KEY,enabled BOOLEAN NOT NULL,apprise_urls TEXT,
                 notify_on_failure BOOLEAN NOT NULL,notify_on_success BOOLEAN NOT NULL,

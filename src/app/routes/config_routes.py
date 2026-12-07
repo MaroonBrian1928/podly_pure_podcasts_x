@@ -257,6 +257,11 @@ def _hydrate_app_config(data: dict[str, Any]) -> None:
         "post_cleanup_retention_days",
         app_cfg.get("post_cleanup_retention_days"),
     )
+    app_cfg["original_audio_retention_days"] = getattr(
+        runtime_config,
+        "original_audio_retention_days",
+        app_cfg.get("original_audio_retention_days", 0),
+    )
     app_cfg["enable_public_landing_page"] = getattr(
         runtime_config,
         "enable_public_landing_page",
@@ -435,11 +440,25 @@ def _determine_whisper_type_for_metadata(data: dict[str, Any]) -> str | None:
     return wtype if isinstance(wtype, str) else None
 
 
+_SIMPLE_APP_ENV_MAP: dict[str, str] = {
+    "ORIGINAL_AUDIO_RETENTION_DAYS": "app.original_audio_retention_days",
+}
+
+
+def _register_app_overrides(overrides: dict[str, Any]) -> None:
+    """Register App-related environment overrides."""
+    for env_key, field_path in _SIMPLE_APP_ENV_MAP.items():
+        val = os.environ.get(env_key)
+        if val is not None and val != "":
+            _register_override(overrides, field_path, env_key, val)
+
+
 def _build_env_override_metadata(data: dict[str, Any]) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
 
     _register_llm_overrides(overrides)
     _register_groq_shared_overrides(overrides)
+    _register_app_overrides(overrides)
 
     env_whisper_type = os.environ.get("WHISPER_TYPE")
     if env_whisper_type:
@@ -512,12 +531,26 @@ def _get_whisper_overridden_fields() -> set[str]:
     return overridden
 
 
+def _get_app_overridden_fields() -> set[str]:
+    """Return set of app field paths overridden by environment variables."""
+    overridden: set[str] = set()
+    for env_key, field_path in _SIMPLE_APP_ENV_MAP.items():
+        val = os.environ.get(env_key)
+        if val is not None and val != "":
+            overridden.add(field_path)
+    return overridden
+
+
 def _get_env_overridden_fields() -> set[str]:
     """Return set of field paths that are overridden by environment variables.
 
     These fields should not be modified via the API - env vars are authoritative.
     """
-    return _get_llm_overridden_fields() | _get_whisper_overridden_fields()
+    return (
+        _get_llm_overridden_fields()
+        | _get_whisper_overridden_fields()
+        | _get_app_overridden_fields()
+    )
 
 
 def _strip_env_overridden_fields(
@@ -562,7 +595,42 @@ def _strip_env_overridden_fields(
                 stripped.append(field_path)
         cleaned["whisper"] = whisper
 
+    app_payload = cleaned.get("app")
+    if isinstance(app_payload, dict):
+        app_payload = dict(app_payload)
+        for field_path in _SIMPLE_APP_ENV_MAP.values():
+            field_key = field_path.split(".", 1)[1]
+            if field_path in overridden and field_key in app_payload:
+                app_payload.pop(field_key)
+                stripped.append(field_path)
+        cleaned["app"] = app_payload
+
     return cleaned, stripped
+
+
+def _normalize_app_payload(payload: dict[str, Any]) -> flask.Response | None:
+    app_payload = payload.get("app")
+    if (
+        not isinstance(app_payload, dict)
+        or "original_audio_retention_days" not in app_payload
+    ):
+        return None
+    raw_retention = app_payload["original_audio_retention_days"]
+    if raw_retention is None or raw_retention == "":
+        app_payload["original_audio_retention_days"] = 0
+        return None
+    try:
+        app_payload["original_audio_retention_days"] = max(0, int(raw_retention))
+    except TypeError, ValueError:
+        return flask.make_response(
+            jsonify(
+                {
+                    "error": "original_audio_retention_days must be a non-negative integer"
+                }
+            ),
+            400,
+        )
+    return None
 
 
 @config_bp.route("/api/config", methods=["PUT"])
@@ -580,6 +648,10 @@ def api_put_config() -> flask.Response:
     whisper_payload = payload.get("whisper")
     if isinstance(whisper_payload, dict):
         whisper_payload.pop("api_key_preview", None)
+
+    validation_error = _normalize_app_payload(payload)
+    if validation_error is not None:
+        return validation_error
 
     # Strip env-overridden fields - env vars are authoritative and cannot be overwritten via API
     payload, stripped_fields = _strip_env_overridden_fields(payload)

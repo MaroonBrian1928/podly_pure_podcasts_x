@@ -686,7 +686,12 @@ def _start_scheduler_and_jobs(app: Flask) -> None:
         if config.background_update_interval_minute is None
         else int(config.background_update_interval_minute)
     )
-    schedule_cleanup_job(getattr(config, "post_cleanup_retention_days", None))
+    schedule_cleanup_job(
+        getattr(config, "post_cleanup_retention_days", None),
+        original_audio_retention_days=getattr(
+            config, "original_audio_retention_days", 0
+        ),
+    )
     schedule_memory_trim_job()
     schedule_cut_window_backfill_job()
     schedule_word_timestamp_compression_job()

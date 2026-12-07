@@ -100,6 +100,10 @@ class CommandExecutor:
             writer_actions.cleanup_processed_post_files_only_action,
         )
         self.register_action(
+            "cleanup_original_audio_only",
+            writer_actions.cleanup_original_audio_only_action,
+        )
+        self.register_action(
             "prepare_post_for_auto_retry",
             writer_actions.prepare_post_for_auto_retry_action,
         )

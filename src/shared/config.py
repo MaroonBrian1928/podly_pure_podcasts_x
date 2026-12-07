@@ -218,6 +218,14 @@ class Config(BaseModel):
         default=DEFAULTS.APP_POST_CLEANUP_RETENTION_DAYS,
         description="Number of days to retain processed post data before cleanup. None disables cleanup.",
     )
+    original_audio_retention_days: int = Field(
+        default=DEFAULTS.APP_ORIGINAL_AUDIO_RETENTION_DAYS,
+        ge=0,
+        description=(
+            "Number of days to retain original (unprocessed) audio downloads "
+            "after processing completes. 0 deletes them immediately after processing."
+        ),
+    )
     # removed job_timeout
     whisper: RemoteWhisperConfig | TestWhisperConfig | GroqWhisperConfig | None = Field(
         default=None,

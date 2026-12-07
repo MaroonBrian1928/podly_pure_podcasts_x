@@ -580,7 +580,9 @@ def api_feed_posts(feed_id: int) -> flask.Response:
             "duration": post.duration,
             "whitelisted": post.whitelisted,
             "has_processed_audio": post.processed_audio_path is not None,
-            "has_unprocessed_audio": post.unprocessed_audio_path is not None,
+            "has_unprocessed_audio": _has_existing_unprocessed_audio(
+                post.unprocessed_audio_path
+            ),
             "download_url": post.download_url,
             "image_url": post.image_url,
             "download_count": post.download_count,
@@ -684,7 +686,9 @@ def get_post_json(p_guid: str) -> flask.Response:
         "feed_id": post.feed_id,
         "unprocessed_audio_path": post.unprocessed_audio_path,
         "processed_audio_path": post.processed_audio_path,
-        "has_unprocessed_audio": post.unprocessed_audio_path is not None,
+        "has_unprocessed_audio": _has_existing_unprocessed_audio(
+            post.unprocessed_audio_path
+        ),
         "has_processed_audio": post.processed_audio_path is not None,
         "transcript_segment_count": segment_count,
         "transcript_sample": transcript_segments,
@@ -1185,7 +1189,9 @@ def api_post_stats(p_guid: str) -> flask.Response:
             "download_url": post.download_url,
             "download_count": post.download_count,
             "has_processed_audio": post.processed_audio_path is not None,
-            "has_unprocessed_audio": post.unprocessed_audio_path is not None,
+            "has_unprocessed_audio": _has_existing_unprocessed_audio(
+                post.unprocessed_audio_path
+            ),
             "processed_audio": _build_file_debug(post.processed_audio_path),
             "unprocessed_audio": _build_file_debug(post.unprocessed_audio_path),
             "processed_audio_path_candidates": _build_candidate_file_debug(candidates),
@@ -1423,6 +1429,33 @@ def api_process_post(p_guid: str) -> ResponseReturnValue:
         )
 
 
+def _has_existing_unprocessed_audio(path_str: str | None) -> bool:
+    """Return True when the recorded unprocessed audio path exists as a file."""
+    if not path_str:
+        return False
+    try:
+        return Path(path_str).is_file()
+    except OSError:
+        return False
+
+
+def _has_kept_original_audio(post: Post) -> bool:
+    """Return True when original retention is enabled and a non-empty retained file exists."""
+    retention_days = int(
+        getattr(runtime_config, "original_audio_retention_days", 0) or 0
+    )
+    if retention_days <= 0:
+        return False
+    path_str = post.unprocessed_audio_path
+    if not path_str:
+        return False
+    try:
+        path = Path(path_str)
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 @post_bp.route("/api/posts/<path:p_guid>/reprocess", methods=["POST"])
 def api_reprocess_post(p_guid: str) -> ResponseReturnValue:
     """Clear all processing data for a post and start processing from scratch.
@@ -1511,7 +1544,10 @@ def api_reprocess_post(p_guid: str) -> ResponseReturnValue:
             getattr(post, "id", None),
         )
         get_jobs_manager().cancel_post_jobs(p_guid)
-        clear_post_processing_data(post)
+        if _has_kept_original_audio(post):
+            clear_post_processing_data(post, preserve_unprocessed=True)
+        else:
+            clear_post_processing_data(post)
         logger.info(
             "[API] Reprocess: starting post processing guid=%s post_id=%s",
             p_guid,
@@ -1669,7 +1705,10 @@ def api_reprocess_post_keep_transcript(p_guid: str) -> ResponseReturnValue:
             post.id,
         )
         get_jobs_manager().cancel_post_jobs(p_guid)
-        clear_post_processing_data_keep_transcript(post)
+        if _has_kept_original_audio(post):
+            clear_post_processing_data_keep_transcript(post, preserve_unprocessed=True)
+        else:
+            clear_post_processing_data_keep_transcript(post)
 
         logger.info(
             "[API] Reprocess (keep transcript): starting post processing "

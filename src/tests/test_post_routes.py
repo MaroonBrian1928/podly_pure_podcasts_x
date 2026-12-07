@@ -2670,3 +2670,189 @@ def test_post_stats_merges_close_ads_into_one_marker(app):
     assert len(stats["edited_ad_markers"]) == 1
     assert len(stats["ad_blocks"]) == 1
     assert stats["estimated_ad_time_seconds"] == pytest.approx(130.0, abs=0.1)
+
+
+def test_reprocess_preserves_kept_original_audio_for_reuse(app, tmp_path, monkeypatch):
+    app.testing = True
+    app.register_blueprint(post_bp)
+    monkeypatch.setattr(runtime_config, "original_audio_retention_days", 7)
+
+    original_audio = tmp_path / "kept-original.mp3"
+    original_audio.write_bytes(b"original-dai-bytes")
+    processed_audio = tmp_path / "processed.mp3"
+    processed_audio.write_bytes(b"processed-bytes")
+
+    with app.app_context():
+        feed = Feed(
+            title="Reprocess Keep Orig Feed",
+            rss_url="https://example.com/reprocess-keep-orig.xml",
+        )
+        db.session.add(feed)
+        db.session.commit()
+
+        post = Post(
+            feed_id=feed.id,
+            guid="reprocess-keep-orig-guid",
+            download_url="https://example.com/ep.mp3",
+            title="Reprocess Keep Orig Episode",
+            whitelisted=True,
+            unprocessed_audio_path=str(original_audio),
+            processed_audio_path=str(processed_audio),
+        )
+        db.session.add(post)
+        db.session.commit()
+        post_id = post.id
+        guid = post.guid
+
+    client = app.test_client()
+    with mock.patch("app.routes.post_routes.get_jobs_manager") as mock_mgr:
+        mock_mgr.return_value.start_post_processing.return_value = {
+            "status": "started",
+            "job_id": "job-reprocess-1",
+            "message": "ok",
+        }
+        response = client.post(f"/api/posts/{guid}/reprocess")
+
+    assert response.status_code == 200
+    assert original_audio.exists()
+    assert not processed_audio.exists()
+
+    with app.app_context():
+        refreshed = db.session.get(Post, post_id)
+        assert refreshed is not None
+        assert refreshed.unprocessed_audio_path == str(original_audio)
+        assert refreshed.processed_audio_path is None
+
+
+def test_reprocess_clears_leftover_original_when_retention_zero(
+    app, tmp_path, monkeypatch
+):
+    from podcast_processor.ad_classifier import AdClassifier
+    from podcast_processor.audio_processor import AudioProcessor
+    from podcast_processor.podcast_downloader import PodcastDownloader
+    from podcast_processor.podcast_processor import PodcastProcessor
+    from podcast_processor.processing_status_manager import ProcessingStatusManager
+    from podcast_processor.transcription_manager import TranscriptionManager
+    from shared.test_utils import create_standard_test_config
+
+    app.testing = True
+    app.register_blueprint(post_bp)
+    monkeypatch.setattr(runtime_config, "original_audio_retention_days", 0)
+    monkeypatch.setattr("app.posts.get_and_make_download_path", lambda _title: None)
+
+    leftover_original = tmp_path / "bad-truncated-download.mp3"
+    leftover_original.write_bytes(b"<html>error</html>")
+    processed_audio = tmp_path / "processed.mp3"
+    processed_audio.write_bytes(b"processed-bytes")
+
+    with app.app_context():
+        feed = Feed(
+            title="Reprocess Clear Orig Feed",
+            rss_url="https://example.com/reprocess-clear-orig.xml",
+        )
+        db.session.add(feed)
+        db.session.commit()
+
+        post = Post(
+            feed_id=feed.id,
+            guid="reprocess-clear-orig-guid",
+            download_url="https://example.com/ep.mp3",
+            title="Reprocess Clear Orig Episode",
+            whitelisted=True,
+            unprocessed_audio_path=str(leftover_original),
+            processed_audio_path=str(processed_audio),
+        )
+        db.session.add(post)
+        db.session.commit()
+        post_id = post.id
+        guid = post.guid
+
+    client = app.test_client()
+    with mock.patch("app.routes.post_routes.get_jobs_manager") as mock_mgr:
+        mock_mgr.return_value.start_post_processing.return_value = {
+            "status": "started",
+            "job_id": "job-reprocess-zero",
+            "message": "ok",
+        }
+        response = client.post(f"/api/posts/{guid}/reprocess")
+
+    assert response.status_code == 200
+    assert not leftover_original.exists()
+    assert not processed_audio.exists()
+
+    with app.app_context():
+        refreshed = db.session.get(Post, post_id)
+        assert refreshed is not None
+        assert refreshed.unprocessed_audio_path is None
+        assert refreshed.processed_audio_path is None
+
+        # Next processing run must trigger a fresh download.
+        fresh_download = tmp_path / "fresh-download.mp3"
+        fresh_download.write_bytes(b"fresh-audio")
+        downloader = mock.MagicMock(spec=PodcastDownloader)
+        downloader.download_episode.return_value = str(fresh_download)
+        processor = PodcastProcessor(
+            config=create_standard_test_config(),
+            transcription_manager=mock.MagicMock(spec=TranscriptionManager),
+            ad_classifier=mock.MagicMock(spec=AdClassifier),
+            audio_processor=mock.MagicMock(spec=AudioProcessor),
+            status_manager=mock.MagicMock(spec=ProcessingStatusManager),
+            db_session=db.session,
+            downloader=downloader,
+        )
+        processor._handle_download_step(
+            refreshed,
+            ProcessingJob(id="fresh-job", post_guid=refreshed.guid, status="running"),
+            refreshed.guid,
+            refreshed.title,
+            "fresh-job",
+        )
+        downloader.download_episode.assert_called_once()
+
+
+@pytest.mark.parametrize("use_rust", [False, True])
+def test_feed_posts_has_unprocessed_audio_checks_file_existence(
+    app, tmp_path, monkeypatch, use_rust
+):
+    app.testing = True
+    app.register_blueprint(post_bp)
+    monkeypatch.setenv("PODLY_RUST_FEED_POSTS_ENABLED", "true" if use_rust else "false")
+
+    existing_orig = tmp_path / "exists-orig.mp3"
+    existing_orig.write_bytes(b"audio")
+    missing_orig = tmp_path / "missing-orig.mp3"
+
+    with app.app_context():
+        feed = Feed(
+            title=f"Orig Exists Feed {use_rust}",
+            rss_url=f"https://example.com/orig-exists-{use_rust}.xml",
+        )
+        db.session.add(feed)
+        db.session.commit()
+
+        p_present = Post(
+            feed_id=feed.id,
+            guid=f"orig-present-{use_rust}",
+            download_url="https://example.com/1.mp3",
+            title="Present Original",
+            whitelisted=True,
+            unprocessed_audio_path=str(existing_orig),
+        )
+        p_missing = Post(
+            feed_id=feed.id,
+            guid=f"orig-missing-{use_rust}",
+            download_url="https://example.com/2.mp3",
+            title="Missing Original",
+            whitelisted=True,
+            unprocessed_audio_path=str(missing_orig),
+        )
+        db.session.add_all([p_present, p_missing])
+        db.session.commit()
+        feed_id = feed.id
+
+    client = app.test_client()
+    response = client.get(f"/api/feeds/{feed_id}/posts")
+    assert response.status_code == 200
+    items = {item["title"]: item for item in response.get_json()["items"]}
+    assert items["Present Original"]["has_unprocessed_audio"] is True
+    assert items["Missing Original"]["has_unprocessed_audio"] is False

@@ -118,6 +118,7 @@ impl ActionRegistry {
                         | "prepare_post_for_auto_retry"
                         | "cleanup_processed_post"
                         | "cleanup_processed_post_files_only"
+                        | "cleanup_original_audio_only"
                 ) =>
             {
                 Ok(())
