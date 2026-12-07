@@ -5,7 +5,8 @@ import os
 import shutil
 import tempfile
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,7 @@ from podcast_processor.chapter_fallback import (
 )
 from podcast_processor.chapter_filter import parse_filter_strings
 from podcast_processor.chapter_writer import (
+    ChapterWriteError,
     fill_chapter_gaps,
     recalculate_chapter_times,
     write_adjusted_chapters,
@@ -811,6 +813,73 @@ class PodcastProcessor:
             self._pending_ina = None
             self._await_optional_ina_analysis(ina_executor, ina_future)
 
+    @staticmethod
+    @contextmanager
+    def _atomic_output(final_path: str) -> Generator[str]:
+        """Build the output on a sibling staging path, then atomically move it in.
+
+        Keeping the real extension at the end (``<stem>.partial<suffix>``) lets
+        ffmpeg infer the output container format while still ensuring nothing
+        appears at ``final_path`` until both audio output and chapter embedding
+        have succeeded.
+        """
+        final = Path(final_path)
+        final.parent.mkdir(parents=True, exist_ok=True)
+        staging = final.with_name(f"{final.stem}.partial{final.suffix}")
+        staging.unlink(missing_ok=True)
+        try:
+            yield str(staging)
+            os.replace(staging, final)
+        except BaseException:
+            staging.unlink(missing_ok=True)
+            raise
+
+    def _write_chapters_or_discard(
+        self,
+        *,
+        post: Post,
+        processed_audio_path: str,
+        chapters_to_keep: list[Any],
+        removed_segments: list[tuple[float, float]],
+    ) -> None:
+        """Embed chapters into an already-finalized output, or discard it.
+
+        The LLM ad-removal path persists ``processed_audio_path`` inside
+        ``AudioProcessor.process_audio`` before chapters are written. If
+        embedding fails we delete that output and clear the DB reference so
+        the job fails loudly and the next run reprocesses, rather than leaving
+        a chapter-less file that a retry would treat as done.
+        """
+        try:
+            write_adjusted_chapters(
+                audio_path=processed_audio_path,
+                chapters_to_keep=chapters_to_keep,
+                removed_segments=removed_segments,
+            )
+        except ChapterWriteError:
+            self.logger.error(
+                "Chapter embedding failed for %s; discarding output so the "
+                "episode reprocesses cleanly",
+                processed_audio_path,
+            )
+            if os.path.isfile(processed_audio_path):
+                try:
+                    os.remove(processed_audio_path)
+                except OSError as exc:  # best-effort cleanup
+                    self.logger.warning(
+                        "Failed to remove %s: %s", processed_audio_path, exc
+                    )
+            result = writer_client.update(
+                "Post", post.id, {"processed_audio_path": None}, wait=True
+            )
+            if not result or not result.success:
+                self.logger.warning(
+                    "Failed to clear processed_audio_path for post %s", post.id
+                )
+            else:
+                post.processed_audio_path = None
+            raise
+
     def _resolve_llm_chapter_fallback_tagging_enabled(
         self,
         feed: Any | None,
@@ -948,8 +1017,9 @@ class PodcastProcessor:
             return ProfanityBleepResult(source_audio_path, [])
 
         temp_dir = str(Path(processed_audio_path).parent)
+        temp_suffix = Path(processed_audio_path).suffix or ".mp3"
         with tempfile.NamedTemporaryFile(
-            suffix=".mp3",
+            suffix=temp_suffix,
             prefix="bleeped_source_",
             delete=False,
             dir=temp_dir,
@@ -1525,8 +1595,9 @@ class PodcastProcessor:
 
         chapter_data_json: str | None = None
         if chapters_for_output:
-            write_adjusted_chapters(
-                audio_path=processed_audio_path,
+            self._write_chapters_or_discard(
+                post=post,
+                processed_audio_path=processed_audio_path,
                 chapters_to_keep=chapters_for_output,
                 removed_segments=removed_segments_sec,
             )
@@ -1882,8 +1953,15 @@ class PodcastProcessor:
             else None
         )
         try:
-            assert profanity_source_audio_path is not None
-            shutil.copyfile(profanity_source_audio_path, processed_audio_path)
+            with self._atomic_output(processed_audio_path) as staging_path:
+                assert profanity_source_audio_path is not None
+                shutil.copyfile(profanity_source_audio_path, staging_path)
+                if chapters_for_output:
+                    write_adjusted_chapters(
+                        audio_path=staging_path,
+                        chapters_to_keep=chapters_for_output,
+                        removed_segments=[],
+                    )
         finally:
             self._cleanup_temp_audio_path(
                 profanity_source_audio_path,
@@ -1892,11 +1970,6 @@ class PodcastProcessor:
 
         chapter_data_json: str | None = None
         if chapters_for_output:
-            write_adjusted_chapters(
-                audio_path=processed_audio_path,
-                chapters_to_keep=chapters_for_output,
-                removed_segments=[],
-            )
             chapter_data_json = json.dumps(
                 {
                     "chapter_source": chapter_source,
@@ -2126,22 +2199,23 @@ class PodcastProcessor:
         # Convert ad segments to milliseconds for audio processing
         ad_segments_ms = [(int(s * 1000), int(e * 1000)) for s, e in ad_segments]
 
-        if ad_segments_ms:
-            clip_segments_exact(
-                ad_segments_ms=ad_segments_ms,
-                in_path=str(post.unprocessed_audio_path),
-                out_path=processed_audio_path,
-            )
-        else:
-            # No ads found, copy the original file
-            shutil.copyfile(str(post.unprocessed_audio_path), processed_audio_path)
+        with self._atomic_output(processed_audio_path) as staging_path:
+            if ad_segments_ms:
+                clip_segments_exact(
+                    ad_segments_ms=ad_segments_ms,
+                    in_path=str(post.unprocessed_audio_path),
+                    out_path=staging_path,
+                )
+            else:
+                # No ads found, copy the original file
+                shutil.copyfile(str(post.unprocessed_audio_path), staging_path)
 
-        # Write adjusted chapters to the processed file
-        write_adjusted_chapters(
-            audio_path=processed_audio_path,
-            chapters_to_keep=chapters_to_keep,
-            removed_segments=ad_segments,
-        )
+            # Write adjusted chapters to the processed file
+            write_adjusted_chapters(
+                audio_path=staging_path,
+                chapters_to_keep=chapters_to_keep,
+                removed_segments=ad_segments,
+            )
 
         # Build chapter data for stats.
         # `chapters_for_output` is what the UI / RSS render, and it must span
