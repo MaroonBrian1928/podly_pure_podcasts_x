@@ -163,6 +163,8 @@ export interface LLMConfig {
   classifier_chunk_overlap_seconds?: number;
   classifier_output_format?: 'offsets' | 'spans';
   classifier_model?: string | null;
+  classifier_api_key?: string | null;
+  classifier_api_key_preview?: string | null;
 }
 
 export type WhisperConfig =

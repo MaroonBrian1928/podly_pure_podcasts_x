@@ -128,6 +128,7 @@ CLASSIFIER_MAX_CHUNK_SECONDS=7200
 CLASSIFIER_CHUNK_OVERLAP_SECONDS=900
 CLASSIFIER_OUTPUT_FORMAT=spans
 CLASSIFIER_MODEL=openai/gpt-5-mini
+CLASSIFIER_API_KEY=sk-your-classifier-provider-key
 ```
 
 - `CLASSIFIER_MAX_CHUNK_SECONDS`: optional duration-based chunk ceiling in
@@ -141,6 +142,10 @@ CLASSIFIER_MODEL=openai/gpt-5-mini
   available and CSV otherwise.
 - `CLASSIFIER_MODEL`: optional model override used only for ad classification
   (defaults to `LLM_MODEL` when unset).
+- `CLASSIFIER_API_KEY`: optional API key override used only for ad
+  classification when `CLASSIFIER_MODEL` targets a different provider than
+  `LLM_MODEL` (defaults to `LLM_API_KEY` when unset). Masked in the config API
+  and UI like `LLM_API_KEY`.
 
 ## UI flags
 

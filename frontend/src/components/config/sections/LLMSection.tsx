@@ -37,6 +37,7 @@ export default function LLMSection() {
   const maxInputPerMinReadOnly = isFieldReadOnly('llm.llm_max_input_tokens_per_minute');
   const serviceTierReadOnly = isFieldReadOnly('llm.llm_service_tier');
   const classifierModelReadOnly = isFieldReadOnly('llm.classifier_model');
+  const classifierApiKeyReadOnly = isFieldReadOnly('llm.classifier_api_key');
   const classifierOutputFormatReadOnly = isFieldReadOnly('llm.classifier_output_format');
   const classifierMaxChunkReadOnly = isFieldReadOnly('llm.classifier_max_chunk_seconds');
   const classifierChunkOverlapReadOnly = isFieldReadOnly('llm.classifier_chunk_overlap_seconds');
@@ -202,6 +203,22 @@ export default function LLMSection() {
                   )
                 }
                 disabled={classifierModelReadOnly}
+              />
+            </Field>
+            <Field
+              label="Classifier API key (optional)"
+              hint="Used only for ad classification when the classifier model uses a different provider. Leave blank to reuse the main LLM API key."
+              envMeta={getEnvHint('llm.classifier_api_key')}
+            >
+              <input
+                className="input"
+                type="text"
+                placeholder={
+                  pending?.llm?.classifier_api_key_preview || 'Leave blank to use main LLM API key'
+                }
+                value={pending?.llm?.classifier_api_key || ''}
+                onChange={(e) => setField(['llm', 'classifier_api_key'], e.target.value)}
+                disabled={classifierApiKeyReadOnly}
               />
             </Field>
             <Field
