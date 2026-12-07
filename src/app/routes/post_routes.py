@@ -43,6 +43,8 @@ from app.models import (
     ModelCall,
     Post,
     ProcessingJob,
+    SpeakerIdentity,
+    SpeakerVoiceprint,
     TranscriptSegment,
 )
 from app.posts import (
@@ -59,6 +61,7 @@ from app.routes.post_stats_utils import (
     is_mixed_segment,
     parse_refined_windows,
     parse_time_windows,
+    resolve_speaker_voiceprint_identities,
 )
 from app.routes.post_utils import (
     ensure_whitelisted_for_download,
@@ -875,6 +878,21 @@ def _rebuild_cut_windows(
     return ad_blocks, ad_time_seconds, original_duration_seconds
 
 
+def _attach_speaker_identity(
+    entry: dict[str, Any],
+    speaker_label: str | None,
+    speaker_identities: dict[str, dict[str, str | None]],
+) -> None:
+    normalized = speaker_label.strip() if isinstance(speaker_label, str) else None
+    if not normalized or normalized not in speaker_identities:
+        return
+    vp_info = speaker_identities[normalized]
+    if vp_info.get("speaker_identity") is not None:
+        entry["speaker_identity"] = vp_info["speaker_identity"]
+    if vp_info.get("speaker_identity_status") is not None:
+        entry["speaker_identity_status"] = vp_info["speaker_identity_status"]
+
+
 @post_bp.route("/api/posts/<path:p_guid>/stats", methods=["GET"])
 def api_post_stats(p_guid: str) -> flask.Response:
     """Get processing statistics for a post in JSON format."""
@@ -952,7 +970,16 @@ def api_post_stats(p_guid: str) -> flask.Response:
     content_segments, ad_segments = count_primary_labels(
         transcript_segments, identifications_by_segment
     )
-    speaker_breakdown = build_speaker_breakdown(transcript_segments)
+    voiceprint_rows = (
+        db.session.query(SpeakerVoiceprint, SpeakerIdentity)
+        .outerjoin(SpeakerIdentity, SpeakerVoiceprint.identity_id == SpeakerIdentity.id)
+        .filter(SpeakerVoiceprint.post_id == post.id)
+        .all()
+    )
+    speaker_identities = resolve_speaker_voiceprint_identities(voiceprint_rows)
+    speaker_breakdown = build_speaker_breakdown(
+        transcript_segments, speaker_identities=speaker_identities
+    )
 
     # Refined ad windows are written by boundary refinement and are used for precise
     # cutting. We also derive a UI-only "mixed" flag for segments that overlap a
@@ -1008,29 +1035,31 @@ def api_post_stats(p_guid: str) -> flask.Response:
         )
         segment_mixed_by_id[int(segment.id)] = mixed
 
-        transcript_segments_data.append(
-            {
-                "id": segment.id,
-                "sequence_num": segment.sequence_num,
-                "start_time": round(segment.start_time, 1),
-                "end_time": round(segment.end_time, 1),
-                "speaker_label": segment.speaker_label,
-                "text": segment.text,
-                "primary_label": primary_label,
-                "mixed": mixed,
-                "identifications": [
-                    {
-                        "id": ident.id,
-                        "label": ident.label,
-                        "confidence": (
-                            round(ident.confidence, 2) if ident.confidence else None
-                        ),
-                        "model_call_id": ident.model_call_id,
-                    }
-                    for ident in segment_identifications
-                ],
-            }
+        segment_entry: dict[str, Any] = {
+            "id": segment.id,
+            "sequence_num": segment.sequence_num,
+            "start_time": round(segment.start_time, 1),
+            "end_time": round(segment.end_time, 1),
+            "speaker_label": segment.speaker_label,
+            "text": segment.text,
+            "primary_label": primary_label,
+            "mixed": mixed,
+            "identifications": [
+                {
+                    "id": ident.id,
+                    "label": ident.label,
+                    "confidence": (
+                        round(ident.confidence, 2) if ident.confidence else None
+                    ),
+                    "model_call_id": ident.model_call_id,
+                }
+                for ident in segment_identifications
+            ],
+        }
+        _attach_speaker_identity(
+            segment_entry, segment.speaker_label, speaker_identities
         )
+        transcript_segments_data.append(segment_entry)
 
     identifications_data = []
     for identification in identifications:

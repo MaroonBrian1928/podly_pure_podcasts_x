@@ -55,7 +55,62 @@ def count_primary_labels(
     return content_segments, ad_segments
 
 
-def build_speaker_breakdown(transcript_segments: Iterable[Any]) -> list[dict[str, Any]]:
+_VOICEPRINT_STATUS_RANK = {
+    "verified": 0,
+    "auto": 1,
+    "review": 2,
+    "unknown": 3,
+}
+
+
+def resolve_speaker_voiceprint_identities(
+    voiceprint_rows: Iterable[tuple[Any, Any]],
+) -> dict[str, dict[str, str | None]]:
+    """Collapse per-post voiceprint rows to one identity/status entry per speaker_label."""
+    best_by_label: dict[
+        str, tuple[tuple[int, int, float, int], dict[str, str | None]]
+    ] = {}
+    for vp, identity in voiceprint_rows:
+        raw_label = getattr(vp, "speaker_label", None)
+        if not isinstance(raw_label, str):
+            continue
+        label = raw_label.strip()
+        if not label:
+            continue
+        status_raw = getattr(vp, "match_status", None)
+        status = (
+            status_raw.strip()
+            if isinstance(status_raw, str) and status_raw.strip()
+            else None
+        )
+        name_raw = getattr(identity, "name", None) if identity is not None else None
+        identity_name = (
+            name_raw.strip() if isinstance(name_raw, str) and name_raw.strip() else None
+        )
+        if identity_name is None and status is None:
+            continue
+        rank = _VOICEPRINT_STATUS_RANK.get(status or "", 4)
+        score_raw = getattr(vp, "match_score", None)
+        score_missing = 1 if score_raw is None else 0
+        neg_score = -float(score_raw) if score_raw is not None else 0.0
+        neg_id = -int(getattr(vp, "id", 0) or 0)
+        sort_key = (rank, score_missing, neg_score, neg_id)
+        existing = best_by_label.get(label)
+        if existing is None or sort_key < existing[0]:
+            best_by_label[label] = (
+                sort_key,
+                {
+                    "speaker_identity": identity_name,
+                    "speaker_identity_status": status,
+                },
+            )
+    return {label: info for label, (_, info) in best_by_label.items()}
+
+
+def build_speaker_breakdown(
+    transcript_segments: Iterable[Any],
+    speaker_identities: dict[str, dict[str, str | None]] | None = None,
+) -> list[dict[str, Any]]:
     speaker_totals: dict[str | None, dict[str, Any]] = {}
     total_speaking_time_seconds = 0.0
 
@@ -105,9 +160,12 @@ def build_speaker_breakdown(transcript_segments: Iterable[Any]) -> list[dict[str
         ),
     )
 
-    return [
-        {
-            "speaker_label": entry["speaker_label"],
+    identities = speaker_identities or {}
+    results: list[dict[str, Any]] = []
+    for entry in speaker_breakdown:
+        label = entry["speaker_label"]
+        item: dict[str, Any] = {
+            "speaker_label": label,
             "speaking_time_seconds": round(float(entry["speaking_time_seconds"]), 1),
             "speaking_percentage": round(
                 (
@@ -121,8 +179,14 @@ def build_speaker_breakdown(transcript_segments: Iterable[Any]) -> list[dict[str
             ),
             "segment_count": int(entry["segment_count"]),
         }
-        for entry in speaker_breakdown
-    ]
+        if isinstance(label, str) and label in identities:
+            info = identities[label]
+            if info.get("speaker_identity") is not None:
+                item["speaker_identity"] = info["speaker_identity"]
+            if info.get("speaker_identity_status") is not None:
+                item["speaker_identity_status"] = info["speaker_identity_status"]
+        results.append(item)
+    return results
 
 
 def parse_refined_windows(raw_refined: Any) -> list[tuple[float, float]]:
@@ -200,7 +264,7 @@ def is_mixed_segment(
     return False
 
 
-def _map_time_to_edited_timeline(
+def map_time_to_edited_timeline(
     time_seconds: float,
     removed_windows: list[tuple[float, float]],
 ) -> float:
@@ -217,7 +281,10 @@ def _map_time_to_edited_timeline(
     return max(0.0, time_seconds - removed_before)
 
 
-def _subtract_removed_windows(
+_map_time_to_edited_timeline = map_time_to_edited_timeline
+
+
+def subtract_removed_windows(
     window: tuple[float, float],
     removed_windows: list[tuple[float, float]],
 ) -> list[tuple[float, float]]:
@@ -242,6 +309,9 @@ def _subtract_removed_windows(
         ]
 
     return remaining_windows
+
+
+_subtract_removed_windows = subtract_removed_windows
 
 
 def build_edited_timeline_ad_markers(
