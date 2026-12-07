@@ -79,6 +79,62 @@ def _parse_classifier_output_format(raw: Any) -> Literal["offsets", "spans"]:
     )
 
 
+def validate_llm_classifier_settings(
+    data: dict[str, Any],
+    *,
+    current_max_chunk_seconds: int | None,
+    current_chunk_overlap_seconds: int,
+) -> tuple[int | None, int]:
+    """Validate classifier preset fields in an LLM settings update payload.
+
+    Checks field types/ranges and cross-field constraints (overlap < max_chunk)
+    against the resulting state so invalid values are rejected before writing.
+    Returns the resulting ``(max_chunk_seconds, chunk_overlap_seconds)`` pair.
+    """
+    next_max = current_max_chunk_seconds
+    if "classifier_max_chunk_seconds" in data:
+        raw_max = data["classifier_max_chunk_seconds"]
+        if raw_max is not None:
+            if isinstance(raw_max, bool) or not isinstance(raw_max, int):
+                raise ValueError(
+                    "classifier_max_chunk_seconds must be an integer or null"
+                )
+            if raw_max <= 0:
+                raise ValueError("classifier_max_chunk_seconds must be greater than 0")
+        next_max = raw_max
+
+    next_overlap = current_chunk_overlap_seconds
+    if "classifier_chunk_overlap_seconds" in data:
+        raw_overlap = data["classifier_chunk_overlap_seconds"]
+        if (
+            raw_overlap is None
+            or isinstance(raw_overlap, bool)
+            or not isinstance(raw_overlap, int)
+        ):
+            raise ValueError(
+                "classifier_chunk_overlap_seconds must be a non-negative integer"
+            )
+        if raw_overlap < 0:
+            raise ValueError("classifier_chunk_overlap_seconds must be >= 0")
+        next_overlap = raw_overlap
+
+    if "classifier_output_format" in data:
+        raw_format = data["classifier_output_format"]
+        if not isinstance(raw_format, str) or raw_format not in {"offsets", "spans"}:
+            raise ValueError(
+                f"Invalid classifier_output_format={raw_format!r}; "
+                "expected 'offsets' or 'spans'"
+            )
+
+    if next_max is not None and next_overlap >= next_max:
+        raise ValueError(
+            f"classifier_chunk_overlap_seconds ({next_overlap}) must be less than "
+            f"classifier_max_chunk_seconds ({next_max})"
+        )
+
+    return next_max, next_overlap
+
+
 def _ensure_row(model: type, defaults: dict[str, Any]) -> Any:
     row = db.session.get(model, 1)
     if row is None:
@@ -309,6 +365,15 @@ def read_combined() -> dict[str, Any]:
 def _update_section_llm(data: dict[str, Any]) -> None:
     row = db.session.get(LLMSettings, 1)
     assert row is not None
+    validate_llm_classifier_settings(
+        data,
+        current_max_chunk_seconds=row.classifier_max_chunk_seconds,
+        current_chunk_overlap_seconds=(
+            0
+            if row.classifier_chunk_overlap_seconds is None
+            else int(row.classifier_chunk_overlap_seconds)
+        ),
+    )
     for key in [
         "llm_api_key",
         "llm_model",
@@ -877,31 +942,42 @@ def _apply_top_level_env_overrides(cfg: PydanticConfig) -> None:
 
 def _apply_classifier_env_overrides(cfg: PydanticConfig) -> None:
     """Apply environment variable overlays for ad-classifier preset settings."""
+    next_max = cfg.classifier_max_chunk_seconds
     env_max_chunk_seconds = _parse_int(
         os.environ.get("CLASSIFIER_MAX_CHUNK_SECONDS"),
         env_name="CLASSIFIER_MAX_CHUNK_SECONDS",
     )
     if env_max_chunk_seconds is not None:
         if env_max_chunk_seconds > 0:
-            cfg.classifier_max_chunk_seconds = env_max_chunk_seconds
+            next_max = env_max_chunk_seconds
         else:
             logger.warning(
                 "Ignoring non-positive CLASSIFIER_MAX_CHUNK_SECONDS=%r (expected > 0)",
                 env_max_chunk_seconds,
             )
 
+    next_overlap = cfg.classifier_chunk_overlap_seconds
     env_chunk_overlap_seconds = _parse_int(
         os.environ.get("CLASSIFIER_CHUNK_OVERLAP_SECONDS"),
         env_name="CLASSIFIER_CHUNK_OVERLAP_SECONDS",
     )
     if env_chunk_overlap_seconds is not None:
         if env_chunk_overlap_seconds >= 0:
-            cfg.classifier_chunk_overlap_seconds = env_chunk_overlap_seconds
+            next_overlap = env_chunk_overlap_seconds
         else:
             logger.warning(
                 "Ignoring negative CLASSIFIER_CHUNK_OVERLAP_SECONDS=%r (expected >= 0)",
                 env_chunk_overlap_seconds,
             )
+
+    if next_max is not None and next_overlap >= next_max:
+        raise ValueError(
+            f"classifier_chunk_overlap_seconds ({next_overlap}) must be less than "
+            f"classifier_max_chunk_seconds ({next_max})"
+        )
+
+    cfg.classifier_max_chunk_seconds = next_max
+    cfg.classifier_chunk_overlap_seconds = next_overlap
 
     env_output_format = os.environ.get("CLASSIFIER_OUTPUT_FORMAT")
     if env_output_format:

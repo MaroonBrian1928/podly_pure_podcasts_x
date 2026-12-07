@@ -10,10 +10,12 @@ from flask import Blueprint, jsonify, request
 
 from app.auth.guards import require_admin
 from app.config_store import (
+    _parse_int,
     apply_app_scheduler_side_effects,
     hydrate_runtime_config_inplace,
     read_combined,
     to_pydantic_config,
+    validate_llm_classifier_settings,
 )
 from app.pricing_client import helper_env
 from app.runtime_config import config as runtime_config
@@ -583,6 +585,48 @@ def _strip_env_overridden_fields(
     return cleaned, stripped
 
 
+def _validate_llm_update_before_write(
+    payload: dict[str, Any], current_combined: dict[str, Any]
+) -> None:
+    """Validate incoming LLM classifier settings against DB and env overrides."""
+    llm_update = payload.get("llm")
+    if not isinstance(llm_update, dict):
+        return
+
+    current_llm = current_combined.get("llm", {})
+    current_max = current_llm.get("classifier_max_chunk_seconds")
+    current_overlap_raw = current_llm.get("classifier_chunk_overlap_seconds")
+    current_overlap = 0 if current_overlap_raw is None else int(current_overlap_raw)
+
+    saved_max, saved_overlap = validate_llm_classifier_settings(
+        llm_update,
+        current_max_chunk_seconds=current_max,
+        current_chunk_overlap_seconds=current_overlap,
+    )
+
+    effective_max = saved_max
+    env_max = _parse_int(
+        os.environ.get("CLASSIFIER_MAX_CHUNK_SECONDS"),
+        env_name="CLASSIFIER_MAX_CHUNK_SECONDS",
+    )
+    if env_max is not None and env_max > 0:
+        effective_max = env_max
+
+    effective_overlap = saved_overlap
+    env_overlap = _parse_int(
+        os.environ.get("CLASSIFIER_CHUNK_OVERLAP_SECONDS"),
+        env_name="CLASSIFIER_CHUNK_OVERLAP_SECONDS",
+    )
+    if env_overlap is not None and env_overlap >= 0:
+        effective_overlap = env_overlap
+
+    if effective_max is not None and effective_overlap >= effective_max:
+        raise ValueError(
+            f"classifier_chunk_overlap_seconds ({effective_overlap}) "
+            f"must be less than classifier_max_chunk_seconds ({effective_max})"
+        )
+
+
 @config_bp.route("/api/config", methods=["PUT"])
 def api_put_config() -> flask.Response:
     _, error_response = require_admin()
@@ -608,7 +652,21 @@ def api_put_config() -> flask.Response:
         )
 
     try:
-        previous_app_settings = dict(read_combined().get("app", {}))
+        current_combined = read_combined()
+        previous_app_settings = dict(current_combined.get("app", {}))
+        try:
+            _validate_llm_update_before_write(payload, current_combined)
+        except ValueError as validation_err:
+            logger.warning("Rejected invalid config update: %s", validation_err)
+            return flask.make_response(
+                jsonify(
+                    {
+                        "error": str(validation_err),
+                        "details": str(validation_err),
+                    }
+                ),
+                400,
+            )
         try:
             result = writer_client.action(
                 "update_combined_config",

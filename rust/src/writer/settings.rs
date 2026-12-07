@@ -163,6 +163,9 @@ fn update_section(
 ) -> RpcActionResult {
     require_settings_row(connection, table)?;
     let transaction = connection.unchecked_transaction().map_err(|_| db_error())?;
+    if table == "llm_settings" {
+        validate_llm_classifier_settings(&transaction, data)?;
+    }
     apply_fields(
         &transaction,
         table,
@@ -171,6 +174,87 @@ fn update_section(
         skip_empty_api_key.then_some("llm_api_key"),
     )?;
     transaction.commit().map_err(|_| db_error())?;
+    Ok(Value::Null)
+}
+
+fn validate_llm_classifier_settings(
+    transaction: &Transaction<'_>,
+    data: &Map<String, Value>,
+) -> RpcActionResult {
+    let mut next_max: Option<i64> = transaction
+        .query_row(
+            "SELECT classifier_max_chunk_seconds FROM llm_settings WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    if let Some(value) = data.get("classifier_max_chunk_seconds") {
+        next_max = if value.is_null() {
+            None
+        } else {
+            let max_seconds = value.as_i64().ok_or_else(|| {
+                error(
+                    "invalid_params",
+                    "classifier_max_chunk_seconds must be an integer or null",
+                )
+            })?;
+            if max_seconds <= 0 {
+                return Err(error(
+                    "invalid_params",
+                    "classifier_max_chunk_seconds must be greater than 0",
+                ));
+            }
+            Some(max_seconds)
+        };
+    }
+
+    let mut next_overlap: i64 = transaction
+        .query_row(
+            "SELECT classifier_chunk_overlap_seconds FROM llm_settings WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| db_error())?;
+    if let Some(value) = data.get("classifier_chunk_overlap_seconds") {
+        let overlap_seconds = value.as_i64().ok_or_else(|| {
+            error(
+                "invalid_params",
+                "classifier_chunk_overlap_seconds must be a non-negative integer",
+            )
+        })?;
+        if overlap_seconds < 0 {
+            return Err(error(
+                "invalid_params",
+                "classifier_chunk_overlap_seconds must be >= 0",
+            ));
+        }
+        next_overlap = overlap_seconds;
+    }
+
+    if let Some(value) = data.get("classifier_output_format") {
+        let format = value.as_str().ok_or_else(|| {
+            error(
+                "invalid_params",
+                "classifier_output_format must be 'offsets' or 'spans'",
+            )
+        })?;
+        if !matches!(format, "offsets" | "spans") {
+            return Err(error(
+                "invalid_params",
+                "classifier_output_format must be 'offsets' or 'spans'",
+            ));
+        }
+    }
+
+    if let Some(max_seconds) = next_max {
+        if next_overlap >= max_seconds {
+            return Err(error(
+                "invalid_params",
+                "classifier_chunk_overlap_seconds must be less than classifier_max_chunk_seconds",
+            ));
+        }
+    }
+
     Ok(Value::Null)
 }
 
@@ -543,5 +627,72 @@ mod tests {
             })
             .unwrap();
         assert_eq!(model, "committed");
+    }
+
+    #[test]
+    fn rejects_invalid_classifier_settings_before_write() {
+        for bad_llm in [
+            json!({"llm_model": "should-not-write", "classifier_max_chunk_seconds": 0}),
+            json!({"llm_model": "should-not-write", "classifier_max_chunk_seconds": -60}),
+            json!({"llm_model": "should-not-write", "classifier_chunk_overlap_seconds": -1}),
+            json!({"llm_model": "should-not-write", "classifier_chunk_overlap_seconds": null}),
+            json!({"llm_model": "should-not-write", "classifier_output_format": "bogus"}),
+            json!({"llm_model": "should-not-write", "classifier_max_chunk_seconds": 600, "classifier_chunk_overlap_seconds": 600}),
+            json!({"llm_model": "should-not-write", "classifier_max_chunk_seconds": 600, "classifier_chunk_overlap_seconds": 900}),
+        ] {
+            let connection = fixture();
+            let params = Map::from_iter([("payload".to_owned(), json!({"llm": bad_llm}))]);
+            assert!(
+                update_combined(&connection, &params).is_err(),
+                "expected error for {bad_llm}"
+            );
+            let model: String = connection
+                .query_row("SELECT llm_model FROM llm_settings WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                model, "old",
+                "bad payload must not commit partial llm fields"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_partial_update_when_overlap_exceeds_stored_or_new_max_chunk() {
+        let connection = fixture();
+        let valid = Map::from_iter([(
+            "payload".to_owned(),
+            json!({
+                "llm": {
+                    "classifier_max_chunk_seconds": 7200,
+                    "classifier_chunk_overlap_seconds": 900
+                }
+            }),
+        )]);
+        update_combined(&connection, &valid).unwrap();
+
+        // Lowering max below existing overlap 900 must fail.
+        let lower_max = Map::from_iter([(
+            "payload".to_owned(),
+            json!({"llm": {"classifier_max_chunk_seconds": 900}}),
+        )]);
+        assert!(update_combined(&connection, &lower_max).is_err());
+
+        // Raising overlap to existing max 7200 must fail.
+        let raise_overlap = Map::from_iter([(
+            "payload".to_owned(),
+            json!({"llm": {"classifier_chunk_overlap_seconds": 7200}}),
+        )]);
+        assert!(update_combined(&connection, &raise_overlap).is_err());
+
+        // Clearing max_chunk_seconds to null is allowed even when overlap > 0.
+        let clear_max = Map::from_iter([(
+            "payload".to_owned(),
+            json!({"llm": {"classifier_max_chunk_seconds": null}}),
+        )]);
+        let result = update_combined(&connection, &clear_max).unwrap();
+        assert_eq!(result["llm"]["classifier_max_chunk_seconds"], Value::Null);
+        assert_eq!(result["llm"]["classifier_chunk_overlap_seconds"], 900);
     }
 }

@@ -292,6 +292,20 @@ class Config(BaseModel):
         )
 
     @model_validator(mode="after")
+    def validate_classifier_chunking(self) -> Config:
+        if (
+            self.classifier_max_chunk_seconds is not None
+            and self.classifier_chunk_overlap_seconds
+            >= self.classifier_max_chunk_seconds
+        ):
+            raise ValueError(
+                f"classifier_chunk_overlap_seconds "
+                f"({self.classifier_chunk_overlap_seconds}) must be less than "
+                f"classifier_max_chunk_seconds ({self.classifier_max_chunk_seconds})"
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_whisper_config(self) -> Config:
         # This validator intentionally migrates the deprecated `remote_whisper`
         # and `whisper_model` fields to the new `whisper` config, so reading and

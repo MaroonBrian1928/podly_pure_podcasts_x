@@ -6,8 +6,10 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 from jinja2 import Template
 from litellm.types.utils import Choices, Message
+from pydantic import ValidationError
 
 from app.config_store import (
     _apply_top_level_env_overrides,
@@ -28,6 +30,7 @@ from app.models import (
 from app.routes.config_routes import (
     _build_env_override_metadata,
     _strip_env_overridden_fields,
+    config_bp,
 )
 from podcast_processor.ad_classifier import (
     AdClassifier,
@@ -50,7 +53,7 @@ from podcast_processor.stream_builder import (
     load_spans_prompts,
     render_spans_user_prompt,
 )
-from shared.config import GroqWhisperConfig
+from shared.config import Config, GroqWhisperConfig
 from shared.test_utils import create_standard_test_config
 
 GOLDEN_DIR = Path(__file__).resolve().parent / "fixtures" / "spans_prompts"
@@ -907,3 +910,146 @@ def test_classifier_settings_db_roundtrip_and_env_overrides(
             "llm.classifier_chunk_overlap_seconds",
             "llm.classifier_output_format",
         }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"classifier_max_chunk_seconds": 0},
+        {"classifier_max_chunk_seconds": -10},
+        {"classifier_chunk_overlap_seconds": -1},
+        {"classifier_output_format": "bogus"},
+        {
+            "classifier_max_chunk_seconds": 600,
+            "classifier_chunk_overlap_seconds": 600,
+        },
+        {
+            "classifier_max_chunk_seconds": 600,
+            "classifier_chunk_overlap_seconds": 900,
+        },
+    ],
+)
+def test_pydantic_config_rejects_invalid_classifier_settings(
+    overrides: dict[str, Any],
+) -> None:
+    base = create_standard_test_config().model_dump()
+    base.update(overrides)
+    with pytest.raises(ValidationError):
+        Config(**base)
+
+
+def test_env_overlay_rejects_overlap_ge_max_chunk(monkeypatch: Any) -> None:
+    cfg = create_standard_test_config()
+    cfg.classifier_max_chunk_seconds = 7200
+    cfg.classifier_chunk_overlap_seconds = 900
+
+    # Env sets overlap >= env max
+    monkeypatch.setenv("CLASSIFIER_MAX_CHUNK_SECONDS", "600")
+    monkeypatch.setenv("CLASSIFIER_CHUNK_OVERLAP_SECONDS", "600")
+    with pytest.raises(ValueError, match="classifier_chunk_overlap_seconds"):
+        _apply_top_level_env_overrides(cfg)
+    assert cfg.classifier_max_chunk_seconds == 7200
+    assert cfg.classifier_chunk_overlap_seconds == 900
+
+    # Env lowers max below DB overlap
+    monkeypatch.delenv("CLASSIFIER_CHUNK_OVERLAP_SECONDS", raising=False)
+    monkeypatch.setenv("CLASSIFIER_MAX_CHUNK_SECONDS", "900")
+    with pytest.raises(ValueError, match="classifier_chunk_overlap_seconds"):
+        _apply_top_level_env_overrides(cfg)
+    assert cfg.classifier_max_chunk_seconds == 7200
+    assert cfg.classifier_chunk_overlap_seconds == 900
+
+
+@pytest.mark.parametrize(
+    "bad_llm",
+    [
+        {"llm_model": "should-not-save", "classifier_max_chunk_seconds": 0},
+        {"llm_model": "should-not-save", "classifier_max_chunk_seconds": -30},
+        {"llm_model": "should-not-save", "classifier_chunk_overlap_seconds": -5},
+        {"llm_model": "should-not-save", "classifier_chunk_overlap_seconds": None},
+        {"llm_model": "should-not-save", "classifier_output_format": "xml"},
+        {
+            "llm_model": "should-not-save",
+            "classifier_max_chunk_seconds": 600,
+            "classifier_chunk_overlap_seconds": 600,
+        },
+        {
+            "llm_model": "should-not-save",
+            "classifier_max_chunk_seconds": 600,
+            "classifier_chunk_overlap_seconds": 900,
+        },
+    ],
+)
+def test_put_config_rejects_invalid_classifier_settings_before_write(
+    app: Any, bad_llm: dict[str, Any]
+) -> None:
+    if "config" not in app.blueprints:
+        app.register_blueprint(config_bp)
+    with app.app_context():
+        app.config["PODLY_APP_ROLE"] = "writer"
+        ensure_defaults()
+        before = read_combined()
+
+        with (
+            patch("app.routes.config_routes.require_admin", return_value=(None, None)),
+            patch("app.routes.config_routes.writer_client.action") as mock_action,
+        ):
+            client = app.test_client()
+            resp = client.put("/api/config", json={"llm": bad_llm})
+
+        assert resp.status_code == 400
+        mock_action.assert_not_called()
+        assert read_combined() == before
+        # DB remains valid so startup hydration cannot be broken.
+        to_pydantic_config()
+
+
+def test_put_config_rejects_partial_overlap_ge_stored_or_env_max(
+    app: Any, monkeypatch: Any
+) -> None:
+    if "config" not in app.blueprints:
+        app.register_blueprint(config_bp)
+    with app.app_context():
+        app.config["PODLY_APP_ROLE"] = "writer"
+        ensure_defaults()
+        update_combined(
+            {
+                "llm": {
+                    "classifier_max_chunk_seconds": 7200,
+                    "classifier_chunk_overlap_seconds": 900,
+                }
+            }
+        )
+
+        with (
+            patch("app.routes.config_routes.require_admin", return_value=(None, None)),
+            patch("app.routes.config_routes.writer_client.action") as mock_action,
+        ):
+            client = app.test_client()
+            # Lowering max to stored overlap 900 fails before write.
+            resp1 = client.put(
+                "/api/config",
+                json={"llm": {"classifier_max_chunk_seconds": 900}},
+            )
+            assert resp1.status_code == 400
+
+            # Raising overlap to stored max 7200 fails before write.
+            resp2 = client.put(
+                "/api/config",
+                json={"llm": {"classifier_chunk_overlap_seconds": 7200}},
+            )
+            assert resp2.status_code == 400
+
+            # Env override max=1200 + UI overlap=1200 fails before write.
+            monkeypatch.setenv("CLASSIFIER_MAX_CHUNK_SECONDS", "1200")
+            resp3 = client.put(
+                "/api/config",
+                json={"llm": {"classifier_chunk_overlap_seconds": 1200}},
+            )
+            assert resp3.status_code == 400
+
+            mock_action.assert_not_called()
+
+        after = read_combined()
+        assert after["llm"]["classifier_max_chunk_seconds"] == 7200
+        assert after["llm"]["classifier_chunk_overlap_seconds"] == 900
