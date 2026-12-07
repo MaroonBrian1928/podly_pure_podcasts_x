@@ -40,7 +40,6 @@ from podcast_processor.chapter_fallback import (
 )
 from podcast_processor.chapter_filter import parse_filter_strings
 from podcast_processor.chapter_writer import (
-    ChapterWriteError,
     fill_chapter_gaps,
     recalculate_chapter_times,
     write_adjusted_chapters,
@@ -834,51 +833,56 @@ class PodcastProcessor:
             staging.unlink(missing_ok=True)
             raise
 
-    def _write_chapters_or_discard(
+    def _embed_llm_path_chapters(
         self,
         *,
         post: Post,
         processed_audio_path: str,
-        chapters_to_keep: list[Any],
-        removed_segments: list[tuple[float, float]],
-    ) -> None:
-        """Embed chapters into an already-finalized output, or discard it.
+        chapters_for_output: list[Any],
+        chapter_source: str | None,
+        removed_segments_sec: list[tuple[float, float]],
+    ) -> dict[str, Any]:
+        """Embed chapters on the LLM path without discarding the ad-cut audio.
 
-        The LLM ad-removal path persists ``processed_audio_path`` inside
-        ``AudioProcessor.process_audio`` before chapters are written. If
-        embedding fails we delete that output and clear the DB reference so
-        the job fails loudly and the next run reprocesses, rather than leaving
-        a chapter-less file that a retry would treat as done.
+        Returns extra keyword arguments for ``_finalize_processing``:
+        ``chapter_data`` (populated when embedding succeeds) and optionally
+        ``warning_message`` when embedding fails so the job records it visibly.
         """
+        if not chapters_for_output:
+            return {"chapter_data": None}
         try:
             write_adjusted_chapters(
                 audio_path=processed_audio_path,
-                chapters_to_keep=chapters_to_keep,
-                removed_segments=removed_segments,
+                chapters_to_keep=chapters_for_output,
+                removed_segments=removed_segments_sec,
             )
-        except ChapterWriteError:
+        except Exception as exc:
             self.logger.error(
-                "Chapter embedding failed for %s; discarding output so the "
-                "episode reprocesses cleanly",
+                "Chapter embedding failed for %s (post %s); keeping ad-cut "
+                "audio without embedded chapters: %s",
                 processed_audio_path,
+                post.id,
+                exc,
+                exc_info=True,
             )
-            if os.path.isfile(processed_audio_path):
-                try:
-                    os.remove(processed_audio_path)
-                except OSError as exc:  # best-effort cleanup
-                    self.logger.warning(
-                        "Failed to remove %s: %s", processed_audio_path, exc
-                    )
-            result = writer_client.update(
-                "Post", post.id, {"processed_audio_path": None}, wait=True
+            return {
+                "chapter_data": None,
+                "warning_message": f"Chapter embedding failed: {exc}",
+            }
+
+        adjusted_chapters = recalculate_chapter_times(
+            chapters_for_output, removed_segments_sec
+        )
+        return {
+            "chapter_data": json.dumps(
+                {
+                    "chapter_source": chapter_source,
+                    "chapters_for_output": _serialize_chapters_for_output(
+                        adjusted_chapters, processed_audio_path
+                    ),
+                }
             )
-            if not result or not result.success:
-                self.logger.warning(
-                    "Failed to clear processed_audio_path for post %s", post.id
-                )
-            else:
-                post.processed_audio_path = None
-            raise
+        }
 
     def _resolve_llm_chapter_fallback_tagging_enabled(
         self,
@@ -1017,9 +1021,8 @@ class PodcastProcessor:
             return ProfanityBleepResult(source_audio_path, [])
 
         temp_dir = str(Path(processed_audio_path).parent)
-        temp_suffix = Path(processed_audio_path).suffix or ".mp3"
         with tempfile.NamedTemporaryFile(
-            suffix=temp_suffix,
+            suffix=".mp3",
             prefix="bleeped_source_",
             delete=False,
             dir=temp_dir,
@@ -1593,31 +1596,18 @@ class PodcastProcessor:
                     chapter_source,
                 )
 
-        chapter_data_json: str | None = None
-        if chapters_for_output:
-            self._write_chapters_or_discard(
-                post=post,
-                processed_audio_path=processed_audio_path,
-                chapters_to_keep=chapters_for_output,
-                removed_segments=removed_segments_sec,
-            )
-            adjusted_chapters = recalculate_chapter_times(
-                chapters_for_output, removed_segments_sec
-            )
-            chapter_data_json = json.dumps(
-                {
-                    "chapter_source": chapter_source,
-                    "chapters_for_output": _serialize_chapters_for_output(
-                        adjusted_chapters, processed_audio_path
-                    ),
-                }
-            )
+        chapter_finalize_kwargs = self._embed_llm_path_chapters(
+            post=post,
+            processed_audio_path=processed_audio_path,
+            chapters_for_output=chapters_for_output,
+            chapter_source=chapter_source,
+            removed_segments_sec=removed_segments_sec,
+        )
 
         self._finalize_processing(
             post,
             job,
             processed_audio_path,
-            chapter_data=chapter_data_json,
             bleep_windows=bleep_windows,
             removed_ad_windows=[
                 [round(start, 3), round(end, 3)] for start, end in removed_segments_sec
@@ -1625,6 +1615,7 @@ class PodcastProcessor:
             original_duration_seconds=round(
                 audio_result.source_duration_ms / 1000.0, 3
             ),
+            **chapter_finalize_kwargs,
         )
 
     def _get_llm_classification_model_call_counts(self, post_id: int) -> Any | None:
@@ -2261,6 +2252,7 @@ class PodcastProcessor:
         bleep_windows: list[dict[str, float]] | None = None,
         removed_ad_windows: list[list[float]] | None = None,
         original_duration_seconds: float | None = None,
+        warning_message: str | None = None,
     ) -> None:
         """
         Finalize processing: update database and mark job complete.
@@ -2312,9 +2304,19 @@ class PodcastProcessor:
             raise RuntimeError(getattr(result, "error", "Failed to update post"))
 
         # Mark job complete
-        self.status_manager.update_job_status(
-            job, "completed", job.total_steps or 4, "Processing complete", 100.0
-        )
+        if warning_message:
+            self.status_manager.update_job_status(
+                job,
+                "completed",
+                job.total_steps or 4,
+                "Processing complete (chapter embedding failed)",
+                100.0,
+                error_message=warning_message,
+            )
+        else:
+            self.status_manager.update_job_status(
+                job, "completed", job.total_steps or 4, "Processing complete", 100.0
+            )
 
     def _raise_if_cancelled(
         self,

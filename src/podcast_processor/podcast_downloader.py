@@ -11,10 +11,6 @@ import requests
 import validators
 from flask import abort
 
-from podcast_processor.audio_format import (
-    detect_audio_container,
-    extension_for_container,
-)
 from shared.interfaces import Post
 from shared.processing_paths import get_in_root
 
@@ -55,7 +51,7 @@ class PodcastDownloader:
         try:
             if os.path.isfile(download_path) and os.path.getsize(download_path) > 0:
                 self.logger.info("Episode already downloaded.")
-                return self._correct_extension(download_path)
+                return download_path
             self.logger.info("File is zero bytes, re-downloading.")  # else
 
         except FileNotFoundError:
@@ -88,37 +84,7 @@ class PodcastDownloader:
                 )
                 return None
 
-        return self._correct_extension(download_path)
-
-    def _correct_extension(self, download_path: str) -> str:
-        """Rename the download to match its real container when they disagree.
-
-        Podcast hosts (e.g. Patreon) commonly serve MP4/AAC audio under a
-        ``.mp3`` URL. Storing it with the true extension keeps downstream steps
-        — chapter embedding, audio cutting, and client playback — from being
-        misled by the filename.
-        """
-        extension = extension_for_container(detect_audio_container(download_path))
-        if extension is None:
-            return download_path
-        current = Path(download_path)
-        if current.suffix.lower() == extension:
-            return download_path
-        corrected = current.with_suffix(extension)
-        try:
-            os.replace(current, corrected)
-        except OSError as exc:
-            self.logger.warning(
-                "Could not rename %s to %s: %s", current, corrected, exc
-            )
-            return download_path
-        self.logger.info(
-            "Corrected download extension: %s served as %s -> %s",
-            current.name,
-            current.suffix or "(none)",
-            corrected.name,
-        )
-        return str(corrected)
+        return download_path
 
     def get_and_make_download_path(self, post_title: str) -> Path:
         """

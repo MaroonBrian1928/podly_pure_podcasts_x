@@ -75,7 +75,6 @@
     "src/podcast_processor/podcast_processor.py::process::update:Post#0",
     "src/podcast_processor/podcast_processor.py::_run_ina_analysis::update:ModelCall#0",
     "src/podcast_processor/podcast_processor.py::_finalize_processing::update:Post#0",
-    "src/podcast_processor/podcast_processor.py::_write_chapters_or_discard::update:Post#0",
     "src/podcast_processor/podcast_processor.py::_simulate_developer_processing::update:Post#0",
     "src/podcast_processor/podcast_processor.py::_handle_download_step::update:Post#0",
     "src/podcast_processor/podcast_processor.py::_handle_download_step::update:Post#1",

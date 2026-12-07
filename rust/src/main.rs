@@ -5206,18 +5206,6 @@ fn chunk_extension_for_codec(codec: Option<&str>) -> &'static str {
     }
 }
 
-fn audio_encoder_for_path(output: &Path) -> &'static str {
-    if output
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"))
-    {
-        "aac"
-    } else {
-        "libmp3lame"
-    }
-}
-
 fn cut_audio(args: AudioCutArgs) -> Result<OkResponse> {
     let duration_ms = probe_audio_path(&args.input)?.duration_ms;
     let windows = read_windows_ms(&args.windows_json)?;
@@ -5613,7 +5601,7 @@ fn cut_audio_simple(
         .arg("-i")
         .arg(concat_list_path)
         .arg("-codec:a")
-        .arg(audio_encoder_for_path(output));
+        .arg("libmp3lame");
     add_encoding_args(&mut command, encoding);
     command.arg(output);
     run_command(command, "ffmpeg concat")
@@ -5688,7 +5676,7 @@ fn run_filtered_output(
         .arg("-map")
         .arg("[out]")
         .arg("-codec:a")
-        .arg(audio_encoder_for_path(output));
+        .arg("libmp3lame");
     add_encoding_args(&mut command, encoding);
     command.arg(output);
     run_command(command, "ffmpeg filter")
@@ -6642,12 +6630,6 @@ fn write_chapters(args: ChaptersWriteArgs) -> Result<OkResponse> {
     }
     chapters.sort_by_key(|chapter| chapter.start_time_ms);
     let container = chapter_audio_container(&args.audio)?;
-    if container != "mp3" && container != "mp4" {
-        return Err(anyhow!(
-            "unsupported audio container: {}",
-            args.audio.display()
-        ));
-    }
 
     // Clamp chapter end_times to the real audio duration. Some readers
     // (notably Pocket Casts) silently drop chapters whose end_time exceeds
@@ -6862,6 +6844,8 @@ fn write_mp4_chapters(audio: &Path, chapters: &[ChapterPayload]) -> Result<OkRes
             "1",
             "-c",
             "copy",
+            "-movflags",
+            "+faststart",
             "-f",
             "mp4",
         ])
@@ -6874,6 +6858,11 @@ fn write_mp4_chapters(audio: &Path, chapters: &[ChapterPayload]) -> Result<OkRes
             String::from_utf8_lossy(&result.stderr)
         ));
     }
+    let original_permissions = fs::metadata(audio)
+        .with_context(|| format!("failed to stat {}", audio.display()))?
+        .permissions();
+    fs::set_permissions(output.path(), original_permissions)
+        .context("failed to preserve file permissions after MP4 remux")?;
     output
         .persist(audio)
         .map_err(|err| err.error)
@@ -7537,20 +7526,9 @@ fn push_item(
     let description = build_description(post);
     push_cdata_element(xml, "content:encoded", &description);
     push_cdata_element(xml, "description", &description);
-    let enclosure_type = if post.processed_audio_path.as_deref().is_some_and(|path| {
-        Path::new(path)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"))
-    }) {
-        "audio/mp4"
-    } else {
-        "audio/mpeg"
-    };
     xml.push_str(&format!(
-        "<enclosure url=\"{}\" type=\"{}\" length=\"{}\"></enclosure>",
+        "<enclosure url=\"{}\" type=\"audio/mpeg\" length=\"{}\"></enclosure>",
         xml_escape(&audio_url),
-        enclosure_type,
         enclosure_len(post)
     ));
     if !render_chapters(post.chapter_data.as_deref()).is_empty() {
@@ -8424,11 +8402,7 @@ mod tests {
         let audio = dir.path().join("audio.mp3");
         let chapters_json = dir.path().join("chapters.json");
         let removed_json = dir.path().join("removed.json");
-        fs::write(
-            &audio,
-            include_bytes!("../../src/tests/data/count_0_99.mp3"),
-        )
-        .unwrap();
+        fs::write(&audio, b"not-real-audio-but-id3-can-write-tags").unwrap();
         fs::write(
             &chapters_json,
             r#"[
@@ -8468,11 +8442,7 @@ mod tests {
         let audio = dir.path().join("audio.mp3");
         let chapters_json = dir.path().join("chapters.json");
         let removed_json = dir.path().join("removed.json");
-        fs::write(
-            &audio,
-            include_bytes!("../../src/tests/data/count_0_99.mp3"),
-        )
-        .unwrap();
+        fs::write(&audio, b"not-real-audio-but-id3-can-write-tags").unwrap();
         fs::write(
             &chapters_json,
             r#"[
@@ -8499,6 +8469,31 @@ mod tests {
         assert_eq!(response.chapters[1].title, "Sponsor");
     }
 
+    fn mp4_top_level_box_offsets(bytes: &[u8]) -> HashMap<[u8; 4], usize> {
+        let mut offsets = HashMap::new();
+        let mut cursor = 0usize;
+        while cursor + 8 <= bytes.len() {
+            let size32 = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = bytes[cursor + 4..cursor + 8].try_into().unwrap();
+            offsets.entry(kind).or_insert(cursor);
+            let box_size = if size32 == 1 {
+                if cursor + 16 > bytes.len() {
+                    break;
+                }
+                u64::from_be_bytes(bytes[cursor + 8..cursor + 16].try_into().unwrap()) as usize
+            } else if size32 == 0 {
+                bytes.len() - cursor
+            } else {
+                size32
+            };
+            if box_size < 8 || cursor + box_size > bytes.len() {
+                break;
+            }
+            cursor += box_size;
+        }
+        offsets
+    }
+
     #[test]
     fn chapters_round_trip_mp4_with_mp3_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -8510,6 +8505,11 @@ mod tests {
             include_bytes!("../../src/tests/data/count_0_99_aac.mp3"),
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&audio, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let duration_ms = probe_audio_path(&audio).unwrap().duration_ms;
         fs::write(
             &chapters_json,
@@ -8526,6 +8526,17 @@ mod tests {
             removed_windows_json: removed_json,
         })
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&audio).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
+        let boxes = mp4_top_level_box_offsets(&fs::read(&audio).unwrap());
+        let moov = boxes.get(b"moov").expect("missing moov box");
+        let mdat = boxes.get(b"mdat").expect("missing mdat box");
+        assert!(moov < mdat, "expected moov ({moov}) before mdat ({mdat})");
+
         let result = read_chapters(ChaptersReadArgs { audio }).unwrap();
         assert_eq!(result.chapters.len(), 2);
         assert_eq!(result.chapters[0].title, "Intro");
@@ -8535,24 +8546,40 @@ mod tests {
     }
 
     #[test]
-    fn chapters_write_rejects_unknown_container() {
+    fn chapters_write_unknown_falls_back_to_id3_for_padded_mp3() {
         let dir = tempfile::tempdir().unwrap();
-        let audio = dir.path().join("unknown.mp3");
+        let audio = dir.path().join("padded.mp3");
         let chapters_json = dir.path().join("chapters.json");
         let removed_json = dir.path().join("removed.json");
-        fs::write(&audio, b"not audio").unwrap();
+        let original = include_bytes!("../../src/tests/data/count_0_99.mp3");
+        let body = if original.len() >= 10 && &original[..3] == b"ID3" {
+            let size = ((original[6] as usize & 0x7f) << 21)
+                | ((original[7] as usize & 0x7f) << 14)
+                | ((original[8] as usize & 0x7f) << 7)
+                | (original[9] as usize & 0x7f);
+            &original[10 + size..]
+        } else {
+            original.as_slice()
+        };
+        let mut padded = vec![0u8; 512];
+        padded.extend_from_slice(body);
+        fs::write(&audio, &padded).unwrap();
+        assert_eq!(chapter_audio_container(&audio).unwrap(), "unknown");
         fs::write(
             &chapters_json,
             r#"[{"title":"Intro","start_time_ms":0,"end_time_ms":1000}]"#,
         )
         .unwrap();
         fs::write(&removed_json, "[]").unwrap();
-        assert!(write_chapters(ChaptersWriteArgs {
-            audio,
+        write_chapters(ChaptersWriteArgs {
+            audio: audio.clone(),
             chapters_json,
             removed_windows_json: removed_json,
         })
-        .is_err());
+        .unwrap();
+        let result = read_chapters(ChaptersReadArgs { audio }).unwrap();
+        assert_eq!(result.chapters.len(), 1);
+        assert_eq!(result.chapters[0].title, "Intro");
     }
 
     #[test]
@@ -8561,78 +8588,6 @@ mod tests {
         let missing = dir.path().join("does-not-exist.mp3");
         let result = read_chapters(ChaptersReadArgs { audio: missing }).unwrap();
         assert!(result.chapters.is_empty());
-    }
-
-    #[test]
-    fn cut_audio_keeps_m4a_container() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("source.mp3");
-        let output = dir.path().join("cut.m4a");
-        let windows_json = dir.path().join("windows.json");
-        fs::write(
-            &input,
-            include_bytes!("../../src/tests/data/count_0_99_aac.mp3"),
-        )
-        .unwrap();
-        fs::write(&windows_json, "[[1000, 99000]]").unwrap();
-        cut_audio(AudioCutArgs {
-            input,
-            output: output.clone(),
-            windows_json,
-            mode: CutMode::Exact,
-            fade_ms: 0,
-            encoding: Encoding::Cbr,
-            cbr_bitrate_bps: Some(128000),
-            vbr_quality: None,
-        })
-        .unwrap();
-        assert_eq!(chapter_audio_container(&output).unwrap(), "mp4");
-    }
-
-    #[test]
-    fn bleep_audio_keeps_m4a_container() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("source.mp3");
-        let output = dir.path().join("bleeped.m4a");
-        let windows_json = dir.path().join("windows.json");
-        fs::write(
-            &input,
-            include_bytes!("../../src/tests/data/count_0_99_aac.mp3"),
-        )
-        .unwrap();
-        fs::write(&windows_json, "[[1000, 1500]]").unwrap();
-        bleep_audio(AudioBleepArgs {
-            input,
-            output: output.clone(),
-            windows_json,
-            beep_frequency_hz: 1000,
-            beep_volume: 0.65,
-            duck_volume: 0.0,
-            fade_ms: 5,
-            encoding: Encoding::Cbr,
-            cbr_bitrate_bps: Some(128000),
-            vbr_quality: None,
-        })
-        .unwrap();
-        assert_eq!(chapter_audio_container(&output).unwrap(), "mp4");
-    }
-
-    #[test]
-    fn rss_enclosure_uses_audio_mp4_for_m4a_processed_audio() {
-        let post = PostRow {
-            feed_title: Some("Feed".to_string()),
-            title: "Episode".to_string(),
-            guid: "guid-m4a".to_string(),
-            processed_audio_path: Some("/srv/Feed/Episode.m4a".to_string()),
-            description: None,
-            release_date: None,
-            duration: None,
-            image_url: None,
-            chapter_data: None,
-        };
-        let mut xml = String::new();
-        push_item(&mut xml, &post, "https://example.com", None, None, false);
-        assert!(xml.contains("type=\"audio/mp4\""));
     }
 
     #[test]

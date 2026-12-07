@@ -8,6 +8,7 @@ trusting the extension, since podcast hosts often serve MP4/AAC audio under a
 
 import json
 import logging
+import math
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -125,6 +126,14 @@ def read_chapters(audio_path: str) -> list[Chapter]:
     return chapters
 
 
+def _round_seconds_to_ms(seconds: float) -> int:
+    """Round seconds to milliseconds half-away-from-zero, matching Rust's f64::round."""
+    ms = seconds * 1000.0
+    if ms < 0:
+        return 0
+    return math.floor(ms + 0.5)
+
+
 def _read_chapters_mp4(audio_path: str) -> list[Chapter]:
     """Read chapters from an MP4/M4A file using ffprobe."""
     try:
@@ -157,8 +166,8 @@ def _read_chapters_mp4(audio_path: str) -> list[Chapter]:
         if not isinstance(entry, dict):
             continue
         try:
-            start_ms = round(float(entry["start_time"]) * 1000)
-            end_ms = round(float(entry["end_time"]) * 1000)
+            start_ms = _round_seconds_to_ms(float(entry["start_time"]))
+            end_ms = _round_seconds_to_ms(float(entry["end_time"]))
         except KeyError, ValueError, TypeError:
             continue
         element_id = f"chp{index}"

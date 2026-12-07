@@ -9,6 +9,7 @@ routinely serve MP4/AAC audio under a ``.mp3`` name.
 
 import logging
 import os
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -233,19 +234,13 @@ def write_chapters(
     # Sort chapters by start time to ensure correct order
     sorted_chapters = sorted(chapters, key=lambda c: c.start_time_ms)
 
-    container = detect_audio_container(audio_path)
-    if container == "mp4":
+    if detect_audio_container(audio_path) == "mp4":
         audio_duration_ms = get_audio_duration_ms(audio_path) or 0
         prepared = _clamp_and_fill_chapters(sorted_chapters, audio_duration_ms)
         if not prepared:
             return
         _write_chapters_mp4(audio_path, prepared)
         return
-    if container != "mp3":
-        raise ChapterWriteError(
-            f"Cannot write chapters to {audio_path}: unsupported audio "
-            f"container '{container}'"
-        )
 
     try:
         audio = MP3(audio_path)
@@ -376,6 +371,8 @@ def _write_chapters_mp4(audio_path: str, chapters: list[Chapter]) -> None:
                 "1",
                 "-c",
                 "copy",
+                "-movflags",
+                "+faststart",
                 "-f",
                 "mp4",
                 output_path,
@@ -388,6 +385,8 @@ def _write_chapters_mp4(audio_path: str, chapters: list[Chapter]) -> None:
             raise ChapterWriteError(
                 f"ffmpeg failed to embed chapters in {audio_path}: {result.stderr.strip()}"
             )
+        original_mode = stat.S_IMODE(os.stat(audio_path).st_mode)
+        os.chmod(output_path, original_mode)
         os.replace(output_path, audio_path)
         logger.info("Wrote %d chapters to %s", len(chapters), audio_path)
     except OSError as exc:

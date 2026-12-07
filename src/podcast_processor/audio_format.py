@@ -14,11 +14,6 @@ logger = logging.getLogger("global_logger")
 
 AudioContainer = Literal["mp3", "mp4", "unknown"]
 
-_CONTAINER_EXTENSIONS: dict[AudioContainer, str] = {
-    "mp3": ".mp3",
-    "mp4": ".m4a",
-}
-
 
 def detect_audio_container(path: str) -> AudioContainer:
     """Return the real container of ``path`` by inspecting its magic bytes.
@@ -41,8 +36,3 @@ def detect_audio_container(path: str) -> AudioContainer:
     ):
         return "mp3"
     return "unknown"
-
-
-def extension_for_container(container: AudioContainer) -> str | None:
-    """Return the canonical extension for a container, or ``None`` if unknown."""
-    return _CONTAINER_EXTENSIONS.get(container)

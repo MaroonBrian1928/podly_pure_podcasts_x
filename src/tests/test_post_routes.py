@@ -191,39 +191,6 @@ def test_audio_endpoint_supports_range_requests(app, tmp_path):
     assert "attachment" not in response.headers.get("Content-Disposition", "").lower()
 
 
-def test_m4a_download_uses_mp4_content_type_and_extension(app, tmp_path):
-    app.testing = True
-    app.register_blueprint(post_bp)
-    with app.app_context():
-        feed = Feed(title="M4A Feed", rss_url="https://example.com/m4a.xml")
-        db.session.add(feed)
-        db.session.commit()
-        audio = tmp_path / "episode.m4a"
-        audio.write_bytes(b"sample")
-        post = Post(
-            feed_id=feed.id,
-            guid="m4a-guid",
-            download_url="https://example.com/episode.mp3",
-            title="M4A Episode",
-            processed_audio_path=str(audio),
-            whitelisted=True,
-        )
-        db.session.add(post)
-        db.session.commit()
-
-    with mock.patch("app.routes.post_utils.writer_client"):
-        download_response = app.test_client().get("/api/posts/m4a-guid/download")
-        stream_response = app.test_client().get("/api/posts/m4a-guid/audio")
-        legacy_response = app.test_client().get("/post/m4a-guid.mp3")
-    assert download_response.status_code == 200
-    assert download_response.mimetype == "audio/mp4"
-    assert "M4A Episode.m4a" in download_response.headers["Content-Disposition"]
-    assert stream_response.status_code == 200
-    assert stream_response.mimetype == "audio/mp4"
-    assert legacy_response.status_code == 200
-    assert legacy_response.mimetype == "audio/mp4"
-
-
 def test_audio_endpoint_increments_counter_for_initial_requests(app, tmp_path):
     app.testing = True
     app.register_blueprint(post_bp)

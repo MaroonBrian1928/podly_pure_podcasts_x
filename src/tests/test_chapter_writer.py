@@ -8,7 +8,42 @@ from podcast_processor.chapter_writer import (
 )
 
 
+def _mp4_top_level_box_offsets(data: bytes) -> dict[bytes, int]:
+    offsets: dict[bytes, int] = {}
+    cursor = 0
+    while cursor + 8 <= len(data):
+        size32 = int.from_bytes(data[cursor : cursor + 4], "big")
+        kind = data[cursor + 4 : cursor + 8]
+        offsets.setdefault(kind, cursor)
+        if size32 == 1:
+            if cursor + 16 > len(data):
+                break
+            box_size = int.from_bytes(data[cursor + 8 : cursor + 16], "big")
+        elif size32 == 0:
+            box_size = len(data) - cursor
+        else:
+            box_size = size32
+        if box_size < 8 or cursor + box_size > len(data):
+            break
+        cursor += box_size
+    return offsets
+
+
+def _strip_id3v2_header(data: bytes) -> bytes:
+    if len(data) >= 10 and data[:3] == b"ID3":
+        size = (
+            ((data[6] & 0x7F) << 21)
+            | ((data[7] & 0x7F) << 14)
+            | ((data[8] & 0x7F) << 7)
+            | (data[9] & 0x7F)
+        )
+        return data[10 + size :]
+    return data
+
+
 def test_m4a_named_mp3_chapter_round_trip(tmp_path, monkeypatch) -> None:
+    import os
+    import stat
     from pathlib import Path
     from shutil import copyfile
 
@@ -20,6 +55,7 @@ def test_m4a_named_mp3_chapter_round_trip(tmp_path, monkeypatch) -> None:
     )
     audio = tmp_path / "episode.mp3"
     copyfile(Path(__file__).parent / "data" / "count_0_99_aac.mp3", audio)
+    os.chmod(audio, 0o644)
     duration_ms = get_audio_duration_ms(str(audio))
     assert duration_ms is not None and duration_ms > 5_000
 
@@ -30,6 +66,11 @@ def test_m4a_named_mp3_chapter_round_trip(tmp_path, monkeypatch) -> None:
             Chapter("main", "Main", 5_000, 10_000),
         ],
     )
+    assert stat.S_IMODE(audio.stat().st_mode) == 0o644
+    boxes = _mp4_top_level_box_offsets(audio.read_bytes())
+    assert b"moov" in boxes and b"mdat" in boxes
+    assert boxes[b"moov"] < boxes[b"mdat"]
+
     chapters = read_chapters(str(audio))
     assert [chapter.title for chapter in chapters] == ["Intro", "Main"]
     # MP4 chapters are gap-filled just like MP3 chapters.
@@ -38,6 +79,8 @@ def test_m4a_named_mp3_chapter_round_trip(tmp_path, monkeypatch) -> None:
 
 
 def test_m4a_named_mp3_round_trip_via_rust_sidecar(tmp_path) -> None:
+    import os
+    import stat
     from pathlib import Path
     from shutil import copyfile
 
@@ -54,6 +97,7 @@ def test_m4a_named_mp3_round_trip_via_rust_sidecar(tmp_path) -> None:
 
     audio = tmp_path / "episode.mp3"
     copyfile(Path(__file__).parent / "data" / "count_0_99_aac.mp3", audio)
+    os.chmod(audio, 0o644)
     wrote = try_write_chapters(
         audio_path=audio,
         chapters=[
@@ -63,6 +107,10 @@ def test_m4a_named_mp3_round_trip_via_rust_sidecar(tmp_path) -> None:
         removed_windows=[],
     )
     assert wrote is True
+    assert stat.S_IMODE(audio.stat().st_mode) == 0o644
+    boxes = _mp4_top_level_box_offsets(audio.read_bytes())
+    assert b"moov" in boxes and b"mdat" in boxes
+    assert boxes[b"moov"] < boxes[b"mdat"]
 
     read_back = try_read_chapters(audio)
     assert read_back is not None
@@ -70,7 +118,57 @@ def test_m4a_named_mp3_round_trip_via_rust_sidecar(tmp_path) -> None:
     assert read_back[0]["start_time_ms"] == 0
 
 
-def test_unknown_audio_rejects_chapter_write(tmp_path) -> None:
+def test_padded_mp3_with_leading_zeros_falls_back_to_mp3_writer(
+    tmp_path, monkeypatch
+) -> None:
+    from pathlib import Path
+
+    from podcast_processor.audio_format import detect_audio_container
+    from podcast_processor.chapter_reader import read_chapters
+
+    monkeypatch.setattr(
+        "podcast_processor.chapter_reader.try_read_chapters", lambda _path: None
+    )
+    raw = _strip_id3v2_header(
+        (Path(__file__).parent / "data" / "count_0_99.mp3").read_bytes()
+    )
+    assert raw[:1] == b"\xff" and (raw[1] & 0xE0) == 0xE0
+
+    audio = tmp_path / "padded.mp3"
+    audio.write_bytes(b"\x00" * 512 + raw)
+    assert detect_audio_container(str(audio)) == "unknown"
+
+    write_chapters(str(audio), [Chapter("intro", "Intro", 0, 1_000)])
+    chapters = read_chapters(str(audio))
+    assert [chapter.title for chapter in chapters] == ["Intro"]
+
+
+def test_mp4_chapter_reader_rounds_half_away_from_zero(monkeypatch) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from podcast_processor.chapter_reader import _read_chapters_mp4
+
+    payload = {
+        "chapters": [
+            {
+                "start_time": "0.0005",
+                "end_time": "0.0025",
+                "tags": {"title": "HalfUp"},
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        "podcast_processor.chapter_reader.subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout=json.dumps(payload)),
+    )
+    chapters = _read_chapters_mp4("/tmp/fake.mp3")
+    assert len(chapters) == 1
+    assert chapters[0].start_time_ms == 1
+    assert chapters[0].end_time_ms == 3
+
+
+def test_invalid_non_audio_raises_chapter_write_error(tmp_path) -> None:
     import pytest
 
     audio = tmp_path / "unknown.mp3"
