@@ -211,6 +211,100 @@ def test_transcribe_new(
         assert ModelCall.query.filter_by(post_id=post.id).first().status == "success"
 
 
+def test_transcribe_reuses_failed_call_with_completed_sequence_range(
+    test_config: Config, test_logger: logging.Logger, app: Flask
+) -> None:
+    with app.app_context():
+        feed = Feed(title="Retry feed", rss_url="https://example.com/retry.xml")
+        post = Post(
+            feed=feed,
+            guid="retry-existing-range",
+            title="Retry episode",
+            download_url="https://example.com/retry.mp3",
+            unprocessed_audio_path="/tmp/retry.mp3",
+        )
+        db.session.add_all([feed, post])
+        db.session.commit()
+        previous = ModelCall(
+            post_id=post.id,
+            model_name="mock_transcriber",
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=1,
+            prompt="Whisper transcription job",
+            status="failed_permanent",
+        )
+        db.session.add(previous)
+        db.session.commit()
+
+        manager = TranscriptionManager(
+            test_logger,
+            test_config,
+            db_session=db.session,
+            transcriber=MockTranscriber(
+                [
+                    Segment(start=0, end=1, text="one"),
+                    Segment(start=1, end=2, text="two"),
+                ]
+            ),
+        )
+        assert len(manager.transcribe(post)) == 2
+        calls = ModelCall.query.filter_by(post_id=post.id).all()
+        assert len(calls) == 1
+        assert calls[0].id == previous.id
+        assert calls[0].status == "success"
+
+
+def test_transcribe_removes_conflicting_call_before_completing(
+    test_config: Config, test_logger: logging.Logger, app: Flask
+) -> None:
+    with app.app_context():
+        feed = Feed(title="Collision feed", rss_url="https://example.com/collision.xml")
+        post = Post(
+            feed=feed,
+            guid="collision-existing-range",
+            title="Collision episode",
+            download_url="https://example.com/collision.mp3",
+            unprocessed_audio_path="/tmp/collision.mp3",
+        )
+        db.session.add_all([feed, post])
+        db.session.commit()
+        completed = ModelCall(
+            post_id=post.id,
+            model_name="mock_transcriber",
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=1,
+            prompt="Whisper transcription job",
+            status="failed_permanent",
+        )
+        placeholder = ModelCall(
+            post_id=post.id,
+            model_name="mock_transcriber",
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=-1,
+            prompt="Whisper transcription job",
+            status="pending",
+        )
+        db.session.add_all([completed, placeholder])
+        db.session.commit()
+
+        manager = TranscriptionManager(
+            test_logger,
+            test_config,
+            db_session=db.session,
+            transcriber=MockTranscriber(
+                [
+                    Segment(start=0, end=1, text="one"),
+                    Segment(start=1, end=2, text="two"),
+                ]
+            ),
+        )
+        assert len(manager.transcribe(post)) == 2
+        calls = ModelCall.query.filter_by(post_id=post.id).all()
+        assert len(calls) == 1
+        assert calls[0].status == "success"
+        assert calls[0].last_segment_sequence_num == 1
+
+
 def test_transcribe_new_writes_transcript_in_chunks(
     test_config: Config,
     test_logger: logging.Logger,
@@ -219,6 +313,7 @@ def test_transcribe_new_writes_transcript_in_chunks(
 ) -> None:
     monkeypatch.setenv("PODLY_WRITER_BATCH_SIZE", "1")
     action_names: list[str] = []
+    action_timeouts: list[tuple[str, int | None]] = []
     original_action = transcription_manager_module.writer_client.action
 
     # Filter out `dequeue_job` because the background job-scheduler thread
@@ -227,10 +322,13 @@ def test_transcribe_new_writes_transcript_in_chunks(
     # the scheduler running, those polls land in `action_names` and break
     # the equality assertion below. We only care about the writes the
     # transcription manager itself emits.
-    def spy_action(action_name: str, params: dict, wait: bool = True):
+    def spy_action(
+        action_name: str, params: dict, wait: bool = True, timeout: int | None = None
+    ):
         if action_name != "dequeue_job":
             action_names.append(action_name)
-        return original_action(action_name, params, wait=wait)
+            action_timeouts.append((action_name, timeout))
+        return original_action(action_name, params, wait=wait, timeout=timeout)
 
     monkeypatch.setattr(
         transcription_manager_module.writer_client, "action", spy_action
@@ -272,6 +370,7 @@ def test_transcribe_new_writes_transcript_in_chunks(
             "insert_transcript_segments",
             "finish_transcription_replace",
         ]
+        assert action_timeouts[-1] == ("finish_transcription_replace", 300)
 
 
 def test_transcribe_handles_error(
@@ -675,7 +774,12 @@ def _persist_with_artifact(
         transcription_manager_module, "get_base_podcast_data_dir", lambda: tmp_path
     )
 
-    def fake_action(action: str, params: dict[str, Any], wait: bool = True) -> Any:
+    def fake_action(
+        action: str,
+        params: dict[str, Any],
+        wait: bool = True,
+        timeout: int | None = None,
+    ) -> Any:
         if action.startswith("finish_"):
             return SimpleNamespace(success=finish_succeeds, error="boom", data={})
         return SimpleNamespace(success=True, error=None, data={"inserted": 1})

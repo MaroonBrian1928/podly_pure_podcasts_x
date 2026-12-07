@@ -12,6 +12,7 @@ from __future__ import annotations
 import queue
 import time
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -101,6 +102,25 @@ def test_default_submit_timeout_uses_default_when_unset(
 def test_default_submit_timeout_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PODLY_WRITER_TIMEOUT_SECONDS", "90")
     assert _default_submit_timeout() == 90
+
+
+def test_action_forwards_timeout_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = WriterClient()
+    submit = Mock(return_value=WriteResult("command", True))
+    monkeypatch.setattr(client, "submit", submit)
+
+    client.action("finish_transcription_replace", {"segment_count": 2}, timeout=300)
+    assert submit.call_args.kwargs == {"wait": True, "timeout": 300}
+    assert submit.call_args.args[0].data["action"] == "finish_transcription_replace"
+
+    client.create("Post", {"guid": "g1"}, timeout=45)
+    assert submit.call_args.kwargs == {"wait": True, "timeout": 45}
+
+    client.update("Post", 1, {"title": "Updated"}, timeout=60)
+    assert submit.call_args.kwargs == {"wait": True, "timeout": 60}
+
+    client.delete("Post", 1, timeout=75)
+    assert submit.call_args.kwargs == {"wait": True, "timeout": 75}
 
 
 def test_submit_stamps_command_before_enqueue() -> None:

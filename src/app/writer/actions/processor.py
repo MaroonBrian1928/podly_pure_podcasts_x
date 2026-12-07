@@ -148,13 +148,25 @@ def upsert_whisper_model_call_action(params: dict[str, Any]) -> dict[str, Any]:
     }
 
     def _query() -> ModelCall | None:
-        return (
+        exact = (
             db.session.query(ModelCall)
             .filter_by(
                 post_id=int(post_id),
                 model_name=str(model_name),
                 first_segment_sequence_num=int(first_seq),
                 last_segment_sequence_num=int(last_seq),
+            )
+            .order_by(ModelCall.timestamp.desc())
+            .first()
+        )
+        if exact is not None or int(last_seq) != -1:
+            return exact
+        return (
+            db.session.query(ModelCall)
+            .filter_by(
+                post_id=int(post_id),
+                model_name=str(model_name),
+                first_segment_sequence_num=int(first_seq),
             )
             .order_by(ModelCall.timestamp.desc())
             .first()
@@ -182,6 +194,15 @@ def upsert_whisper_model_call_action(params: dict[str, Any]) -> dict[str, Any]:
             model_call = _query()
             if model_call is None:
                 raise
+
+    if int(last_seq) == -1:
+        db.session.query(ModelCall).filter(
+            ModelCall.post_id == int(post_id),
+            ModelCall.model_name == str(model_name),
+            ModelCall.first_segment_sequence_num == int(first_seq),
+            ModelCall.id != model_call.id,
+        ).delete(synchronize_session=False)
+        model_call.last_segment_sequence_num = -1
 
     for k, v in reset_fields.items():
         if hasattr(model_call, k):
@@ -342,6 +363,13 @@ def start_transcription_replace_action(params: dict[str, Any]) -> dict[str, Any]
     if model_call_id is not None:
         mc = db.session.get(ModelCall, int(model_call_id))
         if mc is not None:
+            db.session.query(ModelCall).filter(
+                ModelCall.post_id == post_id_i,
+                ModelCall.model_name == mc.model_name,
+                ModelCall.first_segment_sequence_num == 0,
+                ModelCall.last_segment_sequence_num == -1,
+                ModelCall.id != mc.id,
+            ).delete(synchronize_session=False)
             mc.first_segment_sequence_num = 0
             mc.last_segment_sequence_num = -1
             mc.response = None
@@ -449,6 +477,13 @@ def finish_transcription_replace_action(params: dict[str, Any]) -> dict[str, Any
     if model_call_id is not None:
         mc = db.session.get(ModelCall, int(model_call_id))
         if mc is not None:
+            db.session.query(ModelCall).filter(
+                ModelCall.post_id == post_id_i,
+                ModelCall.model_name == mc.model_name,
+                ModelCall.first_segment_sequence_num == 0,
+                ModelCall.last_segment_sequence_num == segment_count - 1,
+                ModelCall.id != mc.id,
+            ).delete(synchronize_session=False)
             mc.first_segment_sequence_num = 0
             mc.last_segment_sequence_num = segment_count - 1
             mc.response = f"{segment_count} segments transcribed."

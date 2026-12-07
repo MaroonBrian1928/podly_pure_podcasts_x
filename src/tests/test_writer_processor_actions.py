@@ -226,3 +226,53 @@ def test_replace_audio_segments_batches_and_returns_count(app, monkeypatch) -> N
 
     assert result == {"post_id": post.id, "segment_count": 2}
     assert AudioSegment.query.filter_by(post_id=post.id).count() == 2
+
+
+def test_transcription_replace_drops_conflicting_duplicate_model_calls(app) -> None:
+    post = _create_post()
+    completed = _create_model_call(post, status="failed_permanent")
+    placeholder = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=-1,
+        model_name="test-whisper",
+        prompt="Whisper transcription job",
+        status="pending",
+    )
+    db.session.add(placeholder)
+    db.session.commit()
+
+    # Starting replacement on the completed call removes the conflicting (0, -1) row.
+    start_transcription_replace_action(
+        {"post_id": post.id, "model_call_id": completed.id}
+    )
+    db.session.commit()
+    assert ModelCall.query.filter_by(post_id=post.id).count() == 1
+
+    # Finishing replacement when another row already holds the target (0, 1) range
+    # removes the conflicting duplicate before updating the active call.
+    conflicting = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=1,
+        model_name="test-whisper",
+        prompt="Whisper transcription job",
+        status="failed_permanent",
+    )
+    db.session.add(conflicting)
+    db.session.commit()
+
+    finish_transcription_replace_action(
+        {
+            "post_id": post.id,
+            "model_call_id": completed.id,
+            "segment_count": 2,
+        }
+    )
+    db.session.commit()
+
+    calls = ModelCall.query.filter_by(post_id=post.id).all()
+    assert len(calls) == 1
+    assert calls[0].id == completed.id
+    assert calls[0].status == "success"
+    assert calls[0].last_segment_sequence_num == 1

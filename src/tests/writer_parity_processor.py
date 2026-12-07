@@ -65,6 +65,14 @@ WRITER_DIFFERENTIAL_CASES = (
         "source": "src/app/writer/actions/processor.py",
     },
     {
+        "case_id": "processor_upsert_whisper_model_call_reuses_completed_range",
+        "operation": "action",
+        "action": "upsert_whisper_model_call",
+        "owner": "upsert_whisper_model_call",
+        "owner_group": "processor",
+        "source": "src/app/writer/actions/processor.py",
+    },
+    {
         "case_id": "processor_replace_transcription_large_precision",
         "operation": "action",
         "action": "replace_transcription",
@@ -386,6 +394,13 @@ def _params_for_case(case_id: str, pair: WriterParityPair) -> dict[str, Any]:
                 "error_message": "Synthetic prior failure",
                 "response": "Synthetic prior response",
             },
+        },
+        "processor_upsert_whisper_model_call_reuses_completed_range": lambda: {
+            "post_id": manifest.post_ids[0],
+            "model_name": "synthetic/parity-model",
+            "first_segment_sequence_num": 0,
+            "last_segment_sequence_num": -1,
+            "prompt": "Whisper transcription job",
         },
         "processor_replace_transcription_large_precision": lambda: {
             "post_id": manifest.post_ids[0],

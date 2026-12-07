@@ -173,7 +173,21 @@ fn upsert_whisper_model_call(
         .unwrap_or(0);
     let error_message = reset.get("error_message").map(sql_scalar).transpose()?;
     let response = reset.get("response").map(sql_scalar).transpose()?;
-    let id = match find_model_call(transaction, &key)? {
+    let existing = find_model_call(transaction, &key)?;
+    let existing = if existing.is_none() && key.last == -1 {
+        transaction
+            .query_row(
+                "SELECT id FROM model_call WHERE post_id=?1 AND model_name=?2
+                 AND first_segment_sequence_num=?3 ORDER BY timestamp DESC LIMIT 1",
+                rusqlite::params![key.post_id, key.model_name, key.first],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?
+    } else {
+        existing
+    };
+    let id = match existing {
         Some(id) => id,
         None => insert_model_call(
             transaction,
@@ -185,6 +199,21 @@ fn upsert_whisper_model_call(
             response,
         )?,
     };
+    if key.last == -1 {
+        transaction
+            .execute(
+                "DELETE FROM model_call WHERE post_id=?1 AND model_name=?2
+                 AND first_segment_sequence_num=?3 AND id<>?4",
+                rusqlite::params![key.post_id, key.model_name, key.first, id],
+            )
+            .map_err(database_error)?;
+        transaction
+            .execute(
+                "UPDATE model_call SET last_segment_sequence_num=-1 WHERE id=?1",
+                [id],
+            )
+            .map_err(database_error)?;
+    }
     for (field, value) in reset {
         if model_call_column(field).is_some() {
             update_model_call_column(transaction, id, field, value)?;
@@ -258,6 +287,15 @@ fn start_transcription_replace_inner(
         .map_err(database_error)?;
     if !model_call_id.is_null() {
         let id = py_int(model_call_id)?;
+        transaction
+            .execute(
+                "DELETE FROM model_call WHERE post_id=?1 AND model_name=(
+                    SELECT model_name FROM model_call WHERE id=?2
+                 ) AND first_segment_sequence_num=0 AND last_segment_sequence_num=-1
+                 AND id<>?2",
+                rusqlite::params![post_id, id],
+            )
+            .map_err(database_error)?;
         transaction
             .execute(
                 "UPDATE model_call SET first_segment_sequence_num=0,
@@ -410,6 +448,15 @@ fn finish_transcription_replace_inner(
         .map_err(database_error)?;
     if !model_call_id.is_null() {
         let id = py_int(model_call_id)?;
+        transaction
+            .execute(
+                "DELETE FROM model_call WHERE post_id=?1 AND model_name=(
+                    SELECT model_name FROM model_call WHERE id=?2
+                 ) AND first_segment_sequence_num=0 AND last_segment_sequence_num=?3
+                 AND id<>?2",
+                rusqlite::params![post_id, id, count - 1],
+            )
+            .map_err(database_error)?;
         transaction
             .execute(
                 "UPDATE model_call SET first_segment_sequence_num=0,
@@ -1226,6 +1273,99 @@ mod tests {
             .unwrap();
         assert_eq!(row, ("retrying".into(), "again".into(), 3, "batch".into()));
         transaction.commit().unwrap();
+    }
+
+    #[test]
+    fn whisper_retry_reuses_call_with_completed_range() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        schema(&connection);
+        let transaction = connection.transaction().unwrap();
+        let params = Map::from_iter([
+            ("post_id".to_owned(), json!(1)),
+            ("model_name".to_owned(), json!("whisper")),
+            ("last_segment_sequence_num".to_owned(), json!(1)),
+        ]);
+        let id = upsert_whisper_model_call(&transaction, &params).unwrap()["model_call_id"]
+            .as_i64()
+            .unwrap();
+        transaction
+            .execute(
+                "UPDATE model_call SET status='failed_permanent' WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+        let retry = Map::from_iter([
+            ("post_id".to_owned(), json!(1)),
+            ("model_name".to_owned(), json!("whisper")),
+        ]);
+        assert_eq!(
+            upsert_whisper_model_call(&transaction, &retry).unwrap()["model_call_id"],
+            json!(id)
+        );
+        let row: (i64, String) = transaction
+            .query_row(
+                "SELECT last_segment_sequence_num,status FROM model_call WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (-1, "pending".to_owned()));
+    }
+
+    #[test]
+    fn whisper_completion_removes_conflicting_call() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        schema(&connection);
+        let transaction = connection.transaction().unwrap();
+        let first = Map::from_iter([
+            ("post_id".to_owned(), json!(1)),
+            ("model_name".to_owned(), json!("whisper")),
+            ("last_segment_sequence_num".to_owned(), json!(1)),
+        ]);
+        upsert_whisper_model_call(&transaction, &first).unwrap();
+        let placeholder = Map::from_iter([
+            ("post_id".to_owned(), json!(1)),
+            ("model_name".to_owned(), json!("whisper")),
+        ]);
+        let id = upsert_whisper_model_call(&transaction, &placeholder).unwrap()["model_call_id"]
+            .as_i64()
+            .unwrap();
+        upsert_whisper_model_call(&transaction, &first).unwrap();
+        finish_transcription_replace_inner(&transaction, 1, &json!(id), 2, None).unwrap();
+        let count: i64 = transaction
+            .query_row("SELECT COUNT(*) FROM model_call", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn whisper_start_removes_conflicting_placeholder_call() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        schema(&connection);
+        let transaction = connection.transaction().unwrap();
+        let completed = Map::from_iter([
+            ("post_id".to_owned(), json!(1)),
+            ("model_name".to_owned(), json!("whisper")),
+            ("last_segment_sequence_num".to_owned(), json!(1)),
+        ]);
+        let completed_id = upsert_whisper_model_call(&transaction, &completed).unwrap()
+            ["model_call_id"]
+            .as_i64()
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO model_call(
+                    post_id,first_segment_sequence_num,last_segment_sequence_num,
+                    model_name,prompt,status,retry_attempts,timestamp
+                 ) VALUES (1,0,-1,'whisper','Whisper transcription job','pending',0,'2026-01-01')",
+                [],
+            )
+            .unwrap();
+        start_transcription_replace_inner(&transaction, 1, &json!(completed_id)).unwrap();
+        let count: i64 = transaction
+            .query_row("SELECT COUNT(*) FROM model_call", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]
