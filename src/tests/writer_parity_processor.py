@@ -154,6 +154,14 @@ WRITER_DIFFERENTIAL_CASES = (
         "source": "src/app/writer/actions/processor.py",
     },
     {
+        "case_id": "processor_finish_transcription_replace_replaces_prior_success_call",
+        "operation": "action",
+        "action": "finish_transcription_replace",
+        "owner": "finish_transcription_replace",
+        "owner_group": "processor",
+        "source": "src/app/writer/actions/processor.py",
+    },
+    {
         "case_id": "processor_compress_post_word_timestamps",
         "operation": "action",
         "action": "compress_post_word_timestamps",
@@ -457,6 +465,12 @@ def _params_for_case(case_id: str, pair: WriterParityPair) -> dict[str, Any]:
             "segment_count": 17,
             "transcript_word_timestamps": _word_timestamp_payload(),
         },
+        "processor_finish_transcription_replace_replaces_prior_success_call": lambda: {
+            "post_id": manifest.post_ids[0],
+            "model_call_id": 602,
+            "segment_count": 17,
+            "transcript_word_timestamps": _word_timestamp_payload(),
+        },
         "processor_compress_post_word_timestamps": lambda: {
             "post_id": manifest.post_ids[0],
         },
@@ -624,7 +638,9 @@ def _seed_retry_model_call(pair: WriterParityPair) -> None:
             )
 
 
-def _seed_finish_transcription_conflict(pair: WriterParityPair) -> None:
+def _seed_finish_transcription_conflict(
+    pair: WriterParityPair, *, prior_status: str = "failed_permanent"
+) -> None:
     for backend in (pair.python, pair.rust):
         with sqlite3.connect(backend.db_path) as connection:
             connection.executemany(
@@ -652,7 +668,7 @@ def _seed_finish_transcription_conflict(pair: WriterParityPair) -> None:
                         "synthetic/parity-model",
                         "Whisper transcription job",
                         "2026-01-01 00:00:00",
-                        "failed_permanent",
+                        prior_status,
                         0,
                     ),
                 ],
@@ -663,6 +679,10 @@ def _seed_finish_transcription_conflict(pair: WriterParityPair) -> None:
                    ) VALUES (?,?,?,?,?,?)""",
                 (902, pair.manifest.post_ids[0], 603, "speech", 10.5, 20.0),
             )
+
+
+def _seed_finish_transcription_prior_success_conflict(pair: WriterParityPair) -> None:
+    _seed_finish_transcription_conflict(pair, prior_status="success")
 
 
 def _artifact_path(backend: Any, case_id: str) -> Path:
@@ -721,6 +741,7 @@ def build_writer_processor_case(
         "processor_compress_post_word_timestamps": _seed_raw_word_timestamps,
         "processor_upsert_model_call_retry_reuses_failed_row": _seed_retry_model_call,
         "processor_finish_transcription_replace_removes_conflicting_call": _seed_finish_transcription_conflict,
+        "processor_finish_transcription_replace_replaces_prior_success_call": _seed_finish_transcription_prior_success_conflict,
     }
     if seeder := seeders.get(case_id):
         seeder(pair)
@@ -1149,7 +1170,10 @@ def assert_writer_processor_parity(  # noqa: PLR0912 - action-specific parity br
     else:
         assert python_data == rust_result
 
-    if case_id == "processor_finish_transcription_replace_removes_conflicting_call":
+    if case_id in {
+        "processor_finish_transcription_replace_removes_conflicting_call",
+        "processor_finish_transcription_replace_replaces_prior_success_call",
+    }:
         for backend in (pair.python, pair.rust):
             with sqlite3.connect(backend.db_path) as connection:
                 rows = connection.execute(

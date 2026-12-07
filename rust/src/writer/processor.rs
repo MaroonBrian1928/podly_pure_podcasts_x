@@ -1347,6 +1347,61 @@ mod tests {
     }
 
     #[test]
+    fn whisper_completion_replaces_prior_successful_whisper_call() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        schema(&connection);
+        let transaction = connection.transaction().unwrap();
+        transaction
+            .execute(
+                "INSERT INTO model_call(
+                    id,post_id,first_segment_sequence_num,last_segment_sequence_num,
+                    model_name,prompt,response,status,retry_attempts,timestamp
+                 ) VALUES
+                    (10,1,0,1,'whisper','Whisper transcription job','old transcript','success',0,'2026-01-01'),
+                    (11,1,0,5,'whisper','Whisper transcription job','other history','success',0,'2026-01-01'),
+                    (12,1,0,-1,'whisper','Whisper transcription job',NULL,'pending',0,'2026-01-02')",
+                [],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO audio_segment(id,post_id,model_call_id,label,start_time,end_time)
+                 VALUES (99,1,10,'speech',0.0,1.0)",
+                [],
+            )
+            .unwrap();
+        let placeholder = Map::from_iter([
+            ("post_id".to_owned(), json!(1)),
+            ("model_name".to_owned(), json!("whisper")),
+        ]);
+        let id = upsert_whisper_model_call(&transaction, &placeholder).unwrap()["model_call_id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(id, 12);
+        finish_transcription_replace_inner(&transaction, 1, &json!(id), 2, None).unwrap();
+
+        let remaining: Vec<(i64, i64, String)> = transaction
+            .prepare("SELECT id, last_segment_sequence_num, status FROM model_call ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec![(11, 5, "success".to_owned()), (12, 1, "success".to_owned()),]
+        );
+        let audio_fk: Option<i64> = transaction
+            .query_row(
+                "SELECT model_call_id FROM audio_segment WHERE id=99",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audio_fk, None);
+    }
+
+    #[test]
     fn whisper_completion_does_not_delete_non_whisper_model_call() {
         let mut connection = Connection::open_in_memory().unwrap();
         schema(&connection);
