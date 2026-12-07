@@ -10,7 +10,9 @@ import LoginPage from './pages/LoginPage';
 import AudioPlayer from './components/AudioPlayer';
 import { billingApi } from './services/api';
 import { DiagnosticsProvider, useDiagnostics } from './contexts/DiagnosticsContext';
+import { TimestampModeProvider } from './contexts/TimestampModeContext';
 import ThemeToggle from './components/ThemeToggle';
+import TimestampModeToggle from './components/TimestampModeToggle';
 import PageTransitionFrame from './components/PageTransitionFrame';
 import NavHighlight from './components/NavHighlight';
 import { ThemeProvider } from './contexts/ThemeContext';
@@ -244,7 +246,8 @@ function AppShell() {
                   Report issue
                 </button>
               )}
-              <ThemeToggle className="ml-2" />
+              <TimestampModeToggle className="ml-2" />
+              <ThemeToggle />
               {requireAuth && user && (
                 <div className="flex items-center gap-3 ml-2 text-sm text-gray-600 flex-shrink-0">
                   {billingSummary && !isAdmin && (
@@ -337,6 +340,8 @@ function AppShell() {
                         Report issue
                       </button>
                     )}
+                    <div className="border-t border-gray-100 my-2" />
+                    <TimestampModeToggle className="w-full" />
                     {requireAuth && user && (
                       <>
                         <div className="border-t border-gray-100 my-2" />
@@ -439,15 +444,17 @@ function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
-        <AuthProvider>
-          <AudioPlayerProvider>
-            <DiagnosticsProvider>
-              <Router>
-                <AppShell />
-              </Router>
-            </DiagnosticsProvider>
-          </AudioPlayerProvider>
-        </AuthProvider>
+        <TimestampModeProvider>
+          <AuthProvider>
+            <AudioPlayerProvider>
+              <DiagnosticsProvider>
+                <Router>
+                  <AppShell />
+                </Router>
+              </DiagnosticsProvider>
+            </AudioPlayerProvider>
+          </AuthProvider>
+        </TimestampModeProvider>
       </ThemeProvider>
     </QueryClientProvider>
   );
