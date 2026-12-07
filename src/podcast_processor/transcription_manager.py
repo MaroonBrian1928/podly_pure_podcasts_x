@@ -408,7 +408,6 @@ class TranscriptionManager:
                             post.id,
                             serialize_segment_word_timestamps(rich_segments),
                         )
-                        self._persist_and_match_speaker_voiceprints(post)
                     else:
                         self.logger.info(
                             "Existing transcript found for post %s, but transcriber %s does not provide reusable word timestamps. Falling back to segment-level refinement.",
