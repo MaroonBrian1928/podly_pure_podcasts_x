@@ -4,9 +4,12 @@ import { Section, Field, ToggleField, SaveButton } from '../shared';
 const numberOrNull = (value: string) => (value === '' ? null : Number(value));
 
 export default function AppSection() {
-  const { pending, setField, handleSave, isSaving } = useConfigContext();
+  const { pending, setField, getEnvHint, isFieldReadOnly, handleSave, isSaving } =
+    useConfigContext();
 
   if (!pending) return null;
+
+  const originalRetentionReadOnly = isFieldReadOnly('app.original_audio_retention_days');
 
   return (
     <div className="space-y-6">
@@ -60,20 +63,41 @@ export default function AppSection() {
           />
         </div>
 
-        <Field
-          label="Retention (days)"
-          hint="Processed episodes older than this lose their audio files and are disabled; each feed's newest episode is always kept. Leave blank to keep everything."
-        >
-          <input
-            className="input"
-            type="number"
-            min={0}
-            value={pending?.app?.post_cleanup_retention_days ?? ''}
-            onChange={(e) =>
-              setField(['app', 'post_cleanup_retention_days'], numberOrNull(e.target.value))
-            }
-          />
-        </Field>
+        <div className="grid gap-5 sm:grid-cols-2">
+          <Field
+            label="Retention (days)"
+            hint="Processed episodes older than this lose their audio files and are disabled; each feed's newest episode is always kept. Leave blank to keep everything."
+          >
+            <input
+              className="input"
+              type="number"
+              min={0}
+              value={pending?.app?.post_cleanup_retention_days ?? ''}
+              onChange={(e) =>
+                setField(['app', 'post_cleanup_retention_days'], numberOrNull(e.target.value))
+              }
+            />
+          </Field>
+          <Field
+            label="Original audio retention (days)"
+            hint="Keep downloaded original audio for this many days after processing (0 deletes immediately). Kept originals are reused on reprocess and available for download."
+            envMeta={getEnvHint('app.original_audio_retention_days')}
+          >
+            <input
+              className="input"
+              type="number"
+              min={0}
+              value={pending?.app?.original_audio_retention_days ?? 0}
+              onChange={(e) =>
+                setField(
+                  ['app', 'original_audio_retention_days'],
+                  Math.max(0, Number(e.target.value) || 0)
+                )
+              }
+              disabled={originalRetentionReadOnly}
+            />
+          </Field>
+        </div>
       </Section>
 
       <Section title="Cost estimates" description="Used by the Costs tab to estimate spend.">

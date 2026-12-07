@@ -205,6 +205,7 @@ export interface AppConfigUI {
   background_update_interval_minute: number | null;
   automatically_whitelist_new_episodes: boolean;
   post_cleanup_retention_days: number | null;
+  original_audio_retention_days: number;
   number_of_episodes_to_whitelist_from_archive_of_new_feed: number;
   enable_public_landing_page: boolean;
   user_limit_total: number | null;

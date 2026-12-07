@@ -88,6 +88,7 @@ const config = {
       background_update_interval_minute: 30,
       automatically_whitelist_new_episodes: true,
       post_cleanup_retention_days: null,
+      original_audio_retention_days: 0,
       number_of_episodes_to_whitelist_from_archive_of_new_feed: 1,
       enable_public_landing_page: false,
       user_limit_total: null,
@@ -287,6 +288,60 @@ await scenario('feed panel (phone)', { width: 390, height: 700 }, async (page) =
   await page.getByText('Episode 5', { exact: true }).waitFor({ timeout: 15000 });
   await settle(page);
   await expectWheelScrolls(page, page.locator('.overscroll-contain'), page.getByText('Episode 5', { exact: true }), 'feed pane (phone)');
+});
+
+await scenario('download original button visibility and disabled state', { width: 1280, height: 800 }, async (page) => {
+  const twoEpisodes = [
+    {
+      ...episodes[0],
+      id: 101,
+      guid: 'guid-with-original',
+      title: 'Episode With Original',
+      has_processed_audio: true,
+      has_unprocessed_audio: true,
+    },
+    {
+      ...episodes[1],
+      id: 102,
+      guid: 'guid-without-original',
+      title: 'Episode Without Original',
+      has_processed_audio: true,
+      has_unprocessed_audio: false,
+    },
+  ];
+  await page.route('**/api/feeds/*/posts*', (r) =>
+    r.fulfill({
+      json: { items: twoEpisodes, total: 2, page: 1, page_size: 25, total_pages: 1, whitelisted_total: 2 },
+    })
+  );
+  // Setting = 0: button must not appear at all.
+  await page.goto(`${base}/`);
+  await page.getByRole('button', { name: /^Mock Feed/ }).first().click().catch(() => page.getByText('Mock Feed', { exact: true }).first().click());
+  await page.getByText('Episode With Original', { exact: true }).waitFor({ timeout: 15000 });
+  await settle(page);
+  check(
+    (await page.getByRole('button', { name: 'Download original' }).count()) === 0,
+    'original_audio_retention_days=0 hides Download original button'
+  );
+
+  // Setting = 7: enabled when has_unprocessed_audio=true, disabled with tooltip when false.
+  const retentionConfig = structuredClone(config);
+  retentionConfig.config.app.original_audio_retention_days = 7;
+  await page.route('**/api/config', (r) => r.fulfill({ json: retentionConfig }));
+  await page.goto(`${base}/`);
+  await page.getByRole('button', { name: /^Mock Feed/ }).first().click().catch(() => page.getByText('Mock Feed', { exact: true }).first().click());
+  await page.getByText('Episode With Original', { exact: true }).waitFor({ timeout: 15000 });
+  await settle(page);
+  const origButtons = page.getByRole('button', { name: 'Download original' });
+  check((await origButtons.count()) === 2, 'original_audio_retention_days=7 shows Download original button');
+  if ((await origButtons.count()) === 2) {
+    check(await origButtons.nth(0).isEnabled(), 'Download original enabled when has_unprocessed_audio is true');
+    check(await origButtons.nth(1).isDisabled(), 'Download original disabled when has_unprocessed_audio is false');
+    check(
+      (await origButtons.nth(1).getAttribute('title')) === 'Original deleted after 7 days',
+      'disabled Download original button shows deletion tooltip'
+    );
+  }
 });
 
 await browser.close();

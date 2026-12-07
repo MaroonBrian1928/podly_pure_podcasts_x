@@ -11,6 +11,8 @@ interface DownloadButtonProps {
   episodeGuid: string;
   isWhitelisted: boolean;
   hasProcessedAudio: boolean;
+  hasUnprocessedAudio?: boolean;
+  originalAudioRetentionDays?: number;
   feedId?: number;
   canModifyEpisodes?: boolean;
   className?: string;
@@ -20,6 +22,8 @@ export default function DownloadButton({
   episodeGuid,
   isWhitelisted,
   hasProcessedAudio,
+  hasUnprocessedAudio = false,
+  originalAudioRetentionDays = 0,
   feedId,
   canModifyEpisodes = true,
   className = ''
@@ -98,7 +102,24 @@ export default function DownloadButton({
   };
 
   // Show completed state with download button only
+  const handleDownloadOriginalClick = async () => {
+    if (!hasUnprocessedAudio) {
+      return;
+    }
+    try {
+      setError(null);
+      await feedsApi.downloadOriginalPost(episodeGuid);
+    } catch (err) {
+      console.error('Error downloading original file:', err);
+      setError('Failed to download original file');
+    }
+  };
+
   if (isCompleted && downloadUrl) {
+    const showOriginalDownload = originalAudioRetentionDays > 0;
+    const originalUnavailableTooltip = `Original deleted after ${originalAudioRetentionDays} ${
+      originalAudioRetentionDays === 1 ? 'day' : 'days'
+    }`;
     return (
       <div className={`${className}`}>
         <div className="flex flex-wrap items-center gap-2">
@@ -109,6 +130,20 @@ export default function DownloadButton({
           >
             Download
           </button>
+          {showOriginalDownload && (
+            <button
+              onClick={handleDownloadOriginalClick}
+              disabled={!hasUnprocessedAudio}
+              className="btn btn-secondary btn-sm shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+              title={
+                hasUnprocessedAudio
+                  ? 'Download original (unprocessed) episode'
+                  : originalUnavailableTooltip
+              }
+            >
+              Download original
+            </button>
+          )}
           <ReprocessButton
             episodeGuid={episodeGuid}
             isWhitelisted={isWhitelisted}
