@@ -50,7 +50,9 @@ def test_process_skips_job_when_post_unticked_after_queueing(app) -> None:
         statuses = [
             call.args[1] for call in status_manager.update_job_status.call_args_list
         ]
-        assert statuses[-1] == "skipped"
-        assert "failed" not in statuses
+        assert statuses == ["skipped"]
+        skipped_call = status_manager.update_job_status.call_args_list[-1]
+        assert skipped_call.args[2] == 4
+        assert skipped_call.args[4] == 100.0
         processor._notify_processing_failed.assert_not_called()
         downloader.download_episode.assert_not_called()
