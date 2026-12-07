@@ -211,7 +211,14 @@ def _params_for_case(case_id: str) -> dict[str, Any]:
         },
         "system_update_combined_config_multiple_sections": lambda: {
             "payload": {
-                "llm": {"llm_model": "synthetic-parity-model", "llm_api_key": ""},
+                "llm": {
+                    "llm_model": "synthetic-parity-model",
+                    "llm_api_key": "",
+                    "classifier_max_chunk_seconds": 7200,
+                    "classifier_chunk_overlap_seconds": 900,
+                    "classifier_output_format": "spans",
+                    "classifier_model": "openai/gpt-5-mini",
+                },
                 "whisper": {"whisper_type": "test"},
                 "processing": {
                     "num_segments_to_input_to_prompt": 73,

@@ -35,6 +35,10 @@ const LLM: &[Field] = &[
     field("enable_llm_chapter_fallback_tagging", Kind::Boolean),
     field("chapter_full_block_text", Kind::Boolean),
     field("llm_service_tier", Kind::Text),
+    field("classifier_max_chunk_seconds", Kind::Integer),
+    field("classifier_chunk_overlap_seconds", Kind::Integer),
+    field("classifier_output_format", Kind::Text),
+    field("classifier_model", Kind::Text),
 ];
 const PROCESSING: &[Field] = &[
     field("num_segments_to_input_to_prompt", Kind::Integer),
@@ -459,8 +463,12 @@ mod tests {
                 llm_max_input_tokens_per_minute INTEGER,enable_boundary_refinement BOOLEAN NOT NULL,
                 enable_word_level_boundary_refinder BOOLEAN NOT NULL,
                 enable_llm_chapter_fallback_tagging BOOLEAN NOT NULL,
-                chapter_full_block_text BOOLEAN NOT NULL,llm_service_tier TEXT NOT NULL);
-             INSERT INTO llm_settings VALUES(1,NULL,'old',NULL,300,4096,3,5,NULL,0,NULL,1,0,0,0,'default');
+                chapter_full_block_text BOOLEAN NOT NULL,llm_service_tier TEXT NOT NULL,
+                classifier_max_chunk_seconds INTEGER,
+                classifier_chunk_overlap_seconds INTEGER NOT NULL,
+                classifier_output_format TEXT NOT NULL,
+                classifier_model TEXT);
+             INSERT INTO llm_settings VALUES(1,NULL,'old',NULL,300,4096,3,5,NULL,0,NULL,1,0,0,0,'default',NULL,0,'offsets',NULL);
              CREATE TABLE whisper_settings(
                 id INTEGER PRIMARY KEY,whisper_type TEXT NOT NULL,remote_model TEXT NOT NULL,
                 remote_api_key TEXT,remote_base_url TEXT NOT NULL,remote_language TEXT NOT NULL,
@@ -500,7 +508,14 @@ mod tests {
         let params = Map::from_iter([(
             "payload".to_owned(),
             json!({
-                "llm": {"llm_model": "new", "llm_api_key": ""},
+                "llm": {
+                    "llm_model": "new",
+                    "llm_api_key": "",
+                    "classifier_max_chunk_seconds": 7200,
+                    "classifier_chunk_overlap_seconds": 900,
+                    "classifier_output_format": "spans",
+                    "classifier_model": "openai/gpt-5-mini"
+                },
                 "whisper": {"whisper_type": "remote", "model": "remote-new", "api_key": "secret"},
                 "notifications": {"enabled": "false", "apprise_urls": [" one ", "", 2]}
             }),
@@ -508,6 +523,10 @@ mod tests {
         let result = update_combined(&connection, &params).unwrap();
         assert_eq!(result["llm"]["llm_model"], "new");
         assert_eq!(result["llm"]["llm_api_key"], Value::Null);
+        assert_eq!(result["llm"]["classifier_max_chunk_seconds"], 7200);
+        assert_eq!(result["llm"]["classifier_chunk_overlap_seconds"], 900);
+        assert_eq!(result["llm"]["classifier_output_format"], "spans");
+        assert_eq!(result["llm"]["classifier_model"], "openai/gpt-5-mini");
         assert_eq!(result["whisper"]["whisper_type"], "remote");
         assert_eq!(result["whisper"]["model"], "remote-new");
         assert_eq!(result["notifications"]["enabled"], true);

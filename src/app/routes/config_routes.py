@@ -184,6 +184,26 @@ def _hydrate_llm_config(data: dict[str, Any]) -> None:
         "llm_service_tier",
         llm.get("llm_service_tier"),
     )
+    llm["classifier_max_chunk_seconds"] = getattr(
+        runtime_config,
+        "classifier_max_chunk_seconds",
+        llm.get("classifier_max_chunk_seconds"),
+    )
+    llm["classifier_chunk_overlap_seconds"] = getattr(
+        runtime_config,
+        "classifier_chunk_overlap_seconds",
+        llm.get("classifier_chunk_overlap_seconds"),
+    )
+    llm["classifier_output_format"] = getattr(
+        runtime_config,
+        "classifier_output_format",
+        llm.get("classifier_output_format"),
+    )
+    llm["classifier_model"] = getattr(
+        runtime_config,
+        "classifier_model",
+        llm.get("classifier_model"),
+    )
 
 
 def _hydrate_whisper_config(data: dict[str, Any]) -> None:
@@ -318,6 +338,10 @@ _SIMPLE_LLM_ENV_MAP: dict[str, str] = {
     "LLM_MAX_INPUT_TOKENS_PER_CALL": "llm.llm_max_input_tokens_per_call",
     "LLM_MAX_INPUT_TOKENS_PER_MINUTE": "llm.llm_max_input_tokens_per_minute",
     "LLM_SERVICE_TIER": "llm.llm_service_tier",
+    "CLASSIFIER_MAX_CHUNK_SECONDS": "llm.classifier_max_chunk_seconds",
+    "CLASSIFIER_CHUNK_OVERLAP_SECONDS": "llm.classifier_chunk_overlap_seconds",
+    "CLASSIFIER_OUTPUT_FORMAT": "llm.classifier_output_format",
+    "CLASSIFIER_MODEL": "llm.classifier_model",
 }
 
 
