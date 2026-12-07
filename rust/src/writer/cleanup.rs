@@ -162,7 +162,7 @@ fn reset_latest_terminal_job(
         .execute(
             "UPDATE processing_job SET status='pending',current_step=0,
                 progress_percentage=0.0,step_name='Not started',error_message=NULL,
-                started_at=NULL,completed_at=NULL,stage_history=?1 WHERE id=?2",
+                started_at=NULL,completed_at=NULL,dismissed_at=NULL,stage_history=?1 WHERE id=?2",
             rusqlite::params![history, id],
         )
         .map_err(database_error)?;
@@ -559,7 +559,8 @@ mod tests {
                     id TEXT PRIMARY KEY,jobs_manager_run_id TEXT,post_guid TEXT NOT NULL,
                     status TEXT NOT NULL,current_step INTEGER,step_name TEXT,
                     progress_percentage REAL,started_at DATETIME,completed_at DATETIME,
-                    error_message TEXT,created_at DATETIME,stage_history JSON
+                    error_message TEXT,created_at DATETIME,stage_history JSON,
+                    dismissed_at DATETIME
                  );
                  CREATE TABLE jobs_manager_run(
                     id TEXT PRIMARY KEY,status TEXT NOT NULL,trigger TEXT NOT NULL,
@@ -612,7 +613,7 @@ mod tests {
             .execute(
                 "INSERT INTO processing_job VALUES (
                     'job',NULL,'guid','completed',4,'Done',100,NULL,'2026-01-01',NULL,
-                    '2026-01-01','[]')",
+                    '2026-01-01','[]','2026-01-02 00:00:00.000000')",
                 [],
             )
             .unwrap();
@@ -672,6 +673,12 @@ mod tests {
             .unwrap();
         assert_eq!(post.0, None);
         assert_eq!(post.1, existing.canonicalize().unwrap().to_string_lossy());
+        let dismissed_at: Option<String> = connection
+            .query_row("SELECT dismissed_at FROM processing_job", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(dismissed_at, None);
         let job: (
             String,
             i64,

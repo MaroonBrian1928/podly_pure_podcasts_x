@@ -22,6 +22,15 @@ WRITER_DIFFERENTIAL_CASES = (
         "semantics": "path_recovery_and_requeue",
     },
     {
+        "case_id": "cleanup_missing_audio_paths_clears_dismissed_at",
+        "operation": "action",
+        "action": "cleanup_missing_audio_paths",
+        "owner": "cleanup_missing_audio_paths",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_missing_audio_paths_action",
+        "semantics": "reset_in_place_clears_dismissed_at",
+    },
+    {
         "case_id": "cleanup_missing_audio_paths_legacy_title_candidate",
         "operation": "action",
         "action": "cleanup_missing_audio_paths",
@@ -281,6 +290,7 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
     stale_processed = backend.data_srv / "intentionally-missing-processed.mp3"
     if case_id in {
         "cleanup_missing_audio_paths_recover_and_requeue",
+        "cleanup_missing_audio_paths_clears_dismissed_at",
         "cleanup_missing_audio_paths_llm_feed_ignores_unrecorded_file",
     }:
         # Rust and Python both search the sanitized feed directory for a
@@ -359,6 +369,7 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
             connection.execute("UPDATE post SET whitelisted=0 WHERE id=?", (_POST_ID,))
         if case_id in {
             "cleanup_missing_audio_paths_recover_and_requeue",
+            "cleanup_missing_audio_paths_clears_dismissed_at",
             "cleanup_missing_audio_paths_legacy_title_candidate",
         }:
             # Unrecorded files are adopted only outside LLM ad detection.
@@ -411,6 +422,7 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
         )
         if case_id in {
             "cleanup_missing_audio_paths_recover_and_requeue",
+            "cleanup_missing_audio_paths_clears_dismissed_at",
             "cleanup_missing_audio_paths_legacy_title_candidate",
             "cleanup_missing_audio_paths_llm_feed_ignores_unrecorded_file",
             "cleanup_missing_audio_paths_preserves_valid_paths",
@@ -418,12 +430,17 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
             connection.execute(
                 """UPDATE processing_job SET status='failed',current_step=4,
                    step_name='Failed',error_message='missing output',started_at=?,
-                   completed_at=?,created_at=?,stage_history='[]'
+                   completed_at=?,created_at=?,dismissed_at=?,stage_history='[]'
                    WHERE id='00000000-0000-0000-0000-000000000403'""",
                 (
                     "2026-01-02 03:04:05.000000",
                     "2026-01-02 03:04:06.000000",
                     "2999-01-02 03:04:07.000000",
+                    (
+                        "2026-01-02 03:05:00.000000"
+                        if case_id == "cleanup_missing_audio_paths_clears_dismissed_at"
+                        else None
+                    ),
                 ),
             )
         if case_id == "cleanup_missing_audio_paths_preserves_active_job":
@@ -789,6 +806,11 @@ def assert_writer_cleanup_parity(  # noqa: PLR0912 - action-specific parity bran
         assert latest["status"] == "pending"
         assert latest["current_step"] == 0
         assert latest["step_name"] == "Not started"
+    elif case_id == "cleanup_missing_audio_paths_clears_dismissed_at":
+        assert observation["python_data"] == 1
+        latest = max(python_jobs, key=lambda row: row["created_at"])
+        assert latest["status"] == "pending"
+        assert latest["dismissed_at"] is None
     elif case_id == "cleanup_missing_audio_paths_legacy_title_candidate":
         assert observation["python_data"] == 1
         assert python_post["unprocessed_audio_path"] is None

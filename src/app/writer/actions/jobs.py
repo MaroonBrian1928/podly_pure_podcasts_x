@@ -1,9 +1,15 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import text
+
 from app.extensions import db
 from app.job_stage_history import initial_stage_history
-from app.jobs_manager_run_service import recalculate_run_counts
+from app.jobs_manager_run_service import (
+    _NORM_FAILED_AT_SQL,
+    normalize_cutoff_timestamp,
+    recalculate_run_counts,
+)
 from app.models import ModelCall, Post, ProcessingJob
 
 
@@ -344,3 +350,157 @@ def reassign_pending_jobs_action(params: dict[str, Any]) -> int:
         recalculate_run_counts(db.session)
 
     return reassigned
+
+
+def _resolve_bulk_cutoff(
+    params: dict[str, Any],
+) -> tuple[str | None, str | None, bool]:
+    """Return ``(cutoff_ts, cutoff_job_id, missing_cutoff_job)``."""
+    raw_before_at = params.get("before_at")
+    raw_before_job_id = params.get("before_job_id")
+    cutoff_job_id = (
+        str(raw_before_job_id).strip() if raw_before_job_id is not None else None
+    )
+    if cutoff_job_id == "":
+        cutoff_job_id = None
+    if raw_before_at is not None:
+        return normalize_cutoff_timestamp(raw_before_at), cutoff_job_id, False
+    if cutoff_job_id is not None:
+        row = db.session.execute(
+            text(
+                "SELECT COALESCE(completed_at, started_at, created_at) "
+                "FROM processing_job WHERE id = :job_id"
+            ),
+            {"job_id": cutoff_job_id},
+        ).first()
+        if row is None or row[0] is None:
+            return None, cutoff_job_id, True
+        stored_at = str(row[0])
+        return (
+            normalize_cutoff_timestamp(
+                f"{stored_at} 00:00:00" if len(stored_at) == 10 else stored_at
+            ),
+            cutoff_job_id,
+            False,
+        )
+    raise ValueError("before_at or before_job_id is required")
+
+
+def _failed_queue_job_ids_for_cutoff(
+    cutoff_ts: str | None, cutoff_job_id: str | None
+) -> list[str]:
+    cutoff_clause = ""
+    bind: dict[str, Any] = {}
+    if cutoff_ts is not None:
+        bind["cutoff_ts"] = cutoff_ts
+        if cutoff_job_id is not None:
+            bind["cutoff_job_id"] = cutoff_job_id
+            cutoff_clause = (
+                " AND (rj.norm_failed_at < :cutoff_ts "
+                "OR (rj.norm_failed_at = :cutoff_ts AND rj.id <= :cutoff_job_id))"
+            )
+        else:
+            cutoff_clause = " AND rj.norm_failed_at <= :cutoff_ts"
+
+    sql = text(
+        f"""
+        WITH ranked_jobs AS (
+            SELECT
+                pj.id,
+                pj.post_guid,
+                pj.status,
+                pj.dismissed_at,
+                {_NORM_FAILED_AT_SQL} AS norm_failed_at,
+                ROW_NUMBER() OVER (
+                    PARTITION BY pj.post_guid
+                    ORDER BY pj.created_at DESC, pj.id DESC
+                ) AS rn
+            FROM processing_job pj
+        )
+        SELECT rj.id
+        FROM ranked_jobs rj
+        WHERE rj.rn = 1
+          AND rj.status = 'failed'
+          AND rj.dismissed_at IS NULL
+          AND EXISTS (
+              SELECT 1
+              FROM post p
+              WHERE p.guid = rj.post_guid
+                AND p.whitelisted = 1
+          )
+          {cutoff_clause}
+        """
+    )
+    return [row[0] for row in db.session.execute(sql, bind).all()]
+
+
+def dismiss_failed_job_action(params: dict[str, Any]) -> dict[str, Any]:
+    """Dismiss a single failed ProcessingJob from the Needs Attention queue.
+
+    Only sets ``processing_job.dismissed_at``; leaves status, error_message,
+    run counters, post state, and all other fields untouched.
+    """
+    job_id = params.get("job_id")
+    if not job_id:
+        raise ValueError("job_id is required")
+
+    job_id_str = str(job_id)
+    job = db.session.get(ProcessingJob, job_id_str)
+    if not job:
+        return {
+            "job_id": job_id_str,
+            "found": False,
+            "dismissed": False,
+            "already_dismissed": False,
+        }
+
+    if job.status != "failed":
+        return {
+            "job_id": job.id,
+            "found": True,
+            "dismissed": False,
+            "already_dismissed": False,
+            "status": job.status,
+        }
+
+    if job.dismissed_at is not None:
+        return {
+            "job_id": job.id,
+            "found": True,
+            "dismissed": True,
+            "already_dismissed": True,
+            "status": job.status,
+        }
+
+    job.dismissed_at = datetime.now(UTC).replace(tzinfo=None)
+    return {
+        "job_id": job.id,
+        "found": True,
+        "dismissed": True,
+        "already_dismissed": False,
+        "status": job.status,
+    }
+
+
+def dismiss_all_failed_jobs_action(params: dict[str, Any]) -> dict[str, Any]:
+    """Dismiss currently queued failed jobs up to an optional cutoff.
+
+    Only sets ``processing_job.dismissed_at``; leaves all other fields untouched.
+    When ``before_at`` and/or ``before_job_id`` are supplied, failures that
+    arrived after that cutoff are left untouched in the queue.
+    """
+    cutoff_ts, cutoff_job_id, missing_cutoff_job = _resolve_bulk_cutoff(params)
+    if missing_cutoff_job:
+        return {"dismissed_count": 0}
+
+    job_ids = _failed_queue_job_ids_for_cutoff(cutoff_ts, cutoff_job_id)
+    if not job_ids:
+        return {"dismissed_count": 0}
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    updated = ProcessingJob.query.filter(
+        ProcessingJob.id.in_(job_ids),
+        ProcessingJob.status == "failed",
+        ProcessingJob.dismissed_at.is_(None),
+    ).update({"dismissed_at": now}, synchronize_session=False)
+    return {"dismissed_count": int(updated)}

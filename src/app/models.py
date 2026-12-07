@@ -472,6 +472,10 @@ class ProcessingJob(db.Model):  # type: ignore[name-defined, misc]
     # post in response to a zero-ads + parse-error outcome, we never do it
     # again, even if the retry also hits a parse error.
     auto_retry_attempted = db.Column(db.Boolean, nullable=False, default=False)
+    # Timestamp when an admin dismissed this failed job from the "Needs
+    # attention" dead-letter queue. NULL means not dismissed. Stored as
+    # naive UTC to match the rest of the codebase's timestamp convention.
+    dismissed_at = db.Column(db.DateTime, nullable=True)
 
     # Relationships
     post = db.relationship(
