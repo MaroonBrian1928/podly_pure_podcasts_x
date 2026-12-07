@@ -6,7 +6,8 @@ import { authApi } from '../../../services/api';
 import { useAuth } from '../../../contexts/AuthContext';
 import { useConfigContext } from '../ConfigContext';
 import { Section, Field, SaveButton } from '../shared';
-import { backendDateMs, formatBackendDateTime } from '../../../utils/datetime';
+import { backendDateMs } from '../../../utils/datetime';
+import { useTimestampFormatter } from '../../../hooks/useTimestampFormatter';
 import type { ManagedUser } from '../../../types';
 
 export default function UserManagementTab() {
@@ -194,6 +195,7 @@ interface UserManagementProps {
 }
 
 function UserManagementSection({ currentUser, refreshUser, logout, managedUsers, usersLoading, refetchUsers }: UserManagementProps) {
+  const { formatDateTime } = useTimestampFormatter();
   const [newUser, setNewUser] = useState({ username: '', password: '', confirm: '', role: 'user' });
   const [activeResetUser, setActiveResetUser] = useState<string | null>(null);
   const [resetPassword, setResetPassword] = useState('');
@@ -358,9 +360,9 @@ function UserManagementSection({ currentUser, refreshUser, logout, managedUsers,
                 <div className="min-w-0">
                   <div className="break-words text-sm font-semibold text-gray-900">{managed.username}</div>
                   <div className="mt-0.5 text-xs text-gray-600">
-                    Added {formatBackendDateTime(managed.created_at)} • {allowance} feeds • Subscription {subscriptionStatus}
+                    Added {formatDateTime(managed.created_at)} • {allowance} feeds • Subscription {subscriptionStatus}
                     {managed.last_active && (
-                      <> • Last active {formatBackendDateTime(managed.last_active)}</>
+                      <> • Last active {formatDateTime(managed.last_active)}</>
                     )}
                   </div>
                 </div>

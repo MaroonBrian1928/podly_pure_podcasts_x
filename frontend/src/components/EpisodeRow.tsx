@@ -7,6 +7,7 @@ import EpisodeProcessingStatus from './EpisodeProcessingStatus';
 import ExpandingBlock from './ExpandingBlock';
 import FadeImage from './FadeImage';
 import { BlockedIcon, CheckIcon, MusicIcon, RefreshIcon } from './icons';
+import { useTimestampFormatter } from '../hooks/useTimestampFormatter';
 
 export type EpisodeDescriptionView = 'source' | 'podly';
 
@@ -181,15 +182,6 @@ const tokensToPlainText = (tokens: DescriptionToken[]) =>
     .replace(/\s+/g, ' ')
     .trim();
 
-const formatDate = (dateString: string | null) => {
-  if (!dateString) return 'Unknown date';
-  return new Date(dateString).toLocaleDateString('en-US', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric'
-  });
-};
-
 const formatDuration = (seconds: number | null) => {
   if (!seconds) return '';
   const hours = Math.floor(seconds / 3600);
@@ -230,6 +222,15 @@ function EpisodeRow({
   onToggleExpanded,
   onWhitelistToggle,
 }: EpisodeRowProps) {
+  const { formatDate } = useTimestampFormatter();
+  const formatEpisodeDate = (dateString: string | null) => {
+    if (!dateString) return 'Unknown date';
+    return formatDate(dateString, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  };
   const handleToggleExpanded = useCallback(
     () => onToggleExpanded(episode.guid),
     [onToggleExpanded, episode.guid]
@@ -362,7 +363,7 @@ function EpisodeRow({
             {/* Each separator leads its item so a wrapped line never ends on a bullet. */}
             <span className="whitespace-nowrap">
               {showWhitelistUi && <span aria-hidden="true" className="mr-2">•</span>}
-              {formatDate(episode.release_date)}
+              {formatEpisodeDate(episode.release_date)}
             </span>
             {episode.duration && (
               <span className="whitespace-nowrap">

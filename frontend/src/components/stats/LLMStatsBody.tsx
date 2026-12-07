@@ -7,7 +7,7 @@ import { BoltIcon } from '../icons';
 import ProcessingTimelineSummaryCard from '../ProcessingTimelineSummaryCard';
 import ProcessingStageLogs from '../ProcessingStageLogs';
 import SpeakerTimeBreakdown from '../SpeakerTimeBreakdown';
-import { formatBackendDateTime } from '../../utils/datetime';
+import { useTimestampFormatter } from '../../hooks/useTimestampFormatter';
 import {
   formatTimelineLabel,
   formatTimelineRange,
@@ -45,6 +45,7 @@ function getFallbackDurationSeconds(
 }
 
 export default function LLMStatsBody({ episodeGuid, onClose }: LLMStatsBodyProps) {
+  const { formatDateTime } = useTimestampFormatter();
   const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [expandedModelCalls, setExpandedModelCalls] = useState<Set<number>>(new Set());
   const [visibleRows, setVisibleRows] = useState(ROW_PAGE_SIZE);
@@ -75,7 +76,7 @@ export default function LLMStatsBody({ episodeGuid, onClose }: LLMStatsBodyProps
 
   const formatTimestamp = (timestamp: string | null) => {
     if (!timestamp) return 'N/A';
-    return formatBackendDateTime(timestamp);
+    return formatDateTime(timestamp);
   };
 
   const formatBytes = (bytes: number | null) => {

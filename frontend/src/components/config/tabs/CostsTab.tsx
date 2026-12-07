@@ -5,7 +5,7 @@ import ModalShell from '../../ModalShell';
 import { ChevronDownIcon } from '../../icons';
 import { costsApi } from '../../../services/api';
 import type { CostSummary, CallLog, EstimatedCostBackfillResult, TokenBackfillResult } from '../../../types';
-import { formatBackendDateTime } from '../../../utils/datetime';
+import { useTimestampFormatter } from '../../../hooks/useTimestampFormatter';
 import { Section } from '../shared';
 
 function MonthSelector({
@@ -143,6 +143,7 @@ function BackfillSummary({ result }: { result: TokenBackfillResult }) {
 }
 
 export default function CostsTab() {
+  const { formatDateTime } = useTimestampFormatter();
   const now = new Date();
   const [year, setYear] = useState(now.getFullYear());
   const [month, setMonth] = useState(now.getMonth() + 1);
@@ -444,7 +445,7 @@ export default function CostsTab() {
                       </td>
                       <td className="py-2 pr-4 text-right text-gray-600">{c.retry_attempts}</td>
                       <td className="py-2 text-right text-gray-600 text-xs whitespace-nowrap">
-                        {formatBackendDateTime(c.timestamp)}
+                        {formatDateTime(c.timestamp)}
                       </td>
                     </tr>
                   ))}

@@ -7,7 +7,7 @@ import type {
   JobManagerStatus,
 } from '../types';
 import { JobProgressBar } from '../components/JobProgress';
-import { formatBackendDateTime } from '../utils/datetime';
+import { useTimestampFormatter } from '../hooks/useTimestampFormatter';
 import { useCascade } from '../hooks/useCascade';
 import { JobCard } from '../components/jobs/JobCard';
 import {
@@ -24,9 +24,8 @@ function RunStat({ label, value }: { label: string; value: number }) {
   );
 }
 
-const formatDateTime = formatBackendDateTime;
-
 export default function JobsPage() {
+  const { formatDateTime } = useTimestampFormatter();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [managerStatus, setManagerStatus] = useState<JobManagerStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);

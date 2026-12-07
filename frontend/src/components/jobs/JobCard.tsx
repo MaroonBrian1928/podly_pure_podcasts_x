@@ -8,9 +8,9 @@ import {
 } from '../JobProgress';
 import {
   backendDateMs,
-  formatBackendDateTime,
   formatDuration,
 } from '../../utils/datetime';
+import { useTimestampFormatter } from '../../hooks/useTimestampFormatter';
 import { computeStageDurationMs } from '../../utils/jobStageDurations';
 import { buildProcessingProgressModel } from '../../utils/processingProgress';
 import ErrorTroubleshooter from '../ErrorTroubleshooter';
@@ -44,8 +44,6 @@ function StatusBadge({ status }: { status: string }) {
   );
 }
 
-const formatDateTime = formatBackendDateTime;
-
 interface JobCardProps {
   job: Job;
   isCancelling: boolean;
@@ -53,6 +51,7 @@ interface JobCardProps {
 }
 
 function JobCardBase({ job, isCancelling, onCancel }: JobCardProps) {
+  const { formatDateTime } = useTimestampFormatter();
   const now = useNow(job.status === 'running');
   const progressModel = buildProcessingProgressModel({
     status: job.status,

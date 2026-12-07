@@ -13,6 +13,8 @@ import { useAuth } from '../contexts/AuthContext';
 import { useAudioPlayer } from '../contexts/AudioPlayerContext';
 import { useCascade } from '../hooks/useCascade';
 import { useDelayedFlag } from '../hooks/useDelayedFlag';
+import { useTimestampMode } from '../hooks/useTimestampMode';
+import type { TimestampMode } from '../utils/datetime';
 import FadeImage from '../components/FadeImage';
 import type { WrappedSummary } from '../types';
 
@@ -84,15 +86,28 @@ const formatUsd = (amount: number) =>
 const weekdayName = (day: number, style: 'long' | 'short' = 'long') =>
   new Date(Date.UTC(2024, 0, 1 + day)).toLocaleString(undefined, { weekday: style, timeZone: 'UTC' });
 
-const hourLabel = (hour: number) =>
-  new Date(Date.UTC(2024, 0, 1, hour)).toLocaleString(undefined, { hour: 'numeric', timeZone: 'UTC' });
+const hourLabel = (hour: number, mode: TimestampMode) => {
+  const ref = new Date(Date.UTC(2024, 0, 1, hour));
+  if (mode === 'utc') {
+    const formatted = ref.toLocaleTimeString(undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZone: 'UTC',
+      hourCycle: 'h23',
+    });
+    return `${formatted} UTC`;
+  }
+  return ref.toLocaleString(undefined, { hour: 'numeric', timeZone: 'UTC' });
+};
 
-/** Release counts per local hour of the week: index weekday * 24 + hour, Monday first. */
-function localReleaseHours(releaseTimes: number[]): number[] {
+/** Release counts per hour of the week in the active timestamp mode: index weekday * 24 + hour, Monday first. */
+function releaseHours(releaseTimes: number[], mode: TimestampMode): number[] {
   const buckets = new Array<number>(7 * 24).fill(0);
   for (const seconds of releaseTimes) {
-    const local = new Date(seconds * 1000);
-    buckets[((local.getDay() + 6) % 7) * 24 + local.getHours()] += 1;
+    const date = new Date(seconds * 1000);
+    const day = mode === 'utc' ? date.getUTCDay() : date.getDay();
+    const hour = mode === 'utc' ? date.getUTCHours() : date.getHours();
+    buckets[((day + 6) % 7) * 24 + hour] += 1;
   }
   return buckets;
 }
@@ -143,7 +158,7 @@ function Kicker({ children }: { children: ReactNode }) {
   );
 }
 
-function buildSlides(data: WrappedSummary, whose: string): Slide[] {
+function buildSlides(data: WrappedSummary, whose: string, timestampMode: TimestampMode): Slide[] {
   const { totals } = data;
   const slides: Slide[] = [];
 
@@ -441,13 +456,13 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
     });
   }
 
-  const localHours = localReleaseHours(data.release_times);
-  if (localHours.some((count) => count > 0)) {
+  const hours = releaseHours(data.release_times, timestampMode);
+  if (hours.some((count) => count > 0)) {
     const byDay = [0, 1, 2, 3, 4, 5, 6].map((day) =>
-      localHours.slice(day * 24, day * 24 + 24).reduce((sum, n) => sum + n, 0)
+      hours.slice(day * 24, day * 24 + 24).reduce((sum, n) => sum + n, 0)
     );
     const topDay = byDay.indexOf(Math.max(...byDay));
-    const topDayHours = localHours.slice(topDay * 24, topDay * 24 + 24);
+    const topDayHours = hours.slice(topDay * 24, topDay * 24 + 24);
     const topHour = topDayHours.indexOf(Math.max(...topDayHours));
     const dayPeak = Math.max(...byDay, 1);
     slides.push({
@@ -460,7 +475,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
             {weekdayName(topDay)}
           </div>
           <p data-wrapped-item className="mt-3 text-base font-medium text-sky-800 text-balance">
-            is when your episodes land most, usually around {hourLabel(topHour)}.
+            is when your episodes land most, usually around {hourLabel(topHour, timestampMode)}.
           </p>
           <div
             data-wrapped-item
@@ -479,7 +494,9 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
               </div>
             ))}
           </div>
-          <p data-wrapped-item className="mt-4 text-xs text-gray-600">Release times shown in your time zone.</p>
+          <p data-wrapped-item className="mt-4 text-xs text-gray-600">
+            {timestampMode === 'utc' ? 'Release times shown in UTC.' : 'Release times shown in your time zone.'}
+          </p>
         </>
       ),
     });
@@ -584,6 +601,7 @@ function buildSlides(data: WrappedSummary, whose: string): Slide[] {
 export default function WrappedPage() {
   const { user, requireAuth } = useAuth();
   const { currentEpisode } = useAudioPlayer();
+  const { mode: timestampMode } = useTimestampMode();
   const [year, setYear] = useState<number | undefined>(undefined);
   const [scopeUser, setScopeUser] = useState<string>('');
   const [index, setIndex] = useState(0);
@@ -613,8 +631,8 @@ export default function WrappedPage() {
   }, [data, requireAuth, user?.id]);
 
   const slides = useMemo(
-    () => (data && data.totals.episodes > 0 ? buildSlides(data, whose) : []),
-    [data, whose]
+    () => (data && data.totals.episodes > 0 ? buildSlides(data, whose, timestampMode) : []),
+    [data, whose, timestampMode]
   );
   const count = slides.length;
   const current = slides[Math.min(index, Math.max(count - 1, 0))];
