@@ -130,14 +130,21 @@ CLASSIFIER_OUTPUT_FORMAT=spans
 ```
 
 - `CLASSIFIER_MAX_CHUNK_SECONDS`: optional duration-based chunk ceiling in
-  seconds. Leave unset for default segment-count chunking. If a chunk exceeds
-  token or TPM limits, Podly shrinks and splits it automatically.
+  seconds (must be greater than `0`). Leave unset for default segment-count
+  chunking. If a chunk exceeds token or TPM limits, Podly shrinks and splits it
+  automatically.
 - `CLASSIFIER_CHUNK_OVERLAP_SECONDS`: overlap in seconds between adjacent
-  duration-based chunks (default `0`; `900` in the whole-episode preset).
+  duration-based chunks (default `0`; `900` in the whole-episode preset). Must
+  be `>= 0` and strictly less than `CLASSIFIER_MAX_CHUNK_SECONDS` when duration
+  chunking is enabled.
 - `CLASSIFIER_OUTPUT_FORMAT`: `offsets` (default) or `spans`. In `spans` mode,
   the model returns start/end timestamp spans mapped to transcript segments by
   segment midpoint, using the interleaved speaker + INA stream when both are
-  available and CSV otherwise.
+  available and CSV otherwise. Spans meeting `min_confidence` are stored with
+  label `ad` and removed from the audio; below-threshold spans are also stored
+  as `Identification` rows with label `ad_candidate` (shown as **possible ad**
+  in the episode stats Identifications tab) for inspection and are not cut from
+  the audio.
 
 ## UI flags
 

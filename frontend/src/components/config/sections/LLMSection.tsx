@@ -1,11 +1,11 @@
 import { toast } from 'react-hot-toast';
 import { configApi } from '../../../services/api';
 import { useConfigContext } from '../ConfigContext';
+import { getClassifierChunkValidationErrors } from '../../../hooks/useConfigState';
 import { Section, Field, ToggleField, SaveButton, TestButton } from '../shared';
 import type { LLMConfig } from '../../../types';
 
 const LLM_MODEL_ALIASES: string[] = [
-  'openai/gpt-5-mini',
   'openai/gpt-4',
   'openai/gpt-4o',
   'anthropic/claude-3.5-sonnet',
@@ -39,6 +39,9 @@ export default function LLMSection() {
   const classifierOutputFormatReadOnly = isFieldReadOnly('llm.classifier_output_format');
   const classifierMaxChunkReadOnly = isFieldReadOnly('llm.classifier_max_chunk_seconds');
   const classifierChunkOverlapReadOnly = isFieldReadOnly('llm.classifier_chunk_overlap_seconds');
+  const { maxChunkError, overlapError, firstError: classifierValidationError } =
+    getClassifierChunkValidationErrors(pending.llm);
+  const maxChunkSeconds = pending.llm?.classifier_max_chunk_seconds ?? null;
 
   const isWholeEpisodePresetActive =
     pending.llm?.classifier_max_chunk_seconds === 7200 &&
@@ -204,7 +207,7 @@ export default function LLMSection() {
               envMeta={getEnvHint('llm.classifier_max_chunk_seconds')}
             >
               <input
-                className="input"
+                className={`input ${maxChunkError ? 'border-red-500 focus:border-red-500' : ''}`}
                 type="number"
                 min={1}
                 placeholder="Segment-count chunking"
@@ -215,18 +218,27 @@ export default function LLMSection() {
                     numberOrNull(e.target.value)
                   )
                 }
+                aria-invalid={Boolean(maxChunkError)}
                 disabled={classifierMaxChunkReadOnly}
               />
+              {maxChunkError ? (
+                <p className="mt-1 text-xs text-red-600">{maxChunkError}</p>
+              ) : null}
             </Field>
             <Field
               label="Chunk overlap (seconds)"
-              hint="Overlap between adjacent duration-based chunks (e.g. 900 for 15 minutes)."
+              hint="Overlap between adjacent duration-based chunks (e.g. 900 for 15 minutes). Must be less than max chunk duration."
               envMeta={getEnvHint('llm.classifier_chunk_overlap_seconds')}
             >
               <input
-                className="input"
+                className={`input ${overlapError ? 'border-red-500 focus:border-red-500' : ''}`}
                 type="number"
                 min={0}
+                max={
+                  maxChunkSeconds !== null && maxChunkSeconds > 1
+                    ? maxChunkSeconds - 1
+                    : undefined
+                }
                 value={pending?.llm?.classifier_chunk_overlap_seconds ?? 0}
                 onChange={(e) =>
                   setField(
@@ -234,8 +246,12 @@ export default function LLMSection() {
                     e.target.value === '' ? 0 : Number(e.target.value)
                   )
                 }
+                aria-invalid={Boolean(overlapError)}
                 disabled={classifierChunkOverlapReadOnly}
               />
+              {overlapError ? (
+                <p className="mt-1 text-xs text-red-600">{overlapError}</p>
+              ) : null}
             </Field>
           </div>
 
@@ -381,7 +397,11 @@ export default function LLMSection() {
         </div>
       </Section>
 
-      <SaveButton onSave={handleSave} isPending={isSaving} />
+      <SaveButton
+        onSave={handleSave}
+        isPending={isSaving}
+        disabled={Boolean(classifierValidationError)}
+      />
 
       <datalist id="llm-model-datalist">
         {LLM_MODEL_ALIASES.map((m) => (

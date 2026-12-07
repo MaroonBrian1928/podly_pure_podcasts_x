@@ -35,6 +35,45 @@ const valuesDiffer = (a: unknown, b: unknown): boolean => {
   return true;
 };
 
+export interface ClassifierChunkValidationErrors {
+  maxChunkError: string | null;
+  overlapError: string | null;
+  firstError: string | null;
+}
+
+export function getClassifierChunkValidationErrors(
+  llm: LLMConfig | undefined
+): ClassifierChunkValidationErrors {
+  const maxChunk = llm?.classifier_max_chunk_seconds;
+  const overlap = llm?.classifier_chunk_overlap_seconds ?? 0;
+
+  let maxChunkError: string | null = null;
+  if (maxChunk !== null && maxChunk !== undefined) {
+    if (!Number.isInteger(maxChunk) || maxChunk <= 0) {
+      maxChunkError = 'Max chunk duration must be a positive whole number.';
+    }
+  }
+
+  let overlapError: string | null = null;
+  if (!Number.isInteger(overlap) || overlap < 0) {
+    overlapError = 'Chunk overlap must be 0 or greater.';
+  } else if (
+    maxChunk !== null &&
+    maxChunk !== undefined &&
+    Number.isInteger(maxChunk) &&
+    maxChunk > 0 &&
+    overlap >= maxChunk
+  ) {
+    overlapError = 'Chunk overlap must be less than max chunk duration.';
+  }
+
+  return {
+    maxChunkError,
+    overlapError,
+    firstError: maxChunkError ?? overlapError,
+  };
+}
+
 export interface ConnectionStatus {
   status: 'loading' | 'ok' | 'error';
   message: string;
@@ -342,6 +381,11 @@ export function useConfigState(): UseConfigStateReturn {
 
   const handleSave = () => {
     if (saveMutation.isPending) {
+      return;
+    }
+    const { firstError } = getClassifierChunkValidationErrors(pending?.llm);
+    if (firstError) {
+      toast.error(firstError);
       return;
     }
     const envConflicts = getEnvManagedConflicts();
