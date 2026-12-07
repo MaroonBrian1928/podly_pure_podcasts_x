@@ -4,6 +4,7 @@ from unittest import mock
 
 import app.jobs_manager as jobs_manager_module
 from app.extensions import db
+from app.job_eta import clear_stage_rate_cache
 from app.jobs_manager import JobsManager
 from app.models import Feed, Post, ProcessingJob
 from app.routes.jobs_routes import jobs_bp
@@ -37,8 +38,21 @@ def test_cancel_queued_jobs_returns_manager_result(app):
 
 
 def test_active_jobs_uses_rust_when_available(app):
+    clear_stage_rate_cache()
     app.testing = True
     app.register_blueprint(jobs_bp)
+
+    with app.app_context():
+        db.session.add(
+            ProcessingJob(
+                id="job-1",
+                post_guid="guid-1",
+                status="running",
+                current_step=1,
+                total_steps=4,
+            )
+        )
+        db.session.commit()
 
     rust_jobs = [{"job_id": "job-1", "status": "running"}]
     with (
@@ -58,6 +72,7 @@ def test_active_jobs_uses_rust_when_available(app):
     assert payload[0]["estimated_remaining_seconds"] > 0
     assert payload[0]["eta_at"] is not None
     assert payload[0]["estimate_basis"] == "fallback"
+    assert payload[0]["is_overrun"] is False
     assert rust_mock.call_args.kwargs["limit"] == 7
     manager_mock.assert_not_called()
 
@@ -84,6 +99,7 @@ def test_all_jobs_uses_rust_when_available(app):
             "estimated_remaining_seconds": None,
             "eta_at": None,
             "estimate_basis": None,
+            "is_overrun": None,
         }
     ]
     assert rust_mock.call_args.kwargs["limit"] == 9
@@ -114,19 +130,25 @@ def test_all_jobs_falls_back_when_rust_unavailable(app):
             "estimated_remaining_seconds": None,
             "eta_at": None,
             "estimate_basis": None,
+            "is_overrun": None,
         }
     ]
     manager_mock.return_value.list_all_jobs_detailed.assert_called_once_with(limit=100)
 
 
 def test_active_jobs_returns_history_based_estimates_and_queue_etas(app, monkeypatch):
+    clear_stage_rate_cache()
     app.testing = True
     app.register_blueprint(jobs_bp)
     monkeypatch.setattr(jobs_manager_module, "_scheduler_app_context", app.app_context)
 
     base = datetime(2026, 6, 1, 10, 0, 0)
     with app.app_context():
-        feed = Feed(title="F", rss_url="https://example.com/eta-route.xml")
+        feed = Feed(
+            title="F",
+            rss_url="https://example.com/eta-route.xml",
+            ad_detection_strategy="llm",
+        )
         db.session.add(feed)
         db.session.commit()
 
@@ -234,56 +256,28 @@ def test_active_jobs_returns_history_based_estimates_and_queue_etas(app, monkeyp
     assert by_id["p-first"]["estimated_total_seconds"] == 120.0
     assert by_id["p-first"]["estimated_remaining_seconds"] == 120.0
     assert by_id["p-first"]["estimate_basis"] == "history"
+    assert by_id["p-first"]["is_overrun"] is False
     assert by_id["p-second"]["estimated_total_seconds"] == 120.0
     assert by_id["p-second"]["estimate_basis"] == "history"
-    # p-first was created earlier so worker picks it first -> p-second finishes later
     assert by_id["p-second"]["eta_at"] > by_id["p-first"]["eta_at"]
 
 
-def test_job_manager_status_includes_queue_eta_summary(app):
+def test_job_manager_status_uses_rust_without_running_estimator(app):
     app.testing = True
     app.register_blueprint(jobs_bp)
 
-    base = datetime(2026, 6, 1, 10, 0, 0)
-    with app.app_context():
-        feed = Feed(title="Status Feed", rss_url="https://example.com/status.xml")
-        db.session.add(feed)
-        db.session.commit()
-        db.session.add(
-            Post(
-                feed_id=feed.id,
-                guid="status-guid",
-                title="Status Episode",
-                download_url="https://example.com/status.mp3",
-                duration=1800,
-                whitelisted=True,
-            )
-        )
-        db.session.add(
-            ProcessingJob(
-                id="status-pending",
-                post_guid="status-guid",
-                status="pending",
-                current_step=0,
-                total_steps=4,
-                created_at=base,
-            )
-        )
-        db.session.commit()
-
-        with mock.patch(
+    with (
+        mock.patch(
             "app.routes.jobs_routes.try_get_jobs_manager_status",
             return_value={"run": None},
-        ):
-            response = app.test_client().get("/api/job-manager/status")
+        ),
+        mock.patch("app.job_eta.compute_active_job_estimates") as eta_mock,
+    ):
+        response = app.test_client().get("/api/job-manager/status")
 
     assert response.status_code == 200
-    payload = response.get_json()
-    assert payload["run"] is None
-    assert payload["queue_eta"]["active_jobs"] == 1
-    assert payload["queue_eta"]["total_remaining_seconds"] > 0
-    assert payload["queue_eta"]["eta_at"] is not None
-    assert payload["queue_eta"]["estimate_basis"] == "fallback"
+    assert response.get_json() == {"run": None}
+    eta_mock.assert_not_called()
 
 
 def test_cancel_queued_jobs_returns_500_on_error(app):

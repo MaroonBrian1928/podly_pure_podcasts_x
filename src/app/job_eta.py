@@ -1,62 +1,75 @@
 """Time estimates and queue ETAs for podcast processing jobs.
 
 Computes per-stage processing rates (seconds of work per minute of episode
-audio) from recent completed jobs' ``stage_history`` and combines them with the
-worker's actual dequeue order to produce per-job time estimates and queue ETAs.
+audio) per pipeline from recent completed jobs' ``stage_history`` and applies
+them over the worker's actual execution order: one running job at a time, then
+pending jobs strictly FIFO by ``created_at ASC`` (see ``dequeue_job_action`` in
+``app/writer/actions/jobs.py``).
 
-Worker model:
-    ``JobsManager`` runs a single worker thread guarded by
-    ``_global_processing_lock`` and dequeues pending jobs strictly FIFO by
-    ``created_at ASC`` (see ``dequeue_job_action`` in
-    ``app/writer/actions/jobs.py``). ``estimate_queue`` defaults to
-    ``worker_count=1`` and orders pending jobs by ``(-priority, created_at,
-    job_id)``, which reduces to exact ``created_at ASC`` when all pending jobs
-    share the same priority while also honoring explicit priority ordering if
-    provided.
+Per-pipeline stage rates are cached in-process keyed on the database binding
+and the newest completed job timestamp/count, so repeated 1s UI polls avoid
+re-fetching and JSON-decoding completed job histories while nothing has
+finished.
 """
 
 from __future__ import annotations
 
-import heapq
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from typing import Any, Literal
 
-from app.models import Post, ProcessingJob
+from sqlalchemy import func
+
+from app.models import Feed, Post, ProcessingJob
 
 EstimateBasis = Literal["history", "fallback"]
+PipelineName = Literal["llm", "chapter", "chapter_insert"]
 
 ACTIVE_JOB_STATUSES: frozenset[str] = frozenset({"pending", "running"})
 
-# Rolling window of recent completed samples used per stage.
 HISTORY_SAMPLES_PER_STAGE = 50
-# Fetch more completed rows than HISTORY_SAMPLES_PER_STAGE so jobs missing
-# stage_history or duration don't starve the median.
 HISTORY_JOB_FETCH_LIMIT = 250
 
-# Fixed-seconds fallback per stage when there is no history for that stage or
-# when the target episode has no known duration.
-DEFAULT_STAGE_SECONDS: dict[int, float] = {
-    1: 15.0,  # Downloading episode
-    2: 90.0,  # Transcribing audio / reading or resolving chapters
-    3: 45.0,  # Identifying ads / filtering or generating chapters
-    4: 30.0,  # Processing audio
-    5: 15.0,  # Generating chapters (LLM pipeline optional step 5)
+# Fixed-seconds fallback per (pipeline, step) when history or duration is absent.
+DEFAULT_STAGE_SECONDS: dict[PipelineName, dict[int, float]] = {
+    "llm": {
+        1: 15.0,  # Downloading episode
+        2: 90.0,  # Transcribing audio
+        3: 45.0,  # Identifying ads
+        4: 30.0,  # Processing audio
+        5: 15.0,  # Generating chapters
+    },
+    "chapter": {
+        1: 15.0,  # Downloading episode
+        2: 3.0,  # Reading chapters
+        3: 2.0,  # Chapters filtered
+        4: 20.0,  # Processing audio
+    },
+    "chapter_insert": {
+        1: 15.0,  # Downloading episode
+        2: 10.0,  # Resolving chapters
+        3: 30.0,  # Generating chapters / transcribing fallback
+        4: 20.0,  # Copying audio and writing chapters
+    },
 }
 DEFAULT_UNKNOWN_STAGE_SECONDS = 20.0
 
-# Minimum predicted duration for a single stage when derived from history.
 MIN_STAGE_SECONDS = 1.0
-# Floor for a running stage's remaining time when elapsed time exceeds its
-# estimate so remaining time stays small and positive, never negative.
+# Small floor used in cumulative queue math when a running stage overruns.
 MIN_RUNNING_REMAINING_SECONDS = 5.0
 
-# JobsManager runs a single sequential processing worker.
-DEFAULT_WORKER_COUNT = 1
+# Sample filters to exclude instant cache/reuse no-ops and timestamp artifacts.
+MIN_VALID_STAGE_SECONDS = 0.5
+# Real Whisper transcription takes at least a couple seconds and > ~0.15 s/min;
+# keep-transcript reprocesses return saved DB segments in milliseconds.
+MIN_TRANSCRIPTION_STAGE_SECONDS = 2.0
+MIN_TRANSCRIPTION_SEC_PER_MIN = 0.15
 
 _COMPLETION_STEP_PREFIX = "processing complete"
+_REUSE_STEP_MARKERS = ("reus", "cached", "skipped")
 
 
 @dataclass(frozen=True)
@@ -64,6 +77,8 @@ class CompletedJobSample:
     stage_history: list[dict[str, Any]] | None
     completed_at: datetime | None
     duration_seconds: float | None
+    pipeline: PipelineName = "llm"
+    total_steps: int | None = None
 
 
 @dataclass(frozen=True)
@@ -76,7 +91,7 @@ class JobEstimateInput:
     created_at: datetime | None = None
     started_at: datetime | None = None
     duration_seconds: float | None = None
-    priority: int = 0
+    pipeline: PipelineName = "llm"
 
 
 @dataclass(frozen=True)
@@ -85,6 +100,7 @@ class JobEstimate:
     estimated_remaining_seconds: float
     eta_at: str
     estimate_basis: EstimateBasis
+    is_overrun: bool = False
 
     def to_fields(self) -> dict[str, Any]:
         return {
@@ -92,22 +108,7 @@ class JobEstimate:
             "estimated_remaining_seconds": self.estimated_remaining_seconds,
             "eta_at": self.eta_at,
             "estimate_basis": self.estimate_basis,
-        }
-
-
-@dataclass(frozen=True)
-class QueueEtaSummary:
-    total_remaining_seconds: float
-    eta_at: str | None
-    estimate_basis: EstimateBasis | None
-    active_jobs: int
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "total_remaining_seconds": self.total_remaining_seconds,
-            "eta_at": self.eta_at,
-            "estimate_basis": self.estimate_basis,
-            "active_jobs": self.active_jobs,
+            "is_overrun": self.is_overrun,
         }
 
 
@@ -116,7 +117,21 @@ EMPTY_ESTIMATE_FIELDS: dict[str, None] = {
     "estimated_remaining_seconds": None,
     "eta_at": None,
     "estimate_basis": None,
+    "is_overrun": None,
 }
+
+# In-process cache for per-pipeline stage rates keyed by DB identity and
+# (newest completed_at, completed_count).
+_RATE_CACHE_LOCK = Lock()
+_RATE_CACHE: dict[
+    str, tuple[tuple[datetime | None, int], dict[str, dict[int, float]]]
+] = {}
+
+
+def clear_stage_rate_cache() -> None:
+    """Clear the in-process stage rate cache (useful in tests)."""
+    with _RATE_CACHE_LOCK:
+        _RATE_CACHE.clear()
 
 
 def _utc_now_naive() -> datetime:
@@ -127,9 +142,11 @@ def _normalize_utc_naive(value: datetime | str | None) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        if value.tzinfo is not None:
-            return value.astimezone(UTC).replace(tzinfo=None)
-        return value
+        return (
+            value.astimezone(UTC).replace(tzinfo=None)
+            if value.tzinfo is not None
+            else value
+        )
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -140,9 +157,11 @@ def _normalize_utc_naive(value: datetime | str | None) -> datetime | None:
             parsed = datetime.fromisoformat(text)
         except ValueError:
             return None
-        if parsed.tzinfo is not None:
-            return parsed.astimezone(UTC).replace(tzinfo=None)
-        return parsed
+        return (
+            parsed.astimezone(UTC).replace(tzinfo=None)
+            if parsed.tzinfo is not None
+            else parsed
+        )
     return None
 
 
@@ -162,23 +181,67 @@ def _effective_duration_seconds(
     return None
 
 
-def _is_completion_marker(entry: Mapping[str, Any]) -> bool:
-    step_name = entry.get("step_name")
-    if not isinstance(step_name, str):
-        return False
-    return step_name.strip().lower().startswith(_COMPLETION_STEP_PREFIX)
+def infer_pipeline(
+    ad_detection_strategy: str | None = None,
+    stage_history: Sequence[Mapping[str, Any]] | None = None,
+    total_steps: int | None = None,
+) -> PipelineName:
+    """Identify which processing pipeline produced or will run a job.
+
+    Prefers observed step names in ``stage_history`` (accurate even if a feed's
+    strategy was changed later), falling back to ``Feed.ad_detection_strategy``
+    and ``total_steps``.
+    """
+    if stage_history:
+        for entry in stage_history:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_name = entry.get("step_name")
+            if not isinstance(raw_name, str):
+                continue
+            name = raw_name.lower()
+            if (
+                "resolving chapters" in name
+                or "chapters resolved" in name
+                or "copying audio and writing chapters" in name
+                or "chapter generation" in name
+            ):
+                return "chapter_insert"
+            if "reading chapters" in name or "chapters filtered" in name:
+                return "chapter"
+            if (
+                "transcribing audio" in name
+                or "identifying ads" in name
+                or "generating chapters" in name
+            ):
+                return "llm"
+
+    if ad_detection_strategy in ("llm", "chapter", "chapter_insert"):
+        return ad_detection_strategy
+    if total_steps is not None and total_steps >= 5:
+        return "llm"
+    return "llm"
+
+
+def _step_name_lower(entry: Mapping[str, Any]) -> str:
+    raw = entry.get("step_name")
+    return raw.strip().lower() if isinstance(raw, str) else ""
+
+
+def _is_transcription_stage(pipeline: PipelineName, step: int, step_name: str) -> bool:
+    return (pipeline == "llm" and step == 2) or "transcrib" in step_name
 
 
 def extract_stage_durations(
     stage_history: Sequence[Mapping[str, Any]] | None,
     completed_at: datetime | str | None,
-) -> dict[int, float]:
-    """Compute per-stage durations in seconds from a completed job's history.
+) -> dict[int, tuple[float, str]]:
+    """Return ``{step: (duration_seconds, lower_step_name)}`` for ``step >= 1``.
 
     Mirrors ``computeStageDurationMs`` in ``frontend/src/utils/jobStageDurations.ts``:
-    uses the latest entry for each stage (``step >= 1``), ending at the next
-    history entry's ``started_at`` or ``completed_at`` for the final entry.
-    Excludes step 0 (Queued) and zero-duration completion markers.
+    uses the latest entry for each stage, ending at the next entry's
+    ``started_at`` or ``completed_at`` for the final entry. Excludes step 0
+    (Queued) and terminal completion markers.
     """
     if not stage_history:
         return {}
@@ -189,15 +252,14 @@ def extract_stage_durations(
         if not isinstance(entry, Mapping):
             continue
         raw_step = entry.get("step")
-        if isinstance(raw_step, bool) or not isinstance(raw_step, int):
-            continue
-        if raw_step < 1:
+        if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 1:
             continue
         latest_index_by_step[raw_step] = idx
 
-    durations: dict[int, float] = {}
+    durations: dict[int, tuple[float, str]] = {}
     for step, idx in latest_index_by_step.items():
         entry = stage_history[idx]
+        step_name = _step_name_lower(entry)
         start_dt = _normalize_utc_naive(entry.get("started_at"))
         if start_dt is None:
             continue
@@ -209,77 +271,100 @@ def extract_stage_durations(
                 else None
             )
         else:
-            if _is_completion_marker(entry):
+            if step_name.startswith(_COMPLETION_STEP_PREFIX):
                 continue
             end_dt = completed_dt
         if end_dt is None:
             continue
         elapsed = (end_dt - start_dt).total_seconds()
         if elapsed > 0:
-            durations[step] = elapsed
+            durations[step] = (elapsed, step_name)
 
     return durations
 
 
-def build_stage_rates(
+def build_stage_rates_by_pipeline(
     samples: Iterable[CompletedJobSample],
     *,
     max_samples_per_stage: int = HISTORY_SAMPLES_PER_STAGE,
-) -> dict[int, float]:
-    """Return median processing seconds per minute of episode audio per stage.
+) -> dict[str, dict[int, float]]:
+    """Return median processing seconds per audio-minute per ``(pipeline, step)``.
 
-    ``samples`` should be ordered newest-first so each stage uses at most the
-    most recent ``max_samples_per_stage`` observations.
+    Skips stages that reused a saved transcript/cache or recorded implausibly
+    tiny durations so medians reflect real processing runs of the same pipeline.
     """
-    rates_by_step: dict[int, list[float]] = {}
+    buckets: dict[str, dict[int, list[float]]] = {}
     for sample in samples:
         if sample.duration_seconds is None or sample.duration_seconds <= 0:
             continue
         audio_minutes = sample.duration_seconds / 60.0
+        pipeline = infer_pipeline(
+            sample.pipeline, sample.stage_history, sample.total_steps
+        )
         stage_durations = extract_stage_durations(
             sample.stage_history, sample.completed_at
         )
-        for step, seconds in stage_durations.items():
-            bucket = rates_by_step.setdefault(step, [])
-            if len(bucket) < max_samples_per_stage:
-                bucket.append(seconds / audio_minutes)
+        pipeline_buckets = buckets.setdefault(pipeline, {})
+        for step, (seconds, step_name) in stage_durations.items():
+            if seconds < MIN_VALID_STAGE_SECONDS:
+                continue
+            if any(marker in step_name for marker in _REUSE_STEP_MARKERS):
+                continue
+            rate = seconds / audio_minutes
+            if _is_transcription_stage(pipeline, step, step_name) and (
+                seconds < MIN_TRANSCRIPTION_STAGE_SECONDS
+                or rate < MIN_TRANSCRIPTION_SEC_PER_MIN
+            ):
+                continue
+            values = pipeline_buckets.setdefault(step, [])
+            if len(values) < max_samples_per_stage:
+                values.append(rate)
 
     return {
-        step: float(statistics.median(values))
-        for step, values in rates_by_step.items()
-        if values
+        pipeline: {
+            step: float(statistics.median(values))
+            for step, values in step_map.items()
+            if values
+        }
+        for pipeline, step_map in buckets.items()
     }
 
 
 def _stage_started_at(
     stage_history: Sequence[Mapping[str, Any]] | None,
     step: int,
-    fallback_started_at: datetime | None,
 ) -> datetime | None:
-    if stage_history:
-        for entry in reversed(stage_history):
-            if not isinstance(entry, Mapping):
-                continue
-            raw_step = entry.get("step")
-            if isinstance(raw_step, int) and not isinstance(raw_step, bool):
-                if raw_step == step:
-                    parsed = _normalize_utc_naive(entry.get("started_at"))
-                    if parsed is not None:
-                        return parsed
-    return fallback_started_at
+    if not stage_history:
+        return None
+    for entry in reversed(stage_history):
+        if not isinstance(entry, Mapping):
+            continue
+        raw_step = entry.get("step")
+        if isinstance(raw_step, int) and not isinstance(raw_step, bool):
+            if raw_step == step:
+                return _normalize_utc_naive(entry.get("started_at"))
+    return None
+
+
+def _default_stage_seconds(pipeline: PipelineName, step: int) -> float:
+    return DEFAULT_STAGE_SECONDS.get(pipeline, {}).get(
+        step, DEFAULT_UNKNOWN_STAGE_SECONDS
+    )
 
 
 def estimate_single_job(
     job: JobEstimateInput,
-    stage_rates: Mapping[int, float],
+    stage_rates_by_pipeline: Mapping[str, Mapping[int, float]],
     *,
     now: datetime | None = None,
-) -> tuple[float, float, EstimateBasis]:
-    """Return ``(estimated_total_seconds, estimated_remaining_seconds, basis)``."""
+) -> tuple[float, float, EstimateBasis, bool]:
+    """Return ``(total_seconds, remaining_seconds, basis, is_overrun)``."""
     now_dt = _normalize_utc_naive(now) or _utc_now_naive()
     current_step = int(job.current_step or 0)
     total_steps = max(int(job.total_steps or 4), current_step, 1)
     stages = list(range(1, total_steps + 1))
+    pipeline = infer_pipeline(job.pipeline, job.stage_history, total_steps)
+    stage_rates = stage_rates_by_pipeline.get(pipeline, {})
 
     audio_minutes = (
         job.duration_seconds / 60.0
@@ -296,9 +381,7 @@ def estimate_single_job(
             )
             history_stages_used += 1
         else:
-            stage_estimates[step] = DEFAULT_STAGE_SECONDS.get(
-                step, DEFAULT_UNKNOWN_STAGE_SECONDS
-            )
+            stage_estimates[step] = _default_stage_seconds(pipeline, step)
 
     basis: EstimateBasis = (
         "history"
@@ -306,6 +389,7 @@ def estimate_single_job(
         else "fallback"
     )
     total_seconds = sum(stage_estimates.values())
+    is_overrun = False
 
     if job.status == "running":
         if current_step <= 0:
@@ -315,26 +399,30 @@ def estimate_single_job(
                 if started_dt is not None
                 else 0.0
             )
-            remaining_seconds = max(
-                MIN_RUNNING_REMAINING_SECONDS, total_seconds - elapsed
-            )
+            raw_remaining = total_seconds - elapsed
+            is_overrun = raw_remaining < 0
+            remaining_seconds = max(MIN_RUNNING_REMAINING_SECONDS, raw_remaining)
         else:
-            stage_start = _stage_started_at(
-                job.stage_history,
-                current_step,
-                _normalize_utc_naive(job.started_at),
-            )
+            stage_start = _stage_started_at(job.stage_history, current_step)
+            if stage_start is None:
+                # For step 1 we can fall back to job.started_at, but never for
+                # later stages where job.started_at includes prior stages. In
+                # either case, missing stage-start history makes this rough.
+                basis = "fallback"
+                if current_step == 1:
+                    stage_start = _normalize_utc_naive(job.started_at)
             elapsed = (
                 max(0.0, (now_dt - stage_start).total_seconds())
                 if stage_start is not None
                 else 0.0
             )
             current_est = stage_estimates.get(
-                current_step,
-                DEFAULT_STAGE_SECONDS.get(current_step, DEFAULT_UNKNOWN_STAGE_SECONDS),
+                current_step, _default_stage_seconds(pipeline, current_step)
             )
+            raw_current_remaining = current_est - elapsed
+            is_overrun = stage_start is not None and raw_current_remaining < 0
             current_remaining = max(
-                MIN_RUNNING_REMAINING_SECONDS, current_est - elapsed
+                MIN_RUNNING_REMAINING_SECONDS, raw_current_remaining
             )
             future_remaining = sum(
                 stage_estimates[s] for s in stages if s > current_step
@@ -343,45 +431,34 @@ def estimate_single_job(
     else:
         remaining_seconds = total_seconds
 
-    return round(total_seconds, 1), round(remaining_seconds, 1), basis
+    return round(total_seconds, 1), round(remaining_seconds, 1), basis, is_overrun
 
 
 def estimate_queue(
     jobs: Sequence[JobEstimateInput],
-    stage_rates: Mapping[int, float],
+    stage_rates_by_pipeline: Mapping[str, Mapping[int, float]],
     *,
     now: datetime | None = None,
-    worker_count: int = DEFAULT_WORKER_COUNT,
-) -> tuple[dict[str, JobEstimate], QueueEtaSummary]:
-    """Compute per-job estimates and cumulative queue ETAs for active jobs.
+) -> dict[str, JobEstimate]:
+    """Compute per-job estimates and cumulative FIFO queue ETAs for active jobs.
 
-    Running jobs occupy worker slots immediately; pending jobs are scheduled in
-    worker-pickup order: highest ``priority`` first, then oldest ``created_at``
-    first (FIFO), breaking ties by ``job_id``.
+    Matches ``dequeue_job_action``: one running job at a time (no pending job
+    dequeues while any job is running), followed by pending jobs strictly FIFO
+    by ``created_at ASC`` (breaking ties by ``job_id``).
     """
     now_dt = _normalize_utc_naive(now) or _utc_now_naive()
-    slots = max(1, int(worker_count))
-
     running_jobs = [j for j in jobs if j.status == "running"]
-    pending_jobs = [j for j in jobs if j.status == "pending"]
-
-    if not running_jobs and not pending_jobs:
-        return (
-            {},
-            QueueEtaSummary(
-                total_remaining_seconds=0.0,
-                eta_at=None,
-                estimate_basis=None,
-                active_jobs=0,
-            ),
-        )
+    pending_jobs = sorted(
+        (j for j in jobs if j.status == "pending"),
+        key=lambda j: (_normalize_utc_naive(j.created_at) or datetime.max, j.job_id),
+    )
 
     estimates: dict[str, JobEstimate] = {}
-    running_offsets: list[float] = []
+    cumulative_offset = 0.0
 
     for job in running_jobs:
-        total_sec, remaining_sec, basis = estimate_single_job(
-            job, stage_rates, now=now_dt
+        total_sec, remaining_sec, basis, is_overrun = estimate_single_job(
+            job, stage_rates_by_pipeline, now=now_dt
         )
         eta_dt = now_dt + timedelta(seconds=round(remaining_sec))
         estimates[job.job_id] = JobEstimate(
@@ -389,75 +466,50 @@ def estimate_queue(
             estimated_remaining_seconds=remaining_sec,
             eta_at=_format_utc_iso(eta_dt),
             estimate_basis=basis,
+            is_overrun=is_overrun,
         )
-        running_offsets.append(remaining_sec)
+        cumulative_offset = max(cumulative_offset, remaining_sec)
 
-    # Worker slots free up as running jobs finish. If more jobs are running
-    # than `slots`, a slot only opens once the excess finishes.
-    running_offsets.sort()
-    if len(running_offsets) < slots:
-        worker_free: list[float] = [0.0] * (slots - len(running_offsets)) + list(
-            running_offsets
+    for job in pending_jobs:
+        total_sec, _remaining_sec, basis, _is_overrun = estimate_single_job(
+            job, stage_rates_by_pipeline, now=now_dt
         )
-    else:
-        worker_free = list(running_offsets[-slots:])
-    heapq.heapify(worker_free)
-
-    ordered_pending = sorted(
-        pending_jobs,
-        key=lambda j: (
-            -int(j.priority),
-            _normalize_utc_naive(j.created_at) or datetime.max,
-            j.job_id,
-        ),
-    )
-
-    for job in ordered_pending:
-        total_sec, _remaining_sec, basis = estimate_single_job(
-            job, stage_rates, now=now_dt
-        )
-        start_offset = heapq.heappop(worker_free)
-        finish_offset = start_offset + total_sec
-        heapq.heappush(worker_free, finish_offset)
-        eta_dt = now_dt + timedelta(seconds=round(finish_offset))
+        cumulative_offset += total_sec
+        eta_dt = now_dt + timedelta(seconds=round(cumulative_offset))
         estimates[job.job_id] = JobEstimate(
             estimated_total_seconds=total_sec,
             estimated_remaining_seconds=total_sec,
             eta_at=_format_utc_iso(eta_dt),
             estimate_basis=basis,
+            is_overrun=False,
         )
 
-    makespan = round(max(worker_free), 1)
-    summary_eta = _format_utc_iso(now_dt + timedelta(seconds=round(makespan)))
-    summary_basis: EstimateBasis = (
-        "history"
-        if all(est.estimate_basis == "history" for est in estimates.values())
-        else "fallback"
-    )
-    summary = QueueEtaSummary(
-        total_remaining_seconds=makespan,
-        eta_at=summary_eta,
-        estimate_basis=summary_basis,
-        active_jobs=len(estimates),
-    )
-    return estimates, summary
+    return estimates
 
 
-def load_stage_rates(
+def _cache_key_for_session(session: Any) -> str:
+    bind = session.get_bind()
+    engine = getattr(bind, "engine", bind)
+    url = getattr(engine, "url", "")
+    return f"{id(engine)}:{url}"
+
+
+def _fetch_completed_job_samples(
     session: Any,
     *,
-    max_samples_per_stage: int = HISTORY_SAMPLES_PER_STAGE,
     fetch_limit: int = HISTORY_JOB_FETCH_LIMIT,
-) -> dict[int, float]:
-    """Query recent completed jobs and build median per-stage sec/min rates."""
+) -> list[CompletedJobSample]:
     rows = (
         session.query(
             ProcessingJob.stage_history,
             ProcessingJob.completed_at,
+            ProcessingJob.total_steps,
             Post.original_duration_seconds,
             Post.duration,
+            Feed.ad_detection_strategy,
         )
         .outerjoin(Post, ProcessingJob.post_guid == Post.guid)
+        .outerjoin(Feed, Post.feed_id == Feed.id)
         .filter(
             ProcessingJob.status == "completed",
             ProcessingJob.completed_at.isnot(None),
@@ -467,15 +519,63 @@ def load_stage_rates(
         .limit(fetch_limit)
         .all()
     )
-    samples = [
+    return [
         CompletedJobSample(
             stage_history=stage_history if isinstance(stage_history, list) else None,
             completed_at=completed_at,
             duration_seconds=_effective_duration_seconds(original_duration, duration),
+            pipeline=infer_pipeline(
+                ad_strategy,
+                stage_history if isinstance(stage_history, list) else None,
+                total_steps,
+            ),
+            total_steps=total_steps,
         )
-        for stage_history, completed_at, original_duration, duration in rows
+        for (
+            stage_history,
+            completed_at,
+            total_steps,
+            original_duration,
+            duration,
+            ad_strategy,
+        ) in rows
     ]
-    return build_stage_rates(samples, max_samples_per_stage=max_samples_per_stage)
+
+
+def load_stage_rates(
+    session: Any,
+    *,
+    max_samples_per_stage: int = HISTORY_SAMPLES_PER_STAGE,
+    fetch_limit: int = HISTORY_JOB_FETCH_LIMIT,
+) -> dict[str, dict[int, float]]:
+    """Return cached per-pipeline median sec/min rates, refreshing on new completions."""
+    watermark_row = (
+        session.query(
+            func.max(ProcessingJob.completed_at),
+            func.count(ProcessingJob.id),
+        )
+        .filter(
+            ProcessingJob.status == "completed",
+            ProcessingJob.completed_at.isnot(None),
+            ProcessingJob.stage_history.isnot(None),
+        )
+        .one()
+    )
+    watermark = (watermark_row[0], int(watermark_row[1] or 0))
+    db_key = _cache_key_for_session(session)
+
+    with _RATE_CACHE_LOCK:
+        cached = _RATE_CACHE.get(db_key)
+        if cached is not None and cached[0] == watermark:
+            return cached[1]
+
+    samples = _fetch_completed_job_samples(session, fetch_limit=fetch_limit)
+    rates = build_stage_rates_by_pipeline(
+        samples, max_samples_per_stage=max_samples_per_stage
+    )
+    with _RATE_CACHE_LOCK:
+        _RATE_CACHE[db_key] = (watermark, rates)
+    return rates
 
 
 def _load_active_job_inputs(session: Any) -> list[JobEstimateInput]:
@@ -490,95 +590,55 @@ def _load_active_job_inputs(session: Any) -> list[JobEstimateInput]:
             ProcessingJob.started_at,
             Post.original_duration_seconds,
             Post.duration,
+            Feed.ad_detection_strategy,
         )
         .outerjoin(Post, ProcessingJob.post_guid == Post.guid)
+        .outerjoin(Feed, Post.feed_id == Feed.id)
         .filter(ProcessingJob.status.in_(ACTIVE_JOB_STATUSES))
         .all()
     )
-    inputs: list[JobEstimateInput] = []
-    for (
-        job_id,
-        status,
-        current_step,
-        total_steps,
-        stage_history,
-        created_at,
-        started_at,
-        original_duration,
-        duration,
-    ) in rows:
-        inputs.append(
-            JobEstimateInput(
-                job_id=job_id,
-                status=status,
-                current_step=current_step,
-                total_steps=total_steps,
-                stage_history=(
-                    stage_history if isinstance(stage_history, list) else None
-                ),
-                created_at=created_at,
-                started_at=started_at,
-                duration_seconds=_effective_duration_seconds(
-                    original_duration, duration
-                ),
-                # All pending jobs share equal dequeue priority in JobsManager
-                # (strict FIFO by created_at ASC).
-                priority=0,
-            )
+    return [
+        JobEstimateInput(
+            job_id=job_id,
+            status=status,
+            current_step=current_step,
+            total_steps=total_steps,
+            stage_history=stage_history if isinstance(stage_history, list) else None,
+            created_at=created_at,
+            started_at=started_at,
+            duration_seconds=_effective_duration_seconds(original_duration, duration),
+            pipeline=infer_pipeline(
+                ad_strategy,
+                stage_history if isinstance(stage_history, list) else None,
+                total_steps,
+            ),
         )
-    return inputs
+        for (
+            job_id,
+            status,
+            current_step,
+            total_steps,
+            stage_history,
+            created_at,
+            started_at,
+            original_duration,
+            duration,
+            ad_strategy,
+        ) in rows
+    ]
 
 
 def compute_active_job_estimates(
     session: Any,
     *,
     now: datetime | None = None,
-    worker_count: int = DEFAULT_WORKER_COUNT,
-) -> tuple[dict[str, JobEstimate], QueueEtaSummary]:
-    """Compute per-job estimates and queue summary for all active jobs in DB."""
+) -> dict[str, JobEstimate]:
+    """Compute per-job estimates for all active jobs in the DB."""
     active_inputs = _load_active_job_inputs(session)
     if not active_inputs:
-        return (
-            {},
-            QueueEtaSummary(
-                total_remaining_seconds=0.0,
-                eta_at=None,
-                estimate_basis=None,
-                active_jobs=0,
-            ),
-        )
+        return {}
     stage_rates = load_stage_rates(session)
-    return estimate_queue(
-        active_inputs, stage_rates, now=now, worker_count=worker_count
-    )
-
-
-def compute_queue_eta_summary(
-    session: Any,
-    *,
-    now: datetime | None = None,
-    worker_count: int = DEFAULT_WORKER_COUNT,
-) -> dict[str, Any]:
-    """Return the JSON-ready queue ETA summary for ``/api/job-manager/status``."""
-    _, summary = compute_active_job_estimates(
-        session, now=now, worker_count=worker_count
-    )
-    return summary.to_dict()
-
-
-def _input_from_job_dict(entry: Mapping[str, Any]) -> JobEstimateInput:
-    raw_history = entry.get("stage_history")
-    return JobEstimateInput(
-        job_id=str(entry.get("job_id") or ""),
-        status=str(entry.get("status") or ""),
-        current_step=entry.get("step"),
-        total_steps=entry.get("total_steps"),
-        stage_history=raw_history if isinstance(raw_history, list) else None,
-        created_at=_normalize_utc_naive(entry.get("created_at")),
-        started_at=_normalize_utc_naive(entry.get("started_at")),
-        duration_seconds=None,
-        priority=0,
-    )
+    return estimate_queue(active_inputs, stage_rates, now=now)
 
 
 def enrich_jobs_with_estimates(
@@ -586,37 +646,18 @@ def enrich_jobs_with_estimates(
     session: Any,
     *,
     now: datetime | None = None,
-    worker_count: int = DEFAULT_WORKER_COUNT,
 ) -> list[dict[str, Any]]:
     """Attach estimate fields to serialized job dicts without mutating inputs.
 
     Active jobs receive their queue-aware estimate computed across ALL active
     DB rows (even if ``jobs`` was paginated with ``limit``). Terminal jobs
-    receive ``None`` for all four estimate fields so the schema stays uniform.
+    receive ``None`` for all estimate fields so the schema stays uniform.
     """
     if not jobs:
         return []
 
     has_active = any(entry.get("status") in ACTIVE_JOB_STATUSES for entry in jobs)
-    estimates: dict[str, JobEstimate] = {}
-    if has_active:
-        estimates, _ = compute_active_job_estimates(
-            session, now=now, worker_count=worker_count
-        )
-        # If an active dict wasn't backed by a DB row (e.g. a mocked sidecar
-        # response in tests), still compute a fallback estimate for it.
-        missing_active = [
-            _input_from_job_dict(entry)
-            for entry in jobs
-            if entry.get("status") in ACTIVE_JOB_STATUSES
-            and entry.get("job_id") not in estimates
-        ]
-        if missing_active:
-            stage_rates = load_stage_rates(session)
-            fallback_estimates, _ = estimate_queue(
-                missing_active, stage_rates, now=now, worker_count=worker_count
-            )
-            estimates = {**estimates, **fallback_estimates}
+    estimates = compute_active_job_estimates(session, now=now) if has_active else {}
 
     enriched: list[dict[str, Any]] = []
     for entry in jobs:

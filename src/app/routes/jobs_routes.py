@@ -6,7 +6,7 @@ from flask.typing import ResponseReturnValue
 
 from app.auth.guards import require_admin
 from app.extensions import db
-from app.job_eta import compute_queue_eta_summary, enrich_jobs_with_estimates
+from app.job_eta import enrich_jobs_with_estimates
 from app.jobs_manager import get_jobs_manager
 from app.jobs_manager_run_service import build_run_status_snapshot
 from app.post_cleanup import cleanup_processed_posts, count_cleanup_candidates
@@ -69,13 +69,10 @@ def api_job_manager_status() -> ResponseReturnValue:
     rust_payload = try_get_jobs_manager_status(
         db_path=get_instance_dir() / "sqlite3.db"
     )
-    payload = (
-        dict(rust_payload)
-        if rust_payload is not None
-        else {"run": build_run_status_snapshot(db.session)}
-    )
-    payload["queue_eta"] = compute_queue_eta_summary(db.session)
-    return flask.jsonify(payload)
+    if rust_payload is not None:
+        return flask.jsonify(rust_payload)
+    run_snapshot = build_run_status_snapshot(db.session)
+    return flask.jsonify({"run": run_snapshot})
 
 
 @jobs_bp.route("/api/jobs/<string:job_id>/cancel", methods=["POST"])
