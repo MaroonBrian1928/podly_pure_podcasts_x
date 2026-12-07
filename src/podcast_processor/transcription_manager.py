@@ -30,6 +30,7 @@ from .transcribe import (
     merge_segments_with_saved_word_timestamps,
     serialize_segment_word_timestamps,
 )
+from .voiceprints import persist_and_match_server_voiceprints
 
 
 class TranscriptionManager:
@@ -273,6 +274,33 @@ class TranscriptionManager:
         if artifact_path is not None:
             self._remove_transcript_word_timestamps_artifact(artifact_path)
 
+    def _persist_and_match_speaker_voiceprints(self, post: Post) -> None:
+        """Persist and match speaker voiceprints if the transcriber produced them.
+
+        Voiceprint persistence/matching is best-effort and must never fail
+        episode processing.
+        """
+        payload = getattr(self.transcriber, "last_speaker_embeddings", None)
+        if payload is None:
+            return
+        model = getattr(payload, "model", None)
+        embeddings = getattr(payload, "embeddings", None)
+        if not model or not embeddings:
+            return
+        try:
+            persist_and_match_server_voiceprints(
+                post_id=post.id,
+                model=model,
+                embeddings=embeddings,
+                logger=self.logger,
+            )
+        except Exception:
+            self.logger.warning(
+                "[VOICEPRINTS] Failed to persist or match speaker voiceprints for post %s; continuing episode processing",
+                post.id,
+                exc_info=True,
+            )
+
     def _remove_transcript_word_timestamps_artifact(self, artifact_path: Path) -> None:
         """Drop the hand-off file once the writer has committed its contents.
 
@@ -380,6 +408,7 @@ class TranscriptionManager:
                             post.id,
                             serialize_segment_word_timestamps(rich_segments),
                         )
+                        self._persist_and_match_speaker_voiceprints(post)
                     else:
                         self.logger.info(
                             "Existing transcript found for post %s, but transcriber %s does not provide reusable word timestamps. Falling back to segment-level refinement.",
@@ -423,6 +452,7 @@ class TranscriptionManager:
                     pydantic_segments
                 ),
             )
+            self._persist_and_match_speaker_voiceprints(post)
 
             segment_query = (
                 self.segment_query
