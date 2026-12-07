@@ -116,8 +116,8 @@ const check = (ok, msg) => {
 
 const browser = await chromium.launch();
 
-async function openPage(viewport) {
-  const context = await browser.newContext({ viewport });
+async function openPage(viewport, contextOptions = {}) {
+  const context = await browser.newContext({ viewport, ...contextOptions });
   const page = await context.newPage();
   const pageErrors = [];
   page.on('pageerror', (e) => pageErrors.push(e.message));
@@ -180,9 +180,9 @@ async function expectWheelScrollsOneOf(page, scrollers, target, label) {
   check(tops.some((top) => top > 0), `${label}: wheel scrolls the list or its page (scrollTop ${tops.join(', ')})`);
 }
 
-async function scenario(name, viewport, run) {
+async function scenario(name, viewport, run, contextOptions = {}) {
   console.log(`\n# ${name}`);
-  const { context, page, pageErrors } = await openPage(viewport);
+  const { context, page, pageErrors } = await openPage(viewport, contextOptions);
   try {
     await run(page);
     check(pageErrors.length === 0, `${name}: no uncaught page errors${pageErrors.length ? `: ${pageErrors.join('; ')}` : ''}`);
@@ -288,6 +288,165 @@ await scenario('feed panel (phone)', { width: 390, height: 700 }, async (page) =
   await settle(page);
   await expectWheelScrolls(page, page.locator('.overscroll-contain'), page.getByText('Episode 5', { exact: true }), 'feed pane (phone)');
 });
+
+await scenario(
+  'UTC/local timestamp toggle across views and persistence',
+  { width: 1280, height: 800 },
+  async (page) => {
+    // 2026-10-01T00:05:00Z is 9/30/2026, 8:05:00 PM in America/New_York (EDT)
+    // and 10/1/2026, 00:05:00 UTC in UTC mode.
+    await page.route('**/api/job-manager/status', (r) =>
+      r.fulfill({
+        json: {
+          run: {
+            id: 'run-1',
+            status: 'idle',
+            trigger: 'manual',
+            started_at: '2026-10-01T00:00:00',
+            completed_at: '2026-10-01T00:05:00',
+            updated_at: '2026-10-01T00:05:00',
+            counters_reset_at: '2026-10-01T00:00:00',
+            total_jobs: 1,
+            queued_jobs: 0,
+            running_jobs: 0,
+            completed_jobs: 1,
+            skipped_jobs: 0,
+            failed_jobs: 0,
+            progress_percentage: 100,
+          },
+        },
+      })
+    );
+    await page.route('**/api/wrapped*', (r) =>
+      r.fulfill({
+        json: {
+          year: 2026,
+          available_years: [2026],
+          scope: { kind: 'all', user_id: null, username: null },
+          totals: {
+            episodes: 2,
+            shows: 1,
+            downloads: 2,
+            ad_breaks_removed: 0,
+            ad_seconds_removed: 0,
+            ad_free_seconds: 0,
+            episodes_with_cut_data: 2,
+          },
+          top_shows: [],
+          top_episodes: [],
+          marathon_episode: null,
+          sponsors: [],
+          most_repeated_ad: null,
+          longest_ad_break: null,
+          most_ad_heavy_show: null,
+          swear_jar: null,
+          busiest_month: null,
+          months: [],
+          // 2026-10-01T00:00:00Z -> Thursday 00:00 UTC, Wednesday 8 PM EDT.
+          release_times: [Math.floor(Date.parse('2026-10-01T00:00:00Z') / 1000)],
+          clockwork: null,
+          behind_the_scenes: null,
+        },
+      })
+    );
+
+    await page.goto(`${base}/jobs`);
+    await page.getByText('Episode 1', { exact: true }).first().waitFor({ timeout: 15000 });
+
+    const toggle = page.getByRole('button', { name: /^Time: (Local|UTC)$/ });
+    check((await toggle.textContent())?.trim() === 'Time: Local', 'toggle defaults to Local');
+    check((await toggle.getAttribute('aria-pressed')) === 'false', 'toggle aria-pressed is false in Local mode');
+
+    const localActivity = await page.getByText(/Last activity/).textContent();
+    check(
+      Boolean(localActivity && localActivity.includes('9/30/2026') && !localActivity.includes('UTC')),
+      `Jobs manager activity renders in local timezone (${localActivity})`
+    );
+
+    await toggle.click();
+    check((await toggle.textContent())?.trim() === 'Time: UTC', 'toggle switches to UTC');
+    check((await toggle.getAttribute('aria-pressed')) === 'true', 'toggle aria-pressed is true in UTC mode');
+
+    const storedMode = await page.evaluate(() => window.localStorage.getItem('podly.timestamp.mode'));
+    check(storedMode === 'utc', `localStorage persists utc mode (${storedMode})`);
+
+    const utcActivity = await page.getByText(/Last activity/).textContent();
+    check(
+      Boolean(utcActivity && utcActivity.includes('10/1/2026') && utcActivity.includes('00:05:00 UTC')),
+      `Jobs manager activity updates to 24h UTC (${utcActivity})`
+    );
+    const utcJobTimestampCount = await page.getByText('10/1/2026, 00:00:00 UTC').count();
+    check(utcJobTimestampCount > 0, `JobCard timestamps render in 24h UTC (matches: ${utcJobTimestampCount})`);
+
+    // Reload and confirm UTC persists.
+    await page.reload();
+    await page.getByText('Episode 1', { exact: true }).first().waitFor({ timeout: 15000 });
+    check((await toggle.textContent())?.trim() === 'Time: UTC', 'UTC mode persists after reload');
+
+    // Feed detail release date: 2026-10-01T00:00:00 is Oct 1 in UTC, Sep 30 in America/New_York.
+    await openFeed(page);
+    check(
+      (await page.getByText('Oct 1, 2026').count()) > 0,
+      'EpisodeRow release date renders as Oct 1, 2026 in UTC mode'
+    );
+    await toggle.click();
+    check(
+      (await page.getByText('Sep 30, 2026').count()) > 0,
+      'EpisodeRow release date updates to Sep 30, 2026 in Local mode'
+    );
+
+    // Wrapped Drop day slide respects UTC vs Local.
+    await page.getByRole('link', { name: 'Wrapped' }).first().click();
+    await page.getByRole('button', { name: 'Next' }).waitFor({ timeout: 15000 });
+    await page.getByRole('button', { name: 'Next' }).click();
+    await page.getByText('Drop day').waitFor({ timeout: 5000 });
+    check(
+      (await page.getByText('Release times shown in your time zone.').count()) === 1,
+      'Wrapped drop day shows local timezone notice in Local mode'
+    );
+    check(
+      (await page.getByText('Wednesday', { exact: true }).count()) === 1,
+      'Wrapped drop day buckets release time in local timezone (Wednesday)'
+    );
+    await toggle.click();
+    check(
+      (await page.getByText('Release times shown in UTC.').count()) === 1,
+      'Wrapped drop day shows UTC notice in UTC mode'
+    );
+    check(
+      (await page.getByText('Thursday', { exact: true }).count()) === 1,
+      'Wrapped drop day buckets release time in UTC (Thursday)'
+    );
+    check(
+      (await page.getByText(/00:00 UTC/).count()) === 1,
+      'Wrapped drop day formats hour in 24h UTC'
+    );
+
+    // Diagnostics modal log entries follow timestamp mode.
+    await page.evaluate(() => {
+      console.log('timestamp check diagnostic entry');
+      window.dispatchEvent(new ErrorEvent('error', { message: 'Timestamp mode test error' }));
+    });
+    await page.getByRole('heading', { name: 'Troubleshooting' }).waitFor({ timeout: 5000 });
+    const diagUtc = await page.locator('pre').textContent();
+    check(Boolean(diagUtc && diagUtc.includes('UTC]')), 'DiagnosticsModal renders UTC timestamps in UTC mode');
+  },
+  { timezoneId: 'America/New_York', locale: 'en-US' }
+);
+
+await scenario(
+  'UTC/local toggle in mobile menu',
+  { width: 390, height: 700 },
+  async (page) => {
+    await page.goto(`${base}/`);
+    await page.getByRole('button', { name: 'Open menu' }).click();
+    const toggle = page.getByRole('button', { name: /^Time: (Local|UTC)$/ });
+    check((await toggle.textContent())?.trim() === 'Time: Local', 'mobile menu toggle starts in Local');
+    await toggle.click();
+    check((await toggle.textContent())?.trim() === 'Time: UTC', 'mobile menu toggle switches to UTC');
+  },
+  { timezoneId: 'America/New_York', locale: 'en-US' }
+);
 
 await browser.close();
 
