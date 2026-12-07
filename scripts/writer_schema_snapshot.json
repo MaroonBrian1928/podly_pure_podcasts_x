@@ -1,5 +1,5 @@
 {
-  "revision": "fcb5c5e25ed0",
+  "revision": "255eb394e496",
   "tables": {
     "app_settings": {
       "id": {
@@ -1420,6 +1420,22 @@
         "nullable": false,
         "primary_key": false,
         "python_default": true,
+        "server_default": false
+      }
+    },
+    "speaker_voiceprint_rejection": {
+      "voiceprint_id": {
+        "type": "INTEGER",
+        "nullable": false,
+        "primary_key": true,
+        "python_default": false,
+        "server_default": false
+      },
+      "identity_id": {
+        "type": "INTEGER",
+        "nullable": false,
+        "primary_key": true,
+        "python_default": false,
         "server_default": false
       }
     },

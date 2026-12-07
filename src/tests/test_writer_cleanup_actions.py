@@ -8,7 +8,9 @@ from app.models import (
     ModelCall,
     Post,
     ProcessingJob,
+    SpeakerIdentity,
     SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
     TranscriptSegment,
 )
 from app.writer.actions.cleanup import (
@@ -128,11 +130,24 @@ def test_clear_post_processing_data_keep_transcript_preserves_transcript(app) ->
             text="hello",
         )
         db.session.add(seg)
+        identity = SpeakerIdentity(name="Verified Host")
+        voiceprint = SpeakerVoiceprint(
+            post_id=post.id,
+            speaker_label="SPEAKER_00",
+            model="test",
+            space="test",
+            dim=1,
+            embedding=b"\x00\x00\x80?",
+            source="server",
+            match_status="verified",
+            identity=identity,
+        )
+        db.session.add_all([identity, voiceprint])
+        db.session.flush()
         db.session.add(
-            SpeakerVoiceprint(
-                post_id=post.id, speaker_label="SPEAKER_00", model="test",
-                space="test", dim=1, embedding=b"\x00\x00\x80?",
-                source="server", match_status="verified",
+            SpeakerVoiceprintRejection(
+                voiceprint_id=voiceprint.id,
+                identity_id=identity.id,
             )
         )
         db.session.commit()
@@ -201,6 +216,12 @@ def test_clear_post_processing_data_keep_transcript_preserves_transcript(app) ->
 
         assert TranscriptSegment.query.filter_by(post_id=post.id).count() == 1
         assert SpeakerVoiceprint.query.filter_by(post_id=post.id).count() == 1
+        assert (
+            SpeakerVoiceprintRejection.query.filter_by(
+                voiceprint_id=voiceprint.id
+            ).count()
+            == 1
+        )
         assert AudioSegment.query.filter_by(post_id=post.id).count() == 0
         assert (
             ModelCall.query.filter_by(

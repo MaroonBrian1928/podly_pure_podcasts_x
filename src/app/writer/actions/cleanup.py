@@ -18,6 +18,7 @@ from app.models import (
     Post,
     ProcessingJob,
     SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
     TranscriptSegment,
 )
 from shared.processing_paths import (
@@ -153,6 +154,13 @@ def clear_post_processing_data_action(params: dict[str, Any]) -> dict[str, Any]:
         ).delete(synchronize_session=False)
 
     db.session.query(AudioSegment).filter_by(post_id=post.id).delete()
+    db.session.query(SpeakerVoiceprintRejection).filter(
+        SpeakerVoiceprintRejection.voiceprint_id.in_(
+            db.session.query(SpeakerVoiceprint.id).filter_by(
+                post_id=post.id, source="server"
+            )
+        )
+    ).delete(synchronize_session=False)
     db.session.query(SpeakerVoiceprint).filter_by(
         post_id=post.id, source="server"
     ).delete()

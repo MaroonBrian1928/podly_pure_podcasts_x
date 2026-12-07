@@ -9,7 +9,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.extensions import db
-from app.models import Post, SpeakerIdentity, SpeakerVoiceprint
+from app.models import (
+    Post,
+    SpeakerIdentity,
+    SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
+)
 
 _VALID_BACKFILL_STATUSES = frozenset({"verified", "auto", "review"})
 _VALID_MATCH_STATUSES = frozenset({"auto", "verified", "review", "unknown"})
@@ -88,6 +93,14 @@ def replace_server_voiceprints_action(params: dict[str, Any]) -> dict[str, Any]:
     model_s = model.strip()
     space_s = space.strip()
 
+    db.session.query(SpeakerVoiceprintRejection).filter(
+        SpeakerVoiceprintRejection.voiceprint_id.in_(
+            db.session.query(SpeakerVoiceprint.id).filter(
+                SpeakerVoiceprint.post_id == post_id_i,
+                SpeakerVoiceprint.source == "server",
+            )
+        )
+    ).delete(synchronize_session=False)
     db.session.query(SpeakerVoiceprint).filter(
         SpeakerVoiceprint.post_id == post_id_i,
         SpeakerVoiceprint.source == "server",
@@ -389,6 +402,12 @@ def reject_voiceprint_suggestion_action(params: dict[str, Any]) -> dict[str, Any
     for row in rows:
         if row.match_status == "verified":
             continue
+        if row.identity_id is not None:
+            key = (int(row.id), int(row.identity_id))
+            if db.session.get(SpeakerVoiceprintRejection, key) is None:
+                db.session.add(
+                    SpeakerVoiceprintRejection(voiceprint_id=key[0], identity_id=key[1])
+                )
         row.identity_id = None
         row.match_score = None
         row.match_status = "unknown"
@@ -451,6 +470,25 @@ def merge_speaker_identities_action(params: dict[str, Any]) -> dict[str, Any]:
         .filter(SpeakerVoiceprint.identity_id == source_id)
         .update({"identity_id": target_id}, synchronize_session=False)
     )
+    for rejection in (
+        db.session.query(SpeakerVoiceprintRejection)
+        .filter_by(identity_id=source_id)
+        .all()
+    ):
+        if (
+            db.session.get(
+                SpeakerVoiceprintRejection, (rejection.voiceprint_id, target_id)
+            )
+            is None
+        ):
+            db.session.add(
+                SpeakerVoiceprintRejection(
+                    voiceprint_id=rejection.voiceprint_id, identity_id=target_id
+                )
+            )
+    db.session.query(SpeakerVoiceprintRejection).filter_by(
+        identity_id=source_id
+    ).delete(synchronize_session=False)
     db.session.delete(source)
     db.session.flush()
     return {

@@ -190,6 +190,13 @@ fn replace_server_voiceprints(
 
     transaction
         .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN
+             (SELECT id FROM speaker_voiceprint WHERE post_id=?1 AND source='server')",
+            [post_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
             "DELETE FROM speaker_voiceprint WHERE post_id=?1 AND source='server'",
             [post_id],
         )
@@ -550,6 +557,15 @@ fn reject_voiceprint_suggestion(
     let vp_ids = parse_voiceprint_id_list(params)?;
     let mut updated: usize = 0;
     for vp_id in &vp_ids {
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO speaker_voiceprint_rejection(voiceprint_id, identity_id)
+                 SELECT id, identity_id FROM speaker_voiceprint
+                 WHERE id=?1 AND identity_id IS NOT NULL
+                   AND COALESCE(match_status, '') != 'verified'",
+                [vp_id],
+            )
+            .map_err(database_error)?;
         updated += transaction
             .execute(
                 "UPDATE speaker_voiceprint
@@ -668,6 +684,19 @@ fn merge_speaker_identities(
         )
         .map_err(database_error)?;
     transaction
+        .execute(
+            "INSERT OR IGNORE INTO speaker_voiceprint_rejection(voiceprint_id, identity_id)
+             SELECT voiceprint_id, ?1 FROM speaker_voiceprint_rejection WHERE identity_id=?2",
+            rusqlite::params![target_id, source_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE identity_id=?1",
+            [source_id],
+        )
+        .map_err(database_error)?;
+    transaction
         .execute("DELETE FROM speaker_identity WHERE id=?1", [source_id])
         .map_err(database_error)?;
 
@@ -709,6 +738,10 @@ mod tests {
                  match_status VARCHAR(16),
                  created_at DATETIME NOT NULL,
                  UNIQUE(post_id, speaker_label, model)
+             );
+             CREATE TABLE speaker_voiceprint_rejection(
+                 voiceprint_id INTEGER NOT NULL, identity_id INTEGER NOT NULL,
+                 PRIMARY KEY(voiceprint_id, identity_id)
              );
              INSERT INTO post(id, title) VALUES (1, 'Ep 1');",
         )

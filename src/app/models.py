@@ -329,6 +329,21 @@ class SpeakerVoiceprint(db.Model):  # type: ignore[name-defined, misc]
         )
 
 
+class SpeakerVoiceprintRejection(db.Model):  # type: ignore[name-defined, misc]
+    __tablename__ = "speaker_voiceprint_rejection"
+
+    voiceprint_id = db.Column(
+        db.Integer,
+        db.ForeignKey("speaker_voiceprint.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    identity_id = db.Column(
+        db.Integer,
+        db.ForeignKey("speaker_identity.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+
+
 class User(db.Model):  # type: ignore[name-defined, misc]
     __tablename__ = "users"
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
