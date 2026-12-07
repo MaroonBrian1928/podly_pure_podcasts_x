@@ -5,7 +5,8 @@ import os
 import shutil
 import tempfile
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -206,6 +207,7 @@ class PodcastProcessor:
         # reuse the exact file the transcripts were made from. Cleared
         # after the next ``process()`` call.
         self._suppress_unprocessed_cleanup_for_guid: str | None = None
+        self._chapter_embedding_warning: str | None = None
 
     def process(  # noqa: PLR0912
         self,
@@ -360,6 +362,7 @@ class PodcastProcessor:
                     return processed_audio_path
 
                 # Perform the main processing steps
+                self._chapter_embedding_warning = None
                 self._perform_processing_steps(
                     post,
                     job,
@@ -372,14 +375,17 @@ class PodcastProcessor:
                 )
 
                 self.logger.info(f"Processing podcast: {post} complete")
-                self._notify_processing_succeeded(
+                self._notify_processing_outcome(
                     post_guid=cached_post_guid,
+                    post_id=cached_post_id,
                     post_title=cached_post_title,
                     feed_title=cached_feed_title,
+                    job_id=cached_job_id,
                     ad_windows_count=getattr(job, "ad_windows_count", None),
                 )
                 return processed_audio_path
             finally:
+                self._chapter_embedding_warning = None
                 # Release lock using cached GUID without touching ORM state after potential rollback
                 try:
                     if cached_post_guid is not None:
@@ -479,6 +485,35 @@ class PodcastProcessor:
                 "Failed to dispatch processing-failed notification for post %s",
                 post_guid,
             )
+
+    def _notify_processing_outcome(
+        self,
+        *,
+        post_guid: str,
+        post_id: int | None,
+        post_title: str | None,
+        feed_title: str | None,
+        job_id: str | None,
+        ad_windows_count: int | None,
+    ) -> None:
+        warning = getattr(self, "_chapter_embedding_warning", None)
+        if warning:
+            self._notify_processing_failed(
+                post_guid=post_guid,
+                post_id=post_id,
+                post_title=post_title,
+                feed_title=feed_title,
+                step_name="Embedding chapters",
+                error_message=warning,
+                job_id=job_id,
+            )
+            return
+        self._notify_processing_succeeded(
+            post_guid=post_guid,
+            post_title=post_title,
+            feed_title=feed_title,
+            ad_windows_count=ad_windows_count,
+        )
 
     def _notify_processing_succeeded(
         self,
@@ -810,6 +845,80 @@ class PodcastProcessor:
         finally:
             self._pending_ina = None
             self._await_optional_ina_analysis(ina_executor, ina_future)
+
+    @staticmethod
+    @contextmanager
+    def _atomic_output(final_path: str) -> Generator[str]:
+        """Build the output on a sibling staging path, then atomically move it in.
+
+        Keeping the real extension at the end (``<stem>.partial<suffix>``) lets
+        ffmpeg infer the output container format while still ensuring nothing
+        appears at ``final_path`` until both audio output and chapter embedding
+        have succeeded.
+        """
+        final = Path(final_path)
+        final.parent.mkdir(parents=True, exist_ok=True)
+        staging = final.with_name(f"{final.stem}.partial{final.suffix}")
+        staging.unlink(missing_ok=True)
+        try:
+            yield str(staging)
+            os.replace(staging, final)
+        except BaseException:
+            staging.unlink(missing_ok=True)
+            raise
+
+    def _embed_llm_path_chapters(
+        self,
+        *,
+        post: Post,
+        processed_audio_path: str,
+        chapters_for_output: list[Any],
+        chapter_source: str | None,
+        removed_segments_sec: list[tuple[float, float]],
+    ) -> dict[str, Any]:
+        """Embed chapters on the LLM path without discarding the ad-cut audio.
+
+        Returns extra keyword arguments for ``_finalize_processing``:
+        ``chapter_data`` (populated when embedding succeeds) and optionally
+        ``warning_message`` when embedding fails so the job records it visibly.
+        """
+        if not chapters_for_output:
+            return {"chapter_data": None}
+        try:
+            write_adjusted_chapters(
+                audio_path=processed_audio_path,
+                chapters_to_keep=chapters_for_output,
+                removed_segments=removed_segments_sec,
+            )
+        except Exception as exc:
+            self.logger.error(
+                "Chapter embedding failed for %s (post %s); keeping ad-cut "
+                "audio without embedded chapters: %s",
+                processed_audio_path,
+                post.id,
+                exc,
+                exc_info=True,
+            )
+            warning = f"Chapter embedding failed; ad-removed audio was kept: {exc}"
+            self._chapter_embedding_warning = warning
+            return {
+                "chapter_data": None,
+                "warning_message": warning,
+            }
+
+        adjusted_chapters = recalculate_chapter_times(
+            chapters_for_output, removed_segments_sec
+        )
+        return {
+            "chapter_data": json.dumps(
+                {
+                    "chapter_source": chapter_source,
+                    "chapters_for_output": _serialize_chapters_for_output(
+                        adjusted_chapters, processed_audio_path
+                    ),
+                }
+            )
+        }
 
     def _resolve_llm_chapter_fallback_tagging_enabled(
         self,
@@ -1523,30 +1632,18 @@ class PodcastProcessor:
                     chapter_source,
                 )
 
-        chapter_data_json: str | None = None
-        if chapters_for_output:
-            write_adjusted_chapters(
-                audio_path=processed_audio_path,
-                chapters_to_keep=chapters_for_output,
-                removed_segments=removed_segments_sec,
-            )
-            adjusted_chapters = recalculate_chapter_times(
-                chapters_for_output, removed_segments_sec
-            )
-            chapter_data_json = json.dumps(
-                {
-                    "chapter_source": chapter_source,
-                    "chapters_for_output": _serialize_chapters_for_output(
-                        adjusted_chapters, processed_audio_path
-                    ),
-                }
-            )
+        chapter_finalize_kwargs = self._embed_llm_path_chapters(
+            post=post,
+            processed_audio_path=processed_audio_path,
+            chapters_for_output=chapters_for_output,
+            chapter_source=chapter_source,
+            removed_segments_sec=removed_segments_sec,
+        )
 
         self._finalize_processing(
             post,
             job,
             processed_audio_path,
-            chapter_data=chapter_data_json,
             bleep_windows=bleep_windows,
             removed_ad_windows=[
                 [round(start, 3), round(end, 3)] for start, end in removed_segments_sec
@@ -1554,6 +1651,7 @@ class PodcastProcessor:
             original_duration_seconds=round(
                 audio_result.source_duration_ms / 1000.0, 3
             ),
+            **chapter_finalize_kwargs,
         )
 
     def _get_llm_classification_model_call_counts(self, post_id: int) -> Any | None:
@@ -1882,8 +1980,15 @@ class PodcastProcessor:
             else None
         )
         try:
-            assert profanity_source_audio_path is not None
-            shutil.copyfile(profanity_source_audio_path, processed_audio_path)
+            with self._atomic_output(processed_audio_path) as staging_path:
+                assert profanity_source_audio_path is not None
+                shutil.copyfile(profanity_source_audio_path, staging_path)
+                if chapters_for_output:
+                    write_adjusted_chapters(
+                        audio_path=staging_path,
+                        chapters_to_keep=chapters_for_output,
+                        removed_segments=[],
+                    )
         finally:
             self._cleanup_temp_audio_path(
                 profanity_source_audio_path,
@@ -1892,11 +1997,6 @@ class PodcastProcessor:
 
         chapter_data_json: str | None = None
         if chapters_for_output:
-            write_adjusted_chapters(
-                audio_path=processed_audio_path,
-                chapters_to_keep=chapters_for_output,
-                removed_segments=[],
-            )
             chapter_data_json = json.dumps(
                 {
                     "chapter_source": chapter_source,
@@ -2126,22 +2226,23 @@ class PodcastProcessor:
         # Convert ad segments to milliseconds for audio processing
         ad_segments_ms = [(int(s * 1000), int(e * 1000)) for s, e in ad_segments]
 
-        if ad_segments_ms:
-            clip_segments_exact(
-                ad_segments_ms=ad_segments_ms,
-                in_path=str(post.unprocessed_audio_path),
-                out_path=processed_audio_path,
-            )
-        else:
-            # No ads found, copy the original file
-            shutil.copyfile(str(post.unprocessed_audio_path), processed_audio_path)
+        with self._atomic_output(processed_audio_path) as staging_path:
+            if ad_segments_ms:
+                clip_segments_exact(
+                    ad_segments_ms=ad_segments_ms,
+                    in_path=str(post.unprocessed_audio_path),
+                    out_path=staging_path,
+                )
+            else:
+                # No ads found, copy the original file
+                shutil.copyfile(str(post.unprocessed_audio_path), staging_path)
 
-        # Write adjusted chapters to the processed file
-        write_adjusted_chapters(
-            audio_path=processed_audio_path,
-            chapters_to_keep=chapters_to_keep,
-            removed_segments=ad_segments,
-        )
+            # Write adjusted chapters to the processed file
+            write_adjusted_chapters(
+                audio_path=staging_path,
+                chapters_to_keep=chapters_to_keep,
+                removed_segments=ad_segments,
+            )
 
         # Build chapter data for stats.
         # `chapters_for_output` is what the UI / RSS render, and it must span
@@ -2187,6 +2288,7 @@ class PodcastProcessor:
         bleep_windows: list[dict[str, float]] | None = None,
         removed_ad_windows: list[list[float]] | None = None,
         original_duration_seconds: float | None = None,
+        warning_message: str | None = None,
     ) -> None:
         """
         Finalize processing: update database and mark job complete.
@@ -2238,9 +2340,19 @@ class PodcastProcessor:
             raise RuntimeError(getattr(result, "error", "Failed to update post"))
 
         # Mark job complete
-        self.status_manager.update_job_status(
-            job, "completed", job.total_steps or 4, "Processing complete", 100.0
-        )
+        if warning_message:
+            self.status_manager.update_job_status(
+                job,
+                "completed",
+                job.total_steps or 4,
+                "Processing complete (chapter embedding failed)",
+                100.0,
+                error_message=warning_message,
+            )
+        else:
+            self.status_manager.update_job_status(
+                job, "completed", job.total_steps or 4, "Processing complete", 100.0
+            )
 
     def _raise_if_cancelled(
         self,
