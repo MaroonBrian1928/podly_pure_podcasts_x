@@ -16,6 +16,16 @@ the [12-factor app](https://12factor.net/config) model:
 - The web UI shows env-controlled fields as read-only.
 - To hand a setting back to the UI, remove the env var and restart.
 
+## Gemini Interactions API
+
+`gemini/*` models use LiteLLM by default. Set `LLM_GEMINI_API=interactions`
+to send them to Google's Interactions REST API. The Config page displays the
+active mode as a read-only setting; change it in the environment and restart.
+Other models continue through LiteLLM. The Interactions route uses the same
+configured LLM API key (or `GEMINI_API_KEY`) and preserves JSON response formats,
+reasoning level, service tier, timeout, and token usage for cost accounting.
+The setting does not change stored database settings.
+
 ## Transcription
 
 Podly doesn't run Whisper inside its container. Point it at a transcription

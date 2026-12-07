@@ -143,6 +143,7 @@ export interface CleanupRunResult {
 // ----- Configuration Types -----
 
 export interface LLMConfig {
+  llm_gemini_api?: 'litellm' | 'interactions';
   llm_api_key?: string | null;
   llm_api_key_preview?: string | null;
   llm_model: string;

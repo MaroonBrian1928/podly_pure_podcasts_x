@@ -92,6 +92,18 @@ export default function LLMSection() {
             disabled={baseUrlReadOnly}
           />
         </Field>
+        <Field
+          label="Gemini API"
+          envMeta={getEnvHint('llm.llm_gemini_api')}
+          hint="Set LLM_GEMINI_API=interactions in your environment to route gemini/* models through Google's Interactions API. Other models always use LiteLLM."
+        >
+          <input
+            className="input"
+            type="text"
+            value={pending?.llm?.llm_gemini_api ?? 'litellm'}
+            disabled
+          />
+        </Field>
         <TestButton onClick={handleTestLLM} label="Test connection" />
       </Section>
 

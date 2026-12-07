@@ -64,6 +64,8 @@ Then open `http://localhost:5001`. The
 Every setting is in [`.env.local.example`](.env.local.example). The
 [configuration guide](docs/configuration.md) covers transcription, INA audio
 segmentation, UI flags, Stripe billing, and the Rust writer and sidecar flags.
+Gemini users can opt into Google's Interactions API with
+`LLM_GEMINI_API=interactions`; LiteLLM remains the default.
 
 ## Contributing
 
