@@ -14,6 +14,46 @@ from app.writer.actions.cleanup import (
     clear_post_processing_data_action,
     clear_post_processing_data_keep_transcript_action,
 )
+from app.writer.actions.jobs import update_job_status_action
+
+
+def test_failed_job_uses_step_name_as_error_message(app) -> None:
+    with app.app_context():
+        job = ProcessingJob(post_guid="failed-step-name", status="running")
+        cancelled = ProcessingJob(post_guid="cancelled-step-name", status="running")
+        explicit = ProcessingJob(post_guid="explicit-error", status="running")
+        db.session.add_all([job, cancelled, explicit])
+        db.session.commit()
+
+        update_job_status_action(
+            {
+                "job_id": job.id,
+                "status": "failed",
+                "step": 2,
+                "step_name": "Transcription writer timed out",
+            }
+        )
+        update_job_status_action(
+            {
+                "job_id": cancelled.id,
+                "status": "cancelled",
+                "step": 2,
+                "step_name": "Cancelled by operator",
+            }
+        )
+        update_job_status_action(
+            {
+                "job_id": explicit.id,
+                "status": "failed",
+                "step": 2,
+                "step_name": "Generic failure step",
+                "error_message": "Explicit root cause",
+            }
+        )
+        db.session.flush()
+        assert job.error_message == "Transcription writer timed out"
+        assert cancelled.error_message == "Cancelled by operator"
+        assert explicit.error_message == "Explicit root cause"
 
 
 def test_clear_post_processing_data_action_clears_chapter_data(app) -> None:

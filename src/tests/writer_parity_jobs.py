@@ -26,6 +26,7 @@ _JOBS = (
     ("update_job_attribution", "update_job_attribution"),
     ("update_job_status", "update_job_status_cancelled_late_update"),
     ("update_job_status", "update_job_status_completed"),
+    ("update_job_status", "update_job_status_failed_uses_step_name"),
     ("update_job_status", "update_job_status_repeat_same_step"),
     ("update_job_status", "update_job_status_invalid_total_steps_rollback"),
     ("mark_cancelled", "mark_cancelled"),
@@ -144,6 +145,14 @@ WRITER_DIFFERENTIAL_CASES = (
     },
     {
         "case_id": "action_update_job_status_completed",
+        "operation": "action",
+        "action": "update_job_status",
+        "owner_group": "job",
+        "owner": "update_job_status",
+        "source": "src/app/writer/actions/jobs.py:update_job_status_action",
+    },
+    {
+        "case_id": "action_update_job_status_failed_uses_step_name",
         "operation": "action",
         "action": "update_job_status",
         "owner_group": "job",
@@ -502,6 +511,15 @@ def _transition_params(  # noqa: PLR0912 - action-specific parameter matrix
             "progress": 100.0,
             "total_steps": 4,
         }
+    if case_id == "update_job_status_failed_uses_step_name":
+        return {
+            "job_id": manifest.job_ids[1],
+            "status": "failed",
+            "step": 2,
+            "step_name": "Transcription writer timed out",
+            "progress": 50.0,
+            "total_steps": 4,
+        }
     if case_id == "update_job_status_repeat_same_step":
         return {
             "job_id": manifest.job_ids[1],
@@ -742,6 +760,10 @@ def _assert_cancellation_effects(
         assert jobs[job_ids[2]]["error_message"] == "Synthetic cancellation"
     elif case_id == "update_job_status_completed":
         assert jobs[job_ids[1]]["status"] == "completed"
+        assert jobs[job_ids[1]]["completed_at"] is not None
+    elif case_id == "update_job_status_failed_uses_step_name":
+        assert jobs[job_ids[1]]["status"] == "failed"
+        assert jobs[job_ids[1]]["error_message"] == "Transcription writer timed out"
         assert jobs[job_ids[1]]["completed_at"] is not None
     elif case_id == "update_job_status_repeat_same_step":
         assert jobs[job_ids[1]]["status"] == "running"
