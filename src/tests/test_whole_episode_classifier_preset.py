@@ -1305,26 +1305,55 @@ def test_pydantic_config_rejects_invalid_classifier_settings(
         Config(**base)
 
 
-def test_env_overlay_rejects_overlap_ge_max_chunk(monkeypatch: Any) -> None:
+def test_env_overlay_ignores_overlap_ge_max_chunk_with_warning(
+    app: Any, monkeypatch: Any, caplog: Any
+) -> None:
     cfg = create_standard_test_config()
     cfg.classifier_max_chunk_seconds = 7200
-    cfg.classifier_chunk_overlap_seconds = 900
+    cfg.classifier_chunk_overlap_seconds = 300
 
-    # Env sets overlap >= env max
+    # Env sets overlap >= env max: keep max, warn and ignore env overlap.
     monkeypatch.setenv("CLASSIFIER_MAX_CHUNK_SECONDS", "600")
     monkeypatch.setenv("CLASSIFIER_CHUNK_OVERLAP_SECONDS", "600")
-    with pytest.raises(ValueError, match="classifier_chunk_overlap_seconds"):
+    with caplog.at_level("WARNING", logger="global_logger"):
         _apply_top_level_env_overrides(cfg)
-    assert cfg.classifier_max_chunk_seconds == 7200
-    assert cfg.classifier_chunk_overlap_seconds == 900
+    assert cfg.classifier_max_chunk_seconds == 600
+    assert cfg.classifier_chunk_overlap_seconds == 300
+    assert "Ignoring CLASSIFIER_CHUNK_OVERLAP_SECONDS=600" in caplog.text
 
-    # Env lowers max below DB overlap
-    monkeypatch.delenv("CLASSIFIER_CHUNK_OVERLAP_SECONDS", raising=False)
-    monkeypatch.setenv("CLASSIFIER_MAX_CHUNK_SECONDS", "900")
-    with pytest.raises(ValueError, match="classifier_chunk_overlap_seconds"):
+    # Env sets overlap >= current max (no env max): keep current max and overlap.
+    caplog.clear()
+    monkeypatch.delenv("CLASSIFIER_MAX_CHUNK_SECONDS", raising=False)
+    monkeypatch.setenv("CLASSIFIER_CHUNK_OVERLAP_SECONDS", "900")
+    with caplog.at_level("WARNING", logger="global_logger"):
         _apply_top_level_env_overrides(cfg)
-    assert cfg.classifier_max_chunk_seconds == 7200
-    assert cfg.classifier_chunk_overlap_seconds == 900
+    assert cfg.classifier_max_chunk_seconds == 600
+    assert cfg.classifier_chunk_overlap_seconds == 300
+    assert "Ignoring CLASSIFIER_CHUNK_OVERLAP_SECONDS=900" in caplog.text
+
+    # Full startup hydration with env max lower than stored DB overlap still starts cleanly.
+    with app.app_context():
+        from app.config_store import hydrate_runtime_config_inplace
+        from app.runtime_config import config as runtime_config
+
+        app.config["PODLY_APP_ROLE"] = "writer"
+        ensure_defaults()
+        update_combined(
+            {
+                "llm": {
+                    "classifier_max_chunk_seconds": 7200,
+                    "classifier_chunk_overlap_seconds": 900,
+                }
+            }
+        )
+        caplog.clear()
+        monkeypatch.setenv("CLASSIFIER_MAX_CHUNK_SECONDS", "600")
+        monkeypatch.setenv("CLASSIFIER_CHUNK_OVERLAP_SECONDS", "900")
+        with caplog.at_level("WARNING", logger="global_logger"):
+            hydrate_runtime_config_inplace()
+        assert runtime_config.classifier_max_chunk_seconds == 600
+        assert runtime_config.classifier_chunk_overlap_seconds == 0
+        assert "CLASSIFIER_CHUNK_OVERLAP_SECONDS=900" in caplog.text
 
 
 @pytest.mark.parametrize(

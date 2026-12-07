@@ -942,42 +942,54 @@ def _apply_top_level_env_overrides(cfg: PydanticConfig) -> None:
 
 def _apply_classifier_env_overrides(cfg: PydanticConfig) -> None:
     """Apply environment variable overlays for ad-classifier preset settings."""
-    next_max = cfg.classifier_max_chunk_seconds
     env_max_chunk_seconds = _parse_int(
         os.environ.get("CLASSIFIER_MAX_CHUNK_SECONDS"),
         env_name="CLASSIFIER_MAX_CHUNK_SECONDS",
     )
     if env_max_chunk_seconds is not None:
         if env_max_chunk_seconds > 0:
-            next_max = env_max_chunk_seconds
+            cfg.classifier_max_chunk_seconds = env_max_chunk_seconds
         else:
             logger.warning(
                 "Ignoring non-positive CLASSIFIER_MAX_CHUNK_SECONDS=%r (expected > 0)",
                 env_max_chunk_seconds,
             )
 
-    next_overlap = cfg.classifier_chunk_overlap_seconds
     env_chunk_overlap_seconds = _parse_int(
         os.environ.get("CLASSIFIER_CHUNK_OVERLAP_SECONDS"),
         env_name="CLASSIFIER_CHUNK_OVERLAP_SECONDS",
     )
     if env_chunk_overlap_seconds is not None:
-        if env_chunk_overlap_seconds >= 0:
-            next_overlap = env_chunk_overlap_seconds
-        else:
+        if env_chunk_overlap_seconds < 0:
             logger.warning(
                 "Ignoring negative CLASSIFIER_CHUNK_OVERLAP_SECONDS=%r (expected >= 0)",
                 env_chunk_overlap_seconds,
             )
+        elif (
+            cfg.classifier_max_chunk_seconds is not None
+            and env_chunk_overlap_seconds >= cfg.classifier_max_chunk_seconds
+        ):
+            logger.warning(
+                "Ignoring CLASSIFIER_CHUNK_OVERLAP_SECONDS=%r because it is >= "
+                "classifier_max_chunk_seconds (%s)",
+                env_chunk_overlap_seconds,
+                cfg.classifier_max_chunk_seconds,
+            )
+        else:
+            cfg.classifier_chunk_overlap_seconds = env_chunk_overlap_seconds
 
-    if next_max is not None and next_overlap >= next_max:
-        raise ValueError(
-            f"classifier_chunk_overlap_seconds ({next_overlap}) must be less than "
-            f"classifier_max_chunk_seconds ({next_max})"
+    if (
+        cfg.classifier_max_chunk_seconds is not None
+        and cfg.classifier_chunk_overlap_seconds >= cfg.classifier_max_chunk_seconds
+    ):
+        logger.warning(
+            "Stored classifier_chunk_overlap_seconds (%s) is >= effective "
+            "classifier_max_chunk_seconds (%s); disabling overlap (setting 0) "
+            "for runtime config",
+            cfg.classifier_chunk_overlap_seconds,
+            cfg.classifier_max_chunk_seconds,
         )
-
-    cfg.classifier_max_chunk_seconds = next_max
-    cfg.classifier_chunk_overlap_seconds = next_overlap
+        cfg.classifier_chunk_overlap_seconds = 0
 
     env_output_format = os.environ.get("CLASSIFIER_OUTPUT_FORMAT")
     if env_output_format:
