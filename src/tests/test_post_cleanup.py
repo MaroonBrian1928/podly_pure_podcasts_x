@@ -753,3 +753,142 @@ def test_episode_expiry_deletes_both_files_even_when_original_window_longer(
         assert refreshed.unprocessed_audio_path is None
         assert refreshed.processed_audio_path is None
         assert refreshed.whitelisted is False
+
+
+@pytest.mark.parametrize("post_retention", [0, None])
+def test_scheduled_cleanup_skips_post_expiry_in_dev_mode_when_post_retention_disabled(
+    app, tmp_path, monkeypatch, post_retention
+) -> None:
+    """When only original retention > 0 and post_cleanup_retention_days is 0/None,
+    scheduled cleanup must NOT call cleanup_processed_posts (which would wipe all
+    processed episodes in developer_mode)."""
+    from app import post_cleanup
+
+    app.config["developer_mode"] = True
+    monkeypatch.setattr(post_cleanup.scheduler, "app", app, raising=False)
+    monkeypatch.setattr(
+        post_cleanup.runtime_config, "post_cleanup_retention_days", post_retention
+    )
+    monkeypatch.setattr(post_cleanup.runtime_config, "original_audio_retention_days", 3)
+
+    post_cleanup_calls: list[int | None] = []
+    monkeypatch.setattr(
+        post_cleanup,
+        "cleanup_processed_posts",
+        lambda days: post_cleanup_calls.append(days) or 0,
+    )
+
+    with app.app_context():
+        feed = _create_feed()
+        post = _create_post(
+            feed, f"dev-mode-{post_retention}", "https://example.com/dev.mp3"
+        )
+        old_time = _utc_now() - timedelta(days=5)
+        orig_path = tmp_path / f"dev_orig_{post_retention}.mp3"
+        proc_path = tmp_path / f"dev_proc_{post_retention}.mp3"
+        orig_path.write_text("orig")
+        proc_path.write_text("proc")
+        _set_file_mtime(proc_path, old_time)
+        post.unprocessed_audio_path = str(orig_path)
+        post.processed_audio_path = str(proc_path)
+        db.session.add(
+            ProcessingJob(
+                id=f"job-dev-{post_retention}",
+                post_guid=post.guid,
+                status="completed",
+                created_at=old_time,
+                started_at=old_time,
+                completed_at=old_time,
+            )
+        )
+        db.session.commit()
+        post_id = post.id
+
+    post_cleanup.scheduled_cleanup_processed_posts()
+
+    assert post_cleanup_calls == []
+    assert not orig_path.exists()
+    assert proc_path.exists()
+    with app.app_context():
+        refreshed = db.session.get(Post, post_id)
+        assert refreshed is not None
+        assert refreshed.unprocessed_audio_path is None
+        assert refreshed.processed_audio_path == str(proc_path)
+
+
+def test_cleanup_original_audio_at_zero_removes_only_completed_leftovers(
+    app, tmp_path
+) -> None:
+    """When retention is 0, cleanup removes leftover kept originals of COMPLETED
+    episodes (deleting file and clearing path in one writer action) and NEVER
+    touches originals of failed, pending, or running jobs."""
+    from app.post_cleanup import cleanup_original_audio
+
+    with app.app_context():
+        feed = _create_feed()
+        now = _utc_now()
+
+        cases = [
+            ("completed", "comp-guid"),
+            ("completed-no-processed", "comp-no-processed-guid"),
+            ("failed", "fail-guid"),
+            ("pending", "pend-guid"),
+            ("running", "run-guid"),
+        ]
+        records: dict[str, tuple[int, Path, Path]] = {}
+        for status, guid in cases:
+            post = _create_post(feed, guid, f"https://example.com/{guid}.mp3")
+            orig = tmp_path / f"{guid}_orig.mp3"
+            proc = tmp_path / f"{guid}_proc.mp3"
+            orig.write_text("orig")
+            proc.write_text("proc")
+            post.unprocessed_audio_path = str(orig)
+            post.processed_audio_path = (
+                None if status == "completed-no-processed" else str(proc)
+            )
+            db.session.add(
+                ProcessingJob(
+                    id=f"job-{guid}",
+                    post_guid=post.guid,
+                    status="completed"
+                    if status == "completed-no-processed"
+                    else status,
+                    created_at=now,
+                    started_at=now,
+                    completed_at=now
+                    if status in {"completed", "completed-no-processed", "failed"}
+                    else None,
+                )
+            )
+            db.session.flush()
+            records[status] = (post.id, orig, proc)
+        db.session.commit()
+
+        cleaned = cleanup_original_audio(0)
+        assert cleaned == 2
+
+        db.session.expire_all()
+        comp_id, comp_orig, comp_proc = records["completed"]
+        comp_post = db.session.get(Post, comp_id)
+        assert comp_post is not None
+        assert not comp_orig.exists()
+        assert comp_proc.exists()
+        assert comp_post.unprocessed_audio_path is None
+        assert comp_post.processed_audio_path == str(comp_proc)
+
+        no_proc_id, no_proc_orig, _ = records["completed-no-processed"]
+        no_proc_post = db.session.get(Post, no_proc_id)
+        assert no_proc_post is not None
+        assert not no_proc_orig.exists()
+        assert no_proc_post.unprocessed_audio_path is None
+        assert no_proc_post.processed_audio_path is None
+
+        for status in ("failed", "pending", "running"):
+            pid, orig, proc = records[status]
+            post = db.session.get(Post, pid)
+            assert post is not None
+            assert orig.exists(), f"{status} job original must not be deleted"
+            assert proc.exists()
+            assert post.unprocessed_audio_path == str(orig), (
+                f"{status} job path must not be cleared"
+            )

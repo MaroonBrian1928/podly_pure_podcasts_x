@@ -117,9 +117,6 @@ export default function DownloadButton({
 
   if (isCompleted && downloadUrl) {
     const showOriginalDownload = originalAudioRetentionDays > 0;
-    const originalUnavailableTooltip = `Original deleted after ${originalAudioRetentionDays} ${
-      originalAudioRetentionDays === 1 ? 'day' : 'days'
-    }`;
     return (
       <div className={`${className}`}>
         <div className="flex flex-wrap items-center gap-2">
@@ -138,7 +135,7 @@ export default function DownloadButton({
               title={
                 hasUnprocessedAudio
                   ? 'Download original (unprocessed) episode'
-                  : originalUnavailableTooltip
+                  : 'Original not kept'
               }
             >
               Download original

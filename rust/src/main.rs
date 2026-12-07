@@ -3545,7 +3545,10 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
             "download_url": post.download_url,
             "download_count": post.download_count,
             "has_processed_audio": post.processed_audio_path.is_some(),
-            "has_unprocessed_audio": post.unprocessed_audio_path.is_some(),
+            "has_unprocessed_audio": post
+                .unprocessed_audio_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).is_file()),
             "processed_audio": build_file_debug(post.processed_audio_path.as_deref()),
             "unprocessed_audio": build_file_debug(post.unprocessed_audio_path.as_deref()),
             "processed_audio_path_candidates": [],
@@ -6029,7 +6032,10 @@ fn render_feed_posts(args: PostsFeedListArgs) -> Result<Value> {
                 "duration": post.duration,
                 "whitelisted": post.whitelisted,
                 "has_processed_audio": post.processed_audio_path.is_some(),
-                "has_unprocessed_audio": post.unprocessed_audio_path.is_some(),
+                "has_unprocessed_audio": post
+                    .unprocessed_audio_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file()),
                 "download_url": post.download_url,
                 "image_url": post.image_url,
                 "download_count": post.download_count,
@@ -8136,6 +8142,43 @@ mod tests {
         let serialized = serde_json::to_string(&payload).unwrap();
         assert!(!serialized.contains("transcript_word_timestamps"));
         assert!(!serialized.contains("xxxxxxxxxx"));
+    }
+
+    #[test]
+    fn posts_feed_list_checks_unprocessed_audio_file_existence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("podly.sqlite");
+        seed_posts_listing_db(&db_path);
+        let existing_orig = dir.path().join("orig.mp3");
+        std::fs::write(&existing_orig, b"audio").unwrap();
+        let missing_orig = dir.path().join("missing.mp3");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE post SET unprocessed_audio_path=?1 WHERE guid='g-3'",
+            [existing_orig.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE post SET unprocessed_audio_path=?1 WHERE guid='g-2'",
+            [missing_orig.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let payload = render_feed_posts(PostsFeedListArgs {
+            db: db_path,
+            feed_id: 1,
+            page: 1,
+            page_size: 25,
+            whitelisted_only: false,
+        })
+        .unwrap();
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items[0]["guid"], "g-3");
+        assert_eq!(items[0]["has_unprocessed_audio"], true);
+        assert_eq!(items[1]["guid"], "g-2");
+        assert_eq!(items[1]["has_unprocessed_audio"], false);
     }
 
     #[test]

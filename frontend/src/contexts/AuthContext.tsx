@@ -13,7 +13,6 @@ interface AuthContextValue {
   landingPageEnabled: boolean;
   showDiscordIntegration: boolean;
   showReportIssueButton: boolean;
-  originalAudioRetentionDays: number;
   login: (username: string, password: string) => Promise<void>;
   logout: () => void;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
@@ -29,7 +28,6 @@ interface InternalState {
   landingPageEnabled: boolean;
   showDiscordIntegration: boolean;
   showReportIssueButton: boolean;
-  originalAudioRetentionDays: number;
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -40,7 +38,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     landingPageEnabled: false,
     showDiscordIntegration: true,
     showReportIssueButton: true,
-    originalAudioRetentionDays: 0,
   });
 
   const bootstrapAuth = useCallback(async () => {
@@ -52,10 +49,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         statusResponse.show_discord_integration !== false;
       const showReportIssueButton =
         statusResponse.show_report_issue_button !== false;
-      const originalAudioRetentionDays = Math.max(
-        0,
-        Number(statusResponse.original_audio_retention_days ?? 0) || 0,
-      );
 
       if (!requireAuth) {
         setState({
@@ -65,7 +58,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           landingPageEnabled,
           showDiscordIntegration,
           showReportIssueButton,
-          originalAudioRetentionDays,
         });
         return;
       }
@@ -79,7 +71,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           landingPageEnabled,
           showDiscordIntegration,
           showReportIssueButton,
-          originalAudioRetentionDays,
         });
       } catch {
         setState({
@@ -89,7 +80,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           landingPageEnabled,
           showDiscordIntegration,
           showReportIssueButton,
-          originalAudioRetentionDays,
         });
       }
     } catch (error) {
@@ -101,7 +91,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         landingPageEnabled: false,
         showDiscordIntegration: true,
         showReportIssueButton: true,
-        originalAudioRetentionDays: 0,
       });
     }
   }, []);
@@ -124,7 +113,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       landingPageEnabled: prev.landingPageEnabled,
       showDiscordIntegration: prev.showDiscordIntegration,
       showReportIssueButton: prev.showReportIssueButton,
-      originalAudioRetentionDays: prev.originalAudioRetentionDays,
     }));
   }, []);
 
@@ -139,7 +127,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       landingPageEnabled: prev.landingPageEnabled,
       showDiscordIntegration: prev.showDiscordIntegration,
       showReportIssueButton: prev.showReportIssueButton,
-      originalAudioRetentionDays: prev.originalAudioRetentionDays,
     }));
   }, []);
 
@@ -182,7 +169,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       landingPageEnabled: state.landingPageEnabled,
       showDiscordIntegration: state.showDiscordIntegration,
       showReportIssueButton: state.showReportIssueButton,
-      originalAudioRetentionDays: state.originalAudioRetentionDays,
       login,
       logout,
       changePassword,
@@ -194,7 +180,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     logout,
     refreshUser,
     state.landingPageEnabled,
-    state.originalAudioRetentionDays,
     state.requireAuth,
     state.showDiscordIntegration,
     state.showReportIssueButton,

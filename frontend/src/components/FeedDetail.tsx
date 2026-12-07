@@ -83,12 +83,7 @@ const EPISODES_PAGE_SIZE = 25;
 const htmlToPlainText = (html: string) => new DOMParser().parseFromString(html, 'text/html').body.textContent?.trim() ?? '';
 
 export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = false, holdContent = false }: FeedDetailProps) {
-  const {
-    requireAuth,
-    isAuthenticated,
-    user,
-    originalAudioRetentionDays: authOriginalAudioRetentionDays,
-  } = useAuth();
+  const { requireAuth, isAuthenticated, user } = useAuth();
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [showStickyHeader, setShowStickyHeader] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
@@ -128,9 +123,7 @@ export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = fa
   });
 
   const originalAudioRetentionDays =
-    configResponse?.config?.app?.original_audio_retention_days ??
-    authOriginalAudioRetentionDays ??
-    0;
+    configResponse?.config?.app?.original_audio_retention_days ?? 0;
 
   const {
     data: episodesPage,

@@ -469,7 +469,12 @@ def cleanup_processed_post_files_only_action(params: dict[str, Any]) -> dict[str
 
 
 def cleanup_original_audio_only_action(params: dict[str, Any]) -> dict[str, Any]:
-    """Delete the retained original (unprocessed) audio file and clear its DB path."""
+    """Delete the retained original (unprocessed) audio file and clear its DB path.
+
+    Only cleans posts whose latest job is ``completed`` and that have no active
+    (``pending``/``running``) jobs, so originals belonging to in-flight or
+    failed runs are never touched.
+    """
     post_id = params.get("post_id")
     if not post_id:
         raise ValueError("post_id is required")
@@ -478,6 +483,30 @@ def cleanup_original_audio_only_action(params: dict[str, Any]) -> dict[str, Any]
         raise ValueError(f"Post {post_id} not found")
 
     logger.info("[WRITER] cleanup_original_audio_only_action: post_id=%s", post_id)
+
+    has_active_job = (
+        db.session.query(ProcessingJob.id)
+        .filter(
+            ProcessingJob.post_guid == post.guid,
+            ProcessingJob.status.in_(["pending", "running"]),
+        )
+        .first()
+        is not None
+    )
+    latest_job = (
+        ProcessingJob.query.filter_by(post_guid=post.guid)
+        .order_by(ProcessingJob.created_at.desc(), ProcessingJob.id.desc())
+        .first()
+    )
+    if has_active_job or latest_job is None or latest_job.status != "completed":
+        logger.info(
+            "[WRITER] cleanup_original_audio_only_action: skipping post_id=%s "
+            "(active=%s latest_status=%s)",
+            post_id,
+            has_active_job,
+            latest_job.status if latest_job else None,
+        )
+        return {"post_id": post.id}
 
     if post.unprocessed_audio_path:
         try:

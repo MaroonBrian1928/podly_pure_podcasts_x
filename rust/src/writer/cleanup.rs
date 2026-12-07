@@ -328,13 +328,36 @@ fn cleanup_original_audio_only(
     params: &Map<String, Value>,
 ) -> RpcActionResult {
     let post_id = lookup_post_id(transaction, params, true)?;
-    let unprocessed: Option<String> = transaction
+    let (guid, unprocessed): (String, Option<String>) = transaction
         .query_row(
-            "SELECT unprocessed_audio_path FROM post WHERE id=?1",
+            "SELECT guid,unprocessed_audio_path FROM post WHERE id=?1",
             [post_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(database_error)?;
+    let has_active_job: bool = transaction
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM processing_job
+                WHERE post_guid=?1 AND status IN ('pending','running')
+             )",
+            [&guid],
             |row| row.get(0),
         )
         .map_err(database_error)?;
+    let latest_status: Option<String> = transaction
+        .query_row(
+            "SELECT status FROM processing_job
+             WHERE post_guid=?1
+             ORDER BY created_at DESC NULLS LAST, id DESC LIMIT 1",
+            [&guid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if has_active_job || latest_status.as_deref() != Some("completed") {
+        return Ok(json!({"post_id": post_id}));
+    }
     if let Some(path) = unprocessed {
         let path = Path::new(&path);
         if path.exists() && path.is_file() {
@@ -1065,6 +1088,55 @@ mod tests {
             .query_row("SELECT status FROM processing_job", [], |row| row.get(0))
             .unwrap();
         assert_eq!(job_status, "completed");
+    }
+
+    #[test]
+    fn cleanup_original_audio_only_skips_failed_pending_and_running_jobs() {
+        for status in ["failed", "pending", "running"] {
+            let temp = TempDir::new().unwrap();
+            let input = temp.path().join("orig.mp3");
+            let output = temp.path().join("proc.mp3");
+            fs::write(&input, b"orig").unwrap();
+            fs::write(&output, b"proc").unwrap();
+            let mut connection = Connection::open_in_memory().unwrap();
+            schema(&connection);
+            connection
+                .execute(
+                    "UPDATE post SET unprocessed_audio_path=?1,processed_audio_path=?2 WHERE id=1",
+                    rusqlite::params![
+                        input.to_string_lossy().into_owned(),
+                        output.to_string_lossy().into_owned(),
+                    ],
+                )
+                .unwrap();
+            seed_graph(&connection, 1);
+            connection
+                .execute("UPDATE processing_job SET status=?1", [status])
+                .unwrap();
+            let transaction = connection.transaction().unwrap();
+            assert_eq!(
+                cleanup_original_audio_only(
+                    &transaction,
+                    &Map::from_iter([("post_id".to_owned(), json!(1))]),
+                )
+                .unwrap(),
+                json!({"post_id":1})
+            );
+            transaction.commit().unwrap();
+            assert!(input.is_file(), "status={status} should keep file");
+            let unprocessed: Option<String> = connection
+                .query_row(
+                    "SELECT unprocessed_audio_path FROM post WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                unprocessed,
+                Some(input.to_string_lossy().into_owned()),
+                "status={status} should keep path"
+            );
+        }
     }
 
     #[test]

@@ -730,7 +730,6 @@ export const authApi = {
     landing_page_enabled?: boolean;
     show_discord_integration?: boolean;
     show_report_issue_button?: boolean;
-    original_audio_retention_days?: number;
   }> => {
     const response = await api.get('/api/auth/status');
     return response.data;

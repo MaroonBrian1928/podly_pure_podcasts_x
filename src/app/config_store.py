@@ -518,26 +518,43 @@ def _maybe_disable_cleanup_job(
                 pass
 
 
+def _effective_original_audio_retention_days(db_value: int | None) -> int:
+    """Return effective original_audio_retention_days after applying env overlay."""
+    env_val = _parse_int(
+        os.environ.get("ORIGINAL_AUDIO_RETENTION_DAYS"),
+        env_name="ORIGINAL_AUDIO_RETENTION_DAYS",
+    )
+    if env_val is not None and env_val >= 0:
+        return env_val
+    return max(0, int(db_value or 0))
+
+
 def _reconcile_cleanup_job(
     old_post_retention: int | None,
     new_post_retention: int | None,
     old_original_retention: int | None = None,
     new_original_retention: int | None = None,
 ) -> None:
+    effective_old_orig = _effective_original_audio_retention_days(
+        old_original_retention
+    )
+    effective_new_orig = _effective_original_audio_retention_days(
+        new_original_retention
+    )
     new_post_active = new_post_retention is not None and new_post_retention > 0
-    new_orig_active = new_original_retention is not None and new_original_retention > 0
+    new_orig_active = effective_new_orig > 0
     if new_post_active or new_orig_active:
         from app.background import schedule_cleanup_job
 
         if not scheduler.get_job("cleanup_processed_posts"):
             schedule_cleanup_job(
                 new_post_retention,
-                original_audio_retention_days=new_original_retention,
+                original_audio_retention_days=effective_new_orig,
             )
         return
 
     _maybe_disable_cleanup_job(old_post_retention, new_post_retention)
-    if (old_original_retention or 0) > 0:
+    if effective_old_orig > 0:
         job = scheduler.get_job("cleanup_processed_posts")
         if job:
             try:

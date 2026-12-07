@@ -338,8 +338,8 @@ await scenario('download original button visibility and disabled state', { width
     check(await origButtons.nth(0).isEnabled(), 'Download original enabled when has_unprocessed_audio is true');
     check(await origButtons.nth(1).isDisabled(), 'Download original disabled when has_unprocessed_audio is false');
     check(
-      (await origButtons.nth(1).getAttribute('title')) === 'Original deleted after 7 days',
-      'disabled Download original button shows deletion tooltip'
+      (await origButtons.nth(1).getAttribute('title')) === 'Original not kept',
+      'disabled Download original button shows Original not kept tooltip'
     );
   }
 });

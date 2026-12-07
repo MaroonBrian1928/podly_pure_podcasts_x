@@ -114,7 +114,18 @@ def remove_associated_files(post: Post, *, preserve_unprocessed: bool = False) -
 
         # Remove audio files
         if not preserve_unprocessed:
-            _remove_file_if_exists(unprocessed_abs_path, "unprocessed audio", post.id)
+            unprocessed_candidates: list[Path] = []
+            if post.unprocessed_audio_path:
+                unprocessed_candidates.append(
+                    Path(post.unprocessed_audio_path).resolve()
+                )
+            if (
+                unprocessed_abs_path
+                and unprocessed_abs_path not in unprocessed_candidates
+            ):
+                unprocessed_candidates.append(unprocessed_abs_path)
+            for candidate in unprocessed_candidates or [None]:
+                _remove_file_if_exists(candidate, "unprocessed audio", post.id)
 
         if processed_abs_path:
             _remove_file_if_exists(processed_abs_path, "processed audio", post.id)
