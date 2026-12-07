@@ -780,6 +780,62 @@ def test_voiceprints_cli_import_name_match_list(tmp_path: Path) -> None:
         assert "Host Bob" not in res_list.output
 
 
+def test_voiceprints_cli_import_backfills_removed_ad_windows_without_overwriting(
+    tmp_path: Path,
+) -> None:
+    from app.routes.voices_routes import _removed_windows_for_post
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        post1, post2 = _seed_feed_and_posts(2)
+        post2.removed_ad_windows = [[5.0, 10.0]]
+        post2.cut_stats_source = "recorded"
+        db.session.commit()
+
+        jsonl_path = tmp_path / "backfill_windows.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "post_id": post1.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [1.0, 0.0, 0.0, 0.0],
+                    "removed_ad_windows": [[12.5, 48.0], [120.0, 155.25]],
+                }
+            ),
+            json.dumps(
+                {
+                    "post_id": post2.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [0.0, 1.0, 0.0, 0.0],
+                    "removed_ad_windows": [[99.0, 110.0]],
+                }
+            ),
+        ]
+        jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        runner = app.test_cli_runner()
+        res = runner.invoke(args=["voiceprints", "import", str(jsonl_path)])
+        assert res.exit_code == 0, res.output
+        summary = json.loads(res.output)
+        assert summary["imported"] == 2
+        assert summary["removed_ad_windows_backfilled"] == 1
+
+        db.session.expire_all()
+        p1 = db.session.get(Post, post1.id)
+        p2 = db.session.get(Post, post2.id)
+        assert p1 is not None and p2 is not None
+        assert p1.removed_ad_windows == [[12.5, 48.0], [120.0, 155.25]]
+        assert p1.cut_stats_source == "backfill"
+        # Works immediately in voices_routes even when original_duration_seconds is None.
+        assert _removed_windows_for_post(p1, []) == [(12.5, 48.0), (120.0, 155.25)]
+        # Existing stored windows on post2 were NOT overwritten.
+        assert p2.removed_ad_windows == [[5.0, 10.0]]
+        assert p2.cut_stats_source == "recorded"
+
+
 # ---------------------------------------------------------------------------
 # 7. Stats API includes speaker identity & status (Python + Rust parity)
 # ---------------------------------------------------------------------------

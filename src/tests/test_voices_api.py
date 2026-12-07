@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,9 @@ from app.models import (
     TranscriptSegment,
     User,
 )
-from app.routes.voices_routes import voices_bp
+from app.routes.voices_routes import _removed_windows_for_post, voices_bp
+from app.runtime_config import config as runtime_config
+from podcast_processor.audio_processor import AudioProcessor
 from podcast_processor.voiceprints import (
     CANONICAL_WESPEAKER_SPACE,
     UnknownClusterNode,
@@ -503,3 +506,221 @@ def test_voices_api_enforces_admin_auth(tmp_path: Path) -> None:
     assert client.get("/api/voices").status_code == 200
     assert client.get("/api/voices/review-queue").status_code == 200
     assert client.post("/api/voices/match", json={}).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 5. Cut-window fallback parity with AudioProcessor & chapter_data
+# ---------------------------------------------------------------------------
+
+
+def test_removed_windows_fallback_matches_audio_processor_exactly(
+    tmp_path: Path,
+) -> None:
+    app = _make_voices_app(tmp_path, require_auth=False)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="Legacy Feed", rss_url="https://example.com/legacy.xml")
+        db.session.add(feed)
+        db.session.flush()
+
+        # Legacy post with removed_ad_windows=None and refined boundaries on one ad block.
+        post = Post(
+            feed_id=feed.id,
+            guid="guid-legacy-cut",
+            download_url="https://example.com/legacy.mp3",
+            title="Legacy Episode",
+            whitelisted=True,
+            removed_ad_windows=None,
+            refined_ad_boundaries=[
+                {
+                    "orig_start": 100.0,
+                    "orig_end": 140.0,
+                    "refined_start": 102.0,
+                    "refined_end": 138.0,
+                }
+            ],
+        )
+        db.session.add(post)
+        db.session.flush()
+
+        mc = ModelCall(
+            post_id=post.id,
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=6,
+            model_name="test-llm",
+            prompt="p",
+            status="success",
+        )
+        db.session.add(mc)
+        db.session.flush()
+
+        # Segments exercising:
+        # - short isolated ad (5s < min_ad_segment_length_seconds) -> dropped by merger
+        # - low-confidence ad (0.4 < min_confidence) -> ignored by AudioProcessor
+        # - two nearby ad segments (100..115 and 125..140, 10s gap) -> merged + refined to 102..138
+        # - tail ad near episode end (260..285 of 300s, 15s from end < 60s sep) -> extended to 300s
+        segs = [
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=0,
+                start_time=10.0,
+                end_time=15.0,
+                text="tiny ad",
+                speaker_label="SPEAKER_00",
+            ),
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=1,
+                start_time=40.0,
+                end_time=60.0,
+                text="low confidence ad",
+                speaker_label="SPEAKER_00",
+            ),
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=2,
+                start_time=100.0,
+                end_time=115.0,
+                text="sponsor part 1",
+                speaker_label="SPEAKER_00",
+            ),
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=3,
+                start_time=115.0,
+                end_time=125.0,
+                text="brief transition",
+                speaker_label="SPEAKER_00",
+            ),
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=4,
+                start_time=125.0,
+                end_time=140.0,
+                text="sponsor part 2",
+                speaker_label="SPEAKER_00",
+            ),
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=5,
+                start_time=260.0,
+                end_time=285.0,
+                text="outro sponsor",
+                speaker_label="SPEAKER_00",
+            ),
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=6,
+                start_time=285.0,
+                end_time=300.0,
+                text="bye",
+                speaker_label="SPEAKER_00",
+            ),
+        ]
+        db.session.add_all(segs)
+        db.session.flush()
+
+        db.session.add_all(
+            [
+                Identification(
+                    transcript_segment_id=segs[0].id,
+                    model_call_id=mc.id,
+                    label="ad",
+                    confidence=0.95,
+                ),
+                Identification(
+                    transcript_segment_id=segs[1].id,
+                    model_call_id=mc.id,
+                    label="ad",
+                    confidence=0.40,
+                ),
+                Identification(
+                    transcript_segment_id=segs[2].id,
+                    model_call_id=mc.id,
+                    label="ad",
+                    confidence=0.95,
+                ),
+                Identification(
+                    transcript_segment_id=segs[4].id,
+                    model_call_id=mc.id,
+                    label="ad",
+                    confidence=0.95,
+                ),
+                Identification(
+                    transcript_segment_id=segs[5].id,
+                    model_call_id=mc.id,
+                    label="ad",
+                    confidence=0.95,
+                ),
+            ]
+        )
+        db.session.commit()
+
+        # Compute windows directly via AudioProcessor's exact pipeline.
+        processor = AudioProcessor(config=runtime_config, db_session=db.session)
+        ad_blocks = processor.get_ad_segments(post)
+        merged_ms = processor.merge_ad_segments(
+            duration_ms=round(300.0 * 1000),
+            ad_segments=ad_blocks,
+            min_ad_segment_length_seconds=float(
+                runtime_config.output.min_ad_segment_length_seconds
+            ),
+            min_ad_segment_separation_seconds=float(
+                runtime_config.output.min_ad_segement_separation_seconds
+            ),
+        )
+        effective_ms = processor._effective_removed_windows(
+            merged_ms, int(runtime_config.output.fade_ms)
+        )
+        expected_windows = [(s / 1000.0, e / 1000.0) for s, e in effective_ms]
+
+        fallback_windows = _removed_windows_for_post(post, segs)
+        assert fallback_windows == expected_windows
+        # Sanity check: short ad (10..15) and low-conf ad (40..60) were excluded,
+        # while the merged/refined mid-roll and tail-extended outro are present.
+        assert len(fallback_windows) == 2
+        assert fallback_windows[0][0] >= 102.0
+        assert fallback_windows[1][1] <= 300.0 and fallback_windows[1][1] > 285.0
+
+
+def test_removed_windows_fallback_uses_chapter_data_chapters_removed(
+    tmp_path: Path,
+) -> None:
+    app = _make_voices_app(tmp_path, require_auth=False)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(
+            title="Chapter Feed",
+            rss_url="https://example.com/ch.xml",
+            ad_detection_strategy="chapter",
+        )
+        db.session.add(feed)
+        db.session.flush()
+
+        post = Post(
+            feed_id=feed.id,
+            guid="guid-chapter-cut",
+            download_url="https://example.com/ch.mp3",
+            title="Chapter Episode",
+            whitelisted=True,
+            removed_ad_windows=None,
+            chapter_data=json.dumps(
+                {
+                    "chapters_kept": [
+                        {"title": "Intro", "start_time": 0.0, "end_time": 60.0}
+                    ],
+                    "chapters_removed": [
+                        {"title": "Sponsor A", "start_time": 60.0, "end_time": 90.0},
+                        {"title": "Sponsor B", "start_time": 90.0, "end_time": 120.0},
+                        {"title": "Outro Ad", "start_time": 300.0, "end_time": 330.0},
+                    ],
+                }
+            ),
+        )
+        db.session.add(post)
+        db.session.commit()
+
+        assert _removed_windows_for_post(post, []) == [
+            (60.0, 120.0),
+            (300.0, 330.0),
+        ]

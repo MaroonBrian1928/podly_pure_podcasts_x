@@ -132,12 +132,15 @@ flask --app app voiceprints list [--identity "Host Name"]
 Each line of the JSONL import file has the shape:
 
 ```json
-{"post_id": 42, "speaker_label": "SPEAKER_00", "model": "pyannote/speaker-diarization-3.1:speaker-embeddings", "embedding": [0.1, -0.2, "..."], "clean_seconds": 38.5, "identity": "Host Name", "status": "verified"}
+{"post_id": 42, "speaker_label": "SPEAKER_00", "model": "pyannote/speaker-diarization-3.1:speaker-embeddings", "embedding": [0.1, -0.2, "..."], "clean_seconds": 38.5, "identity": "Host Name", "status": "verified", "removed_ad_windows": [[12.5, 48.0]]}
 ```
 
 `post_guid` may be supplied instead of `post_id`; `clean_seconds`, `identity`,
-and `status` (`"verified"` or `"auto"`) are optional. After importing backfill
-rows, Podly automatically runs matching for rows without an assigned identity.
+`status` (`"verified"` or `"auto"`), and `removed_ad_windows` are optional.
+When `removed_ad_windows` is provided and the post has no stored cut windows
+yet, Podly stores it on the post with `cut_stats_source="backfill"`. After
+importing backfill rows, Podly automatically runs matching for rows without an
+assigned identity.
 
 ### INA audio segmentation
 

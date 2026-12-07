@@ -68,7 +68,38 @@ def _parse_identity_and_status(record: dict[str, Any]) -> tuple[str | None, str 
     raise ValueError(f"invalid status {raw_status!r}")
 
 
-def _parse_import_record(record: Any) -> dict[str, Any]:
+def _parse_optional_removed_ad_windows(raw: Any) -> list[list[float]] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError("removed_ad_windows must be a list of [start, end] pairs")
+    parsed: list[list[float]] = []
+    for entry in raw:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            raise ValueError(
+                "each removed_ad_windows entry must be a [start, end] pair"
+            )
+        start_raw, end_raw = entry[0], entry[1]
+        if (
+            isinstance(start_raw, bool)
+            or isinstance(end_raw, bool)
+            or not isinstance(start_raw, (int, float))
+            or not isinstance(end_raw, (int, float))
+        ):
+            raise ValueError("removed_ad_windows endpoints must be numbers")
+        start_v = float(start_raw)
+        end_v = float(end_raw)
+        if not math.isfinite(start_v) or not math.isfinite(end_v) or end_v <= start_v:
+            raise ValueError(
+                "removed_ad_windows endpoints must be finite with end > start"
+            )
+        parsed.append([round(start_v, 3), round(end_v, 3)])
+    return parsed
+
+
+def _parse_import_record(
+    record: Any,
+) -> tuple[dict[str, Any], list[list[float]] | None]:
     if not isinstance(record, dict):
         raise ValueError("expected JSON object")
     post_id = _resolve_post_id(record)
@@ -84,23 +115,65 @@ def _parse_import_record(record: Any) -> dict[str, Any]:
     embedding_b64, dim = encode_embedding_b64(record.get("embedding"))
     clean_seconds = _parse_optional_clean_seconds(record.get("clean_seconds"))
     identity_name, match_status = _parse_identity_and_status(record)
+    removed_ad_windows = _parse_optional_removed_ad_windows(
+        record.get("removed_ad_windows")
+    )
     cleaned_model = model.strip()
-    return {
-        "post_id": post_id,
-        "speaker_label": speaker_label.strip(),
-        "model": cleaned_model,
-        "space": canonical_space(cleaned_model),
-        "dim": dim,
-        "embedding_b64": embedding_b64,
-        "clean_seconds": clean_seconds,
-        "identity_name": identity_name,
-        "match_status": match_status,
-    }
+    return (
+        {
+            "post_id": post_id,
+            "speaker_label": speaker_label.strip(),
+            "model": cleaned_model,
+            "space": canonical_space(cleaned_model),
+            "dim": dim,
+            "embedding_b64": embedding_b64,
+            "clean_seconds": clean_seconds,
+            "identity_name": identity_name,
+            "match_status": match_status,
+        },
+        removed_ad_windows,
+    )
+
+
+def _backfill_post_removed_ad_windows(
+    windows_by_post: dict[int, list[list[float]]],
+) -> int:
+    if not windows_by_post:
+        return 0
+    existing_rows = (
+        db.session.query(Post.id, Post.removed_ad_windows)
+        .filter(Post.id.in_(windows_by_post.keys()))
+        .all()
+    )
+    updated = 0
+    for post_id, existing_windows in existing_rows:
+        if existing_windows is not None:
+            continue
+        write = writer_client.update(
+            "Post",
+            int(post_id),
+            {
+                "removed_ad_windows": windows_by_post[int(post_id)],
+                "cut_stats_source": "backfill",
+            },
+            wait=True,
+        )
+        if not write or not write.success:
+            raise RuntimeError(
+                getattr(
+                    write,
+                    "error",
+                    f"Failed to backfill removed_ad_windows for post {post_id}",
+                )
+            )
+        updated += 1
+    return updated
 
 
 def import_voiceprints_jsonl(path: Path) -> dict[str, Any]:
     """Import backfill voiceprints from a JSONL file and match unlabeled rows."""
     items: list[dict[str, Any]] = []
+    removed_windows_by_post: dict[int, list[list[float]]] = {}
     skipped = 0
 
     with path.open("r", encoding="utf-8") as handle:
@@ -110,7 +183,13 @@ def import_voiceprints_jsonl(path: Path) -> dict[str, Any]:
                 continue
             try:
                 record = json.loads(stripped)
-                items.append(_parse_import_record(record))
+                item, removed_windows = _parse_import_record(record)
+                items.append(item)
+                if (
+                    removed_windows is not None
+                    and item["post_id"] not in removed_windows_by_post
+                ):
+                    removed_windows_by_post[item["post_id"]] = removed_windows
             except (json.JSONDecodeError, ValueError) as exc:
                 logger.warning("[VOICEPRINTS] Skipping line %d: %s", line_num, exc)
                 skipped += 1
@@ -130,10 +209,12 @@ def import_voiceprints_jsonl(path: Path) -> dict[str, Any]:
             )
         imported += int((res.data or {}).get("upserted") or 0)
 
+    backfilled_windows = _backfill_post_removed_ad_windows(removed_windows_by_post)
     match_counts = run_matching_all(rematch_all=False, logger=logger)
     return {
         "imported": imported,
         "skipped": skipped,
+        "removed_ad_windows_backfilled": backfilled_windows,
         **match_counts,
     }
 

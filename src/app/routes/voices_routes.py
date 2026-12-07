@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import defaultdict
 from collections.abc import Sequence
@@ -15,7 +16,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import defer
 
 from app.auth.guards import require_admin
-from app.cut_stats import stored_cut_windows
+from app.cut_stats import rebuild_recorded_windows
 from app.extensions import db
 from app.models import (
     Feed,
@@ -25,8 +26,10 @@ from app.models import (
     SpeakerVoiceprint,
     TranscriptSegment,
 )
-from app.routes.post_stats_utils import parse_refined_windows
+from app.routes.post_stats_utils import merge_time_windows, parse_time_windows
+from app.runtime_config import config as runtime_config
 from app.writer.client import writer_client
+from podcast_processor.audio_processor import AudioProcessor
 from podcast_processor.voiceprints import (
     UnknownClusterNode,
     default_unknown_group_threshold,
@@ -140,22 +143,77 @@ def _load_voiceprint_rows() -> list[
     return [(row[0], row[1], row[2], row[3]) for row in rows]
 
 
+def _parse_stored_removed_windows(raw: Any) -> list[tuple[float, float]] | None:
+    """Parse ``post.removed_ad_windows`` when present (even if original duration is unset)."""
+    if raw is None or not isinstance(raw, list):
+        return None
+    windows: list[tuple[float, float]] = []
+    for item in raw:
+        try:
+            start, end = float(item[0]), float(item[1])
+        except TypeError, ValueError, IndexError, KeyError:
+            continue
+        if end > start:
+            windows.append((start, end))
+    return windows
+
+
+def _parse_chapter_removed_windows(raw: Any) -> list[tuple[float, float]] | None:
+    """Parse ``post.chapter_data["chapters_removed"]`` for chapter-based removal."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except TypeError, ValueError:
+        return None
+    if not isinstance(data, dict) or "chapters_removed" not in data:
+        return None
+    return merge_time_windows(
+        parse_time_windows(data["chapters_removed"]), gap_seconds=0.0
+    )
+
+
+def _estimate_original_duration_seconds(
+    post: Post, segments: Sequence[TranscriptSegment]
+) -> float:
+    if (
+        post.original_duration_seconds is not None
+        and post.original_duration_seconds > 0
+    ):
+        return float(post.original_duration_seconds)
+    transcript_end = max((float(seg.end_time) for seg in segments), default=0.0)
+    post_duration = float(post.duration or 0.0)
+    return max(transcript_end, post_duration)
+
+
 def _removed_windows_for_post(
     post: Post,
     segments: Sequence[TranscriptSegment],
-    ad_segment_ids: set[int],
+    audio_processor: AudioProcessor | None = None,
 ) -> list[tuple[float, float]]:
-    stored = stored_cut_windows(post)
+    stored = _parse_stored_removed_windows(post.removed_ad_windows)
     if stored is not None:
-        return stored[0]
-    refined = parse_refined_windows(getattr(post, "refined_ad_boundaries", None))
-    if refined:
-        return refined
-    return [
-        (float(seg.start_time), float(seg.end_time))
-        for seg in segments
-        if int(seg.id) in ad_segment_ids and float(seg.end_time) > float(seg.start_time)
-    ]
+        return stored
+
+    chapter_cuts = _parse_chapter_removed_windows(post.chapter_data)
+    if chapter_cuts is not None:
+        return chapter_cuts
+
+    original_seconds = _estimate_original_duration_seconds(post, segments)
+    if original_seconds <= 0:
+        return []
+
+    processor = audio_processor or AudioProcessor(
+        config=runtime_config,
+        logger=logger,
+        db_session=db.session,
+    )
+    return rebuild_recorded_windows(
+        post,
+        processor,
+        runtime_config,
+        original_seconds,
+    )
 
 
 def _load_segments_and_ads(
@@ -198,6 +256,7 @@ def _clips_for_group_appearances(
     segments_by_post: dict[int, list[TranscriptSegment]],
     ad_ids_by_post: dict[int, set[int]],
     max_clips: int = 3,
+    audio_processor: AudioProcessor | None = None,
 ) -> list[dict[str, Any]]:
     # Gather clips per appearance first so multi-episode groups play samples across episodes.
     per_appearance: list[list[dict[str, Any]]] = []
@@ -207,7 +266,9 @@ def _clips_for_group_appearances(
         if not segs:
             continue
         ad_ids = ad_ids_by_post.get(post_id, set())
-        removed_windows = _removed_windows_for_post(post, segs, ad_ids)
+        removed_windows = _removed_windows_for_post(
+            post, segs, audio_processor=audio_processor
+        )
         clips = select_speaker_clips(
             segs,
             vp.speaker_label,
@@ -424,12 +485,21 @@ def api_voices_review_queue() -> flask.Response:
 
     talk_seconds_map = _talk_seconds_by_post_label(needed_post_ids)
     segments_by_post, ad_ids_by_post = _load_segments_and_ads(needed_post_ids)
+    audio_processor = AudioProcessor(
+        config=runtime_config,
+        logger=logger,
+        db_session=db.session,
+    )
 
     review_cards: list[dict[str, Any]] = []
     for vp, post, feed, identity in review_rows:
         appearance = _serialize_appearance(vp, post, feed, talk_seconds_map)
         clips = _clips_for_group_appearances(
-            [(vp, post, feed)], segments_by_post, ad_ids_by_post, max_clips=3
+            [(vp, post, feed)],
+            segments_by_post,
+            ad_ids_by_post,
+            max_clips=3,
+            audio_processor=audio_processor,
         )
         review_cards.append(
             {
@@ -466,7 +536,11 @@ def api_voices_review_queue() -> flask.Response:
             feed_ids.add(int(feed.id))
 
         clips = _clips_for_group_appearances(
-            group_tuples, segments_by_post, ad_ids_by_post, max_clips=3
+            group_tuples,
+            segments_by_post,
+            ad_ids_by_post,
+            max_clips=3,
+            audio_processor=audio_processor,
         )
         unknown_cards.append(
             {
