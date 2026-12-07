@@ -271,13 +271,13 @@ def test_job_manager_status_uses_rust_without_running_estimator(app):
             "app.routes.jobs_routes.try_get_jobs_manager_status",
             return_value={"run": None},
         ),
-        mock.patch("app.job_eta.compute_active_job_estimates") as eta_mock,
+        mock.patch("app.job_eta.load_stage_rates") as rates_mock,
     ):
         response = app.test_client().get("/api/job-manager/status")
 
     assert response.status_code == 200
     assert response.get_json() == {"run": None}
-    eta_mock.assert_not_called()
+    rates_mock.assert_not_called()
 
 
 def test_cancel_queued_jobs_returns_500_on_error(app):
