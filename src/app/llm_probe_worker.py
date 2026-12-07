@@ -13,9 +13,12 @@ def main() -> None:
         try:
             import litellm
 
+            from shared.llm_completion import llm_completion
             from shared.llm_utils import model_uses_max_completion_tokens
 
-            litellm.api_key = settings["api_key"]
+            api_key = settings.get("api_key")
+            if api_key:
+                litellm.api_key = api_key
             if settings.get("base_url"):
                 litellm.api_base = settings["base_url"]
             model = settings["model"]
@@ -27,13 +30,15 @@ def main() -> None:
                 ],
                 "timeout": settings["timeout"],
             }
+            if api_key:
+                kwargs["api_key"] = api_key
             token_key = (
                 "max_completion_tokens"
                 if model_uses_max_completion_tokens(model)
                 else "max_tokens"
             )
             kwargs[token_key] = 1
-            litellm.completion(**kwargs)
+            llm_completion(gemini_api=settings.get("gemini_api"), **kwargs)
             result: dict[str, Any] = {"ok": True}
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "error": str(exc)}

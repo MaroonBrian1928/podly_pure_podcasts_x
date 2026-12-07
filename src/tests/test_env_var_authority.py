@@ -104,6 +104,57 @@ def _create_default_settings() -> None:
 class TestEnvVarAuthority:
     """Test that env vars are authoritative and never persisted to DB."""
 
+    def test_gemini_api_mode_is_env_backed(self, app: Any, monkeypatch: Any) -> None:
+        from app.config_store import _apply_gemini_api_env_override
+        from app.routes import config_routes
+        from shared.config import Config
+
+        assert Config.model_fields["llm_gemini_api"].default == "litellm"
+        config = Config.model_construct(llm_gemini_api="litellm")
+        monkeypatch.setenv("LLM_GEMINI_API", "interactions")
+        _apply_gemini_api_env_override(config)
+        assert config.llm_gemini_api == "interactions"
+
+        # Invalid env values are ignored and leave the default untouched.
+        invalid_cfg = Config.model_construct(llm_gemini_api="litellm")
+        monkeypatch.setenv("LLM_GEMINI_API", "bogus")
+        _apply_gemini_api_env_override(invalid_cfg)
+        assert invalid_cfg.llm_gemini_api == "litellm"
+
+        with app.app_context():
+            monkeypatch.setenv("LLM_GEMINI_API", "interactions")
+            metadata = config_routes._build_env_override_metadata(
+                {"llm": {}, "whisper": {"whisper_type": "groq"}}
+            )
+            assert metadata["llm.llm_gemini_api"]["env_var"] == "LLM_GEMINI_API"
+            assert metadata["llm.llm_gemini_api"]["read_only"] is True
+
+            # PUT /api/config must drop display-only llm_gemini_api even when env is unset.
+            monkeypatch.delenv("LLM_GEMINI_API", raising=False)
+            _create_default_settings()
+            captured_payloads: list[dict[str, Any]] = []
+
+            def fake_action(action: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+                if action == "update_combined_config":
+                    captured_payloads.append(params["payload"])
+                return SimpleNamespace(success=True, data={"llm": {}})
+
+            monkeypatch.setattr(config_routes.writer_client, "action", fake_action)
+            monkeypatch.setattr(config_routes, "require_admin", lambda: (None, None))
+            monkeypatch.setattr(
+                config_routes, "_reset_processor_if_loaded", lambda: None
+            )
+
+            with app.test_request_context(
+                "/api/config",
+                method="PUT",
+                json={"llm": {"llm_gemini_api": "interactions", "openai_timeout": 120}},
+            ):
+                resp = config_routes.api_put_config()
+
+            assert resp.status_code == 200
+            assert "llm_gemini_api" not in captured_payloads[0]["llm"]
+
     def test_ensure_defaults_and_hydrate_does_not_persist_env_vars(
         self, app: Any, monkeypatch: Any
     ) -> None:

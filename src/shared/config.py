@@ -134,6 +134,14 @@ class GroqWhisperConfig(BaseModel):
 
 class Config(BaseModel):
     llm_api_key: str | None = Field(default=None)
+    llm_gemini_api: Literal["litellm", "interactions"] = Field(
+        default=DEFAULTS.LLM_GEMINI_API,
+        description=(
+            "API transport for gemini/* models: 'litellm' (default) or "
+            "'interactions' (Google's Interactions REST API). Configured via "
+            "LLM_GEMINI_API env var."
+        ),
+    )
     llm_model: str = Field(default=DEFAULTS.LLM_DEFAULT_MODEL)
     openai_base_url: str | None = None
     openai_max_tokens: int = DEFAULTS.OPENAI_DEFAULT_MAX_TOKENS

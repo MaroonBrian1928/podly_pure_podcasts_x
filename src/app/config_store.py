@@ -771,7 +771,21 @@ def _log_initial_snapshot(cfg: PydanticConfig) -> None:
     )
 
 
+def _apply_gemini_api_env_override(cfg: PydanticConfig) -> None:
+    gemini_api = os.environ.get("LLM_GEMINI_API", "").strip().lower()
+    if gemini_api == "litellm":
+        cfg.llm_gemini_api = "litellm"
+    elif gemini_api == "interactions":
+        cfg.llm_gemini_api = "interactions"
+    elif gemini_api:
+        logger.warning(
+            "Ignoring invalid LLM_GEMINI_API=%r (expected litellm|interactions)",
+            gemini_api,
+        )
+
+
 def _apply_top_level_env_overrides(cfg: PydanticConfig) -> None:
+    _apply_gemini_api_env_override(cfg)
     env_llm_key = (
         os.environ.get("LLM_API_KEY")
         or os.environ.get("OPENAI_API_KEY")

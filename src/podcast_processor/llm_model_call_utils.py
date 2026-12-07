@@ -158,7 +158,7 @@ def _record_effective_service_tier(
     normalized_tier = str(response_tier or "").strip().lower()
     if normalized_tier in {"flex", "priority"}:
         completion_args["service_tier"] = normalized_tier
-    elif normalized_tier in {"default", "auto"}:
+    elif normalized_tier in {"default", "standard", "auto"}:
         completion_args.pop("service_tier", None)
     record_service_tier_on_model_call(
         model_call_id,
@@ -334,13 +334,13 @@ def call_litellm_with_tier_retry(
     model_call_id: int | None = None,
     before_attempt: Callable[[], None] | None = None,
 ) -> Any:
-    """Run `litellm.completion(**args)` with Flex-aware retry + fallback.
+    """Run an LLM completion (via ``llm_completion``) with Flex-aware retry + fallback.
 
     When `service_tier == "flex"`, on 503/429 errors back off exponentially up
     to `max_retries` times. On the final attempt, drop the `service_tier`
     kwarg so the call retries at the standard tier instead of failing. For
     'priority' / 'auto' / 'default' (or when the kwarg isn't set), this is a
-    single straight-through `litellm.completion` invocation.
+    single straight-through completion invocation.
 
     When ``model_call_id`` is supplied, backoff windows are persisted on the
     ModelCall row (`status="retrying"` + `next_retry_at`) so the jobs UI can
@@ -351,16 +351,16 @@ def call_litellm_with_tier_retry(
     retries, the standard-tier fallback and the TPM-adjusted retry, so a rate
     limiter can pace each one.
     """
-    import litellm  # local import to keep top-level imports cheap
-
     from app.litellm_silencer import apply_litellm_suppress_debug_info
+    from shared.llm_completion import llm_completion
 
     apply_litellm_suppress_debug_info()
+    gemini_api = getattr(config, "llm_gemini_api", None)
 
     def completion(**kwargs: Any) -> Any:
         if before_attempt is not None:
             before_attempt()
-        return litellm.completion(**kwargs)
+        return llm_completion(gemini_api=gemini_api, **kwargs)
 
     flex_active = completion_args.get("service_tier") == "flex"
     if not flex_active:

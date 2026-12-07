@@ -269,6 +269,7 @@ def explain_failure(
 
     from app.litellm_silencer import apply_litellm_suppress_debug_info
     from podcast_processor.llm_model_call_utils import extract_litellm_content
+    from shared.llm_completion import llm_completion
     from shared.llm_utils import model_uses_max_completion_tokens
 
     apply_litellm_suppress_debug_info()
@@ -301,7 +302,12 @@ def explain_failure(
     else:
         completion_kwargs["max_tokens"] = TROUBLESHOOT_MAX_TOKENS
 
-    response = litellm.completion(**completion_kwargs)
+    if api_key:
+        completion_kwargs["api_key"] = api_key
+    response = llm_completion(
+        gemini_api=getattr(config, "llm_gemini_api", None),
+        **completion_kwargs,
+    )
     return extract_litellm_content(response).strip()
 
 

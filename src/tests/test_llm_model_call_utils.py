@@ -617,6 +617,94 @@ def test_tier_retry_succeeds_on_first_attempt(
     assert fake.calls[0]["service_tier"] == "flex"
 
 
+def test_provider_standard_tier_clears_requested_flex_for_pricing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeCompletion([SimpleNamespace(service_tier="standard")])
+    _patch_litellm(monkeypatch, fake)
+    args = {"model": "gemini/gemini-3-flash-preview", "service_tier": "flex"}
+
+    call_litellm_with_tier_retry(
+        args,
+        config=SimpleNamespace(llm_service_tier="flex"),
+        logger=logging.getLogger("test"),
+    )
+
+    assert "service_tier" not in args
+
+
+def test_gemini_interactions_flex_retry_and_standard_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from shared.llm_completion import INTERACTIONS_URL
+
+    monkeypatch.setenv("LLM_GEMINI_API", "interactions")
+    sent_bodies: list[dict[str, Any]] = []
+    responses = iter(
+        [
+            httpx.Response(
+                503,
+                json={"error": {"message": "flex busy"}},
+                request=httpx.Request("POST", INTERACTIONS_URL),
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "id": "v1_ok",
+                    "status": "completed",
+                    "service_tier": "standard",
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [{"type": "text", "text": '{"ok": true}'}],
+                        }
+                    ],
+                    "usage": {
+                        "total_input_tokens": 20,
+                        "total_cached_tokens": 5,
+                        "total_output_tokens": 8,
+                        "total_tokens": 28,
+                    },
+                },
+                request=httpx.Request("POST", INTERACTIONS_URL),
+            ),
+        ]
+    )
+
+    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        assert url == INTERACTIONS_URL
+        sent_bodies.append(kwargs["json"])
+        return next(responses)
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    args: dict[str, Any] = {
+        "model": "gemini/gemini-3-flash-preview",
+        "messages": [{"role": "user", "content": "hi"}],
+        "service_tier": "flex",
+        "api_key": "secret-key",
+    }
+
+    result = call_litellm_with_tier_retry(
+        args,
+        config=SimpleNamespace(llm_service_tier="flex", llm_gemini_api="interactions"),
+        logger=logging.getLogger("test"),
+        max_retries=1,
+        sleep=lambda _s: None,
+    )
+
+    assert sent_bodies[0]["service_tier"] == "flex"
+    assert "service_tier" not in sent_bodies[1]
+    assert "service_tier" not in args
+    assert extract_litellm_usage(result) == {
+        "prompt_tokens": 20,
+        "cached_prompt_tokens": 5,
+        "completion_tokens": 8,
+        "total_tokens": 28,
+    }
+
+
 def test_tier_retry_backs_off_then_succeeds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

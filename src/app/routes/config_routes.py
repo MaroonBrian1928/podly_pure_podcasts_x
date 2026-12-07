@@ -18,6 +18,7 @@ from app.config_store import (
 from app.pricing_client import helper_env
 from app.runtime_config import config as runtime_config
 from app.writer.client import writer_client
+from shared import defaults as DEFAULTS
 
 logger = logging.getLogger("global_logger")
 
@@ -127,6 +128,9 @@ def _hydrate_notifications_config(data: dict[str, Any]) -> None:
 def _hydrate_llm_config(data: dict[str, Any]) -> None:
     data.setdefault("llm", {})
     llm = data["llm"]
+    llm["llm_gemini_api"] = getattr(
+        runtime_config, "llm_gemini_api", DEFAULTS.LLM_GEMINI_API
+    )
     llm["llm_api_key"] = getattr(runtime_config, "llm_api_key", llm.get("llm_api_key"))
     llm["llm_model"] = getattr(runtime_config, "llm_model", llm.get("llm_model"))
     llm["openai_base_url"] = getattr(
@@ -308,6 +312,7 @@ def _register_override(
 # Simple 1:1 env var → field path mappings for LLM settings.
 # Shared across metadata registration, override detection, and field stripping.
 _SIMPLE_LLM_ENV_MAP: dict[str, str] = {
+    "LLM_GEMINI_API": "llm.llm_gemini_api",
     "OPENAI_BASE_URL": "llm.openai_base_url",
     "LLM_MODEL": "llm.llm_model",
     "OPENAI_TIMEOUT": "llm.openai_timeout",
@@ -576,6 +581,7 @@ def api_put_config() -> flask.Response:
     llm_payload = payload.get("llm")
     if isinstance(llm_payload, dict):
         llm_payload.pop("llm_api_key_preview", None)
+        llm_payload.pop("llm_gemini_api", None)
 
     whisper_payload = payload.get("whisper")
     if isinstance(whisper_payload, dict):
@@ -686,6 +692,8 @@ def api_test_llm() -> flask.Response:
         if isinstance(model_val, str)
         else getattr(runtime_config, "llm_model", "gpt-4o")
     )
+    if not api_key and model.startswith("gemini/"):
+        api_key = os.environ.get("GEMINI_API_KEY")
     base_url: str | None = llm.get("openai_base_url") or getattr(
         runtime_config, "openai_base_url", None
     )
@@ -695,6 +703,7 @@ def api_test_llm() -> flask.Response:
         if timeout_val is not None
         else int(getattr(runtime_config, "openai_timeout", 30))
     )
+    gemini_api = getattr(runtime_config, "llm_gemini_api", DEFAULTS.LLM_GEMINI_API)
 
     if not api_key:
         return flask.make_response(
@@ -711,6 +720,7 @@ def api_test_llm() -> flask.Response:
                     "model": model,
                     "base_url": base_url,
                     "timeout": timeout,
+                    "gemini_api": gemini_api,
                 }
             ),
             capture_output=True,

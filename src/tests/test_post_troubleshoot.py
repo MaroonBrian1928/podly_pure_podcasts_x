@@ -266,3 +266,53 @@ def test_troubleshoot_missing_post_returns_404(app):
 
     response = app.test_client().post("/api/posts/does-not-exist/troubleshoot")
     assert response.status_code == 404
+
+
+def test_explain_failure_routes_gemini_through_interactions(monkeypatch):
+    import httpx
+
+    from app.failure_explainer import explain_failure
+    from shared.llm_completion import INTERACTIONS_URL
+
+    monkeypatch.setenv("LLM_GEMINI_API", "interactions")
+    seen = []
+
+    def fake_post(url, **kwargs):
+        seen.append({"url": url, **kwargs})
+        return httpx.Response(
+            200,
+            json={
+                "id": "v1_explain",
+                "status": "completed",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [
+                            {"type": "text", "text": "Check your Whisper URL."}
+                        ],
+                    }
+                ],
+                "usage": {
+                    "total_input_tokens": 12,
+                    "total_output_tokens": 5,
+                    "total_tokens": 17,
+                },
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    cfg = SimpleNamespace(
+        llm_api_key="gemini-key",
+        llm_model="gemini/gemini-3-flash-preview",
+        openai_base_url=None,
+        openai_timeout=25,
+        llm_gemini_api="interactions",
+    )
+
+    explanation = explain_failure("Connection refused", cfg)
+
+    assert explanation == "Check your Whisper URL."
+    assert seen[0]["url"] == INTERACTIONS_URL
+    assert seen[0]["headers"] == {"x-goog-api-key": "gemini-key"}
+    assert seen[0]["json"]["model"] == "gemini-3-flash-preview"

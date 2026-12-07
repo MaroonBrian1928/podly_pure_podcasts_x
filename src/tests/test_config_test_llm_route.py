@@ -2,7 +2,6 @@ import io
 import json
 import subprocess
 import sys
-import types
 from typing import Any
 
 import pytest
@@ -42,7 +41,35 @@ def test_llm_probe_runs_in_helper_without_key_on_command_line(
     assert resp.get_json()["ok"] is True
     assert calls[0]["args"][-2:] == ["-m", "app.llm_probe_worker"]
     assert "sk-test" not in " ".join(calls[0]["args"])
-    assert json.loads(calls[0]["input"])["api_key"] == "sk-test"
+    probe_input = json.loads(calls[0]["input"])
+    assert probe_input["api_key"] == "sk-test"
+    assert probe_input["gemini_api"] == "litellm"
+
+
+def test_llm_probe_uses_gemini_api_key_env_for_gemini_models(
+    app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append({"args": args, **kwargs})
+        return subprocess.CompletedProcess(args, 0, stdout='{"ok": true}')
+
+    monkeypatch.setattr(config_routes.subprocess, "run", run)
+    monkeypatch.setattr(config_routes.runtime_config, "llm_api_key", None)
+    monkeypatch.setattr(config_routes.runtime_config, "llm_gemini_api", "interactions")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-env-secret")
+
+    with app.app_context():
+        resp = _client(app, monkeypatch).post(
+            "/api/config/test-llm",
+            json={"llm": {"llm_model": "gemini/gemini-3-flash-preview"}},
+        )
+
+    assert resp.status_code == 200
+    probe_input = json.loads(calls[0]["input"])
+    assert probe_input["api_key"] == "gemini-env-secret"
+    assert probe_input["gemini_api"] == "interactions"
 
 
 @pytest.mark.parametrize(
@@ -89,9 +116,7 @@ def test_probe_worker_reports_json_result(
         if fails:
             raise RuntimeError("provider rejected key")
 
-    monkeypatch.setitem(
-        sys.modules, "litellm", types.SimpleNamespace(completion=completion)
-    )
+    monkeypatch.setattr("shared.llm_completion.llm_completion", completion)
     monkeypatch.setattr(
         sys,
         "stdin",
@@ -109,3 +134,47 @@ def test_probe_worker_reports_json_result(
         {"ok": False, "error": "provider rejected key"} if fails else {"ok": True}
     )
     assert requests[0]["timeout"] == 5
+
+
+def test_probe_worker_routes_gemini_through_interactions(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import httpx
+
+    from shared.llm_completion import INTERACTIONS_URL
+
+    monkeypatch.setenv("LLM_GEMINI_API", "interactions")
+    seen: list[dict[str, Any]] = []
+
+    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        seen.append({"url": url, **kwargs})
+        return httpx.Response(
+            200,
+            json={"id": "v1_probe", "status": "completed", "steps": []},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "api_key": "probe-key",
+                    "model": "gemini/gemini-3-flash-preview",
+                    "base_url": None,
+                    "timeout": 7,
+                    "gemini_api": "interactions",
+                }
+            )
+        ),
+    )
+
+    llm_probe_worker.main()
+
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+    assert seen[0]["url"] == INTERACTIONS_URL
+    assert seen[0]["headers"] == {"x-goog-api-key": "probe-key"}
+    assert seen[0]["json"]["model"] == "gemini-3-flash-preview"
+    assert seen[0]["timeout"] == 7.0
