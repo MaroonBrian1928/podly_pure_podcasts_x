@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from typing import Literal
+
 # Centralized default values for application configuration.
 # Single source of truth for defaults across runtime, DB models, and Pydantic config.
 
 # LLM defaults
 LLM_DEFAULT_MODEL = "groq/openai/gpt-oss-120b"
+# Transport for `gemini/*` models: "litellm" (default) or "interactions"
+# (Google's Interactions REST API). Controlled via LLM_GEMINI_API env var.
+LLM_GEMINI_API: Literal["litellm", "interactions"] = "litellm"
 OPENAI_DEFAULT_MAX_TOKENS = 4096
 OPENAI_DEFAULT_TIMEOUT_SEC = 300
 LLM_DEFAULT_MAX_CONCURRENT_CALLS = 3
