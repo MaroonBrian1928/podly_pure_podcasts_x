@@ -190,12 +190,97 @@ def cleanup_processed_posts(retention_days: int | None) -> int:
         return removed_posts
 
 
+def cleanup_original_audio(retention_days: int | None) -> int:
+    """Delete retained original audio files whose processing completed more than
+    ``retention_days`` ago, clearing ``unprocessed_audio_path`` in the same
+    writer action without touching processed audio or re-queueing anything.
+    """
+    if retention_days is None or retention_days <= 0:
+        return 0
+
+    with db_guard("cleanup_original_audio", db.session, logger):
+        cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=retention_days)
+
+        active_jobs_exists = (
+            db.session.query(ProcessingJob.id)
+            .filter(ProcessingJob.post_guid == Post.guid)
+            .filter(ProcessingJob.status.in_(["pending", "running"]))
+            .exists()
+        )
+
+        posts: Sequence[Post] = (
+            Post.query.options(
+                load_only(
+                    Post.id,
+                    Post.guid,
+                    Post.feed_id,
+                    Post.title,
+                    Post.processed_audio_path,
+                    Post.unprocessed_audio_path,
+                )
+            )
+            .filter(
+                Post.unprocessed_audio_path.isnot(None),
+                Post.processed_audio_path.isnot(None),
+                ~active_jobs_exists,
+            )
+            .all()
+        )
+        if not posts:
+            return 0
+
+        post_guids = [post.guid for post in posts]
+        latest_completed = _load_latest_completed_map(post_guids)
+
+        cleaned_originals = 0
+        for post in posts:
+            if not _processed_timestamp_before_cutoff(post, cutoff, latest_completed):
+                continue
+
+            try:
+                result = writer_client.action(
+                    "cleanup_original_audio_only", {"post_id": post.id}, wait=True
+                )
+                if not result or not result.success:
+                    raise RuntimeError(
+                        getattr(result, "error", "Writer action returned failure")
+                    )
+            except Exception as exc:
+                logger.error(
+                    "Original audio cleanup failed for post %s (guid=%s): %s",
+                    post.id,
+                    post.guid,
+                    exc,
+                    exc_info=True,
+                )
+                continue
+
+            cleaned_originals += 1
+            logger.info(
+                "Cleanup removed original audio for post '%s' (guid=%s) completed before %s",
+                post.title,
+                post.guid,
+                cutoff.isoformat(),
+            )
+
+        logger.info(
+            "Original audio cleanup removed %s original file(s)",
+            cleaned_originals,
+        )
+        return cleaned_originals
+
+
 def scheduled_cleanup_processed_posts() -> None:
     """Entry-point for APScheduler."""
     retention = getattr(
         runtime_config,
         "post_cleanup_retention_days",
         DEFAULTS.APP_POST_CLEANUP_RETENTION_DAYS,
+    )
+    original_retention = getattr(
+        runtime_config,
+        "original_audio_retention_days",
+        DEFAULTS.APP_ORIGINAL_AUDIO_RETENTION_DAYS,
     )
     if scheduler.app is None:
         logger.warning("Cleanup skipped: scheduler has no associated app.")
@@ -204,6 +289,7 @@ def scheduled_cleanup_processed_posts() -> None:
     try:
         with scheduler.app.app_context():
             cleanup_processed_posts(retention)
+            cleanup_original_audio(original_retention)
     except Exception as exc:
         logger.error("Scheduled cleanup failed: %s", exc, exc_info=True)
         reset_session(db.session, logger, "scheduled_cleanup_processed_posts", exc)

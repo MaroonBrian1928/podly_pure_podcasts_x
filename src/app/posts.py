@@ -84,11 +84,14 @@ def _remove_file_if_exists(path: Path | None, file_type: str, post_id: int) -> N
         logger.error(f"Failed to remove {file_type} file {path}: {e}")
 
 
-def remove_associated_files(post: Post) -> None:
+def remove_associated_files(post: Post, *, preserve_unprocessed: bool = False) -> None:
     """
     Remove unprocessed and processed audio files associated with a post.
     Computes paths from post/feed metadata to ensure files are found even
     if database paths are already cleared.
+
+    When ``preserve_unprocessed`` is True, keep any retained original audio
+    file on disk so a reprocess can reuse it without re-downloading.
 
     We check multiple possible locations for processed audio because the path
     calculation has varied over time and between different code paths.
@@ -100,7 +103,7 @@ def remove_associated_files(post: Post) -> None:
 
         # Compute expected unprocessed audio path
         unprocessed_abs_path: Path | None = None
-        if post.title:
+        if not preserve_unprocessed and post.title:
             unprocessed_path = get_and_make_download_path(post.title)
             if unprocessed_path:
                 unprocessed_abs_path = Path(unprocessed_path).resolve()
@@ -110,7 +113,8 @@ def remove_associated_files(post: Post) -> None:
             processed_abs_path = Path(post.processed_audio_path).resolve()
 
         # Remove audio files
-        _remove_file_if_exists(unprocessed_abs_path, "unprocessed audio", post.id)
+        if not preserve_unprocessed:
+            _remove_file_if_exists(unprocessed_abs_path, "unprocessed audio", post.id)
 
         if processed_abs_path:
             _remove_file_if_exists(processed_abs_path, "processed audio", post.id)
@@ -131,10 +135,12 @@ def remove_associated_files(post: Post) -> None:
         )
 
 
-def clear_post_processing_data(post: Post) -> None:
+def clear_post_processing_data(
+    post: Post, *, preserve_unprocessed: bool = False
+) -> None:
     """
     Clear all processing data for a post including:
-    - Audio files (unprocessed and processed)
+    - Audio files (unprocessed unless preserved, and processed)
     - Database entries (transcript segments, identifications, model calls, processing jobs)
     - Reset relevant post fields
     """
@@ -144,11 +150,13 @@ def clear_post_processing_data(post: Post) -> None:
         )
 
         # Remove audio files first
-        remove_associated_files(post)
+        remove_associated_files(post, preserve_unprocessed=preserve_unprocessed)
 
-        writer_client.action(
-            "clear_post_processing_data", {"post_id": post.id}, wait=True
-        )
+        action_params: dict[str, object] = {"post_id": post.id}
+        if preserve_unprocessed:
+            action_params["preserve_unprocessed"] = True
+
+        writer_client.action("clear_post_processing_data", action_params, wait=True)
 
         logger.info(
             "Successfully cleared all processing data for post: %s (ID: %s)",
@@ -164,7 +172,9 @@ def clear_post_processing_data(post: Post) -> None:
         raise PostException(f"Failed to clear processing data: {e!s}") from e
 
 
-def clear_post_processing_data_keep_transcript(post: Post) -> None:
+def clear_post_processing_data_keep_transcript(
+    post: Post, *, preserve_unprocessed: bool = False
+) -> None:
     """
     Clear processing outputs while preserving transcript/model-call data needed to
     resume at the post-transcription stage.
@@ -177,11 +187,15 @@ def clear_post_processing_data_keep_transcript(post: Post) -> None:
             post.id,
         )
 
-        remove_associated_files(post)
+        remove_associated_files(post, preserve_unprocessed=preserve_unprocessed)
+
+        action_params: dict[str, object] = {"post_id": post.id}
+        if preserve_unprocessed:
+            action_params["preserve_unprocessed"] = True
 
         writer_client.action(
             "clear_post_processing_data_keep_transcript",
-            {"post_id": post.id},
+            action_params,
             wait=True,
         )
 

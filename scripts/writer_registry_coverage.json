@@ -4,6 +4,7 @@
     "add_feed": {"parity_case": "feed_add_with_post_defaults"},
     "cancel_existing_jobs": {"parity_case": "action_cancel_existing_jobs"},
     "cleanup_missing_audio_paths": {"parity_case": "cleanup_missing_audio_paths_recover_and_requeue"},
+    "cleanup_original_audio_only": {"parity_case": "cleanup_original_audio_only"},
     "cleanup_processed_post": {"parity_cases": ["cleanup_processed_post_clears_db_state", "cleanup_processed_post_missing_post"], "unreachable_reason": "No production writer_client.action call exists; retained in the live registry for legacy compatibility."},
     "cleanup_processed_post_files_only": {"parity_case": "cleanup_processed_post_files_only"},
     "cleanup_stale_jobs": {"parity_case": "action_cleanup_stale_jobs"},

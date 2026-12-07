@@ -160,7 +160,9 @@ def clear_post_processing_data_action(params: dict[str, Any]) -> dict[str, Any]:
     db.session.query(ProcessingJob).filter_by(post_guid=post.guid).delete()
 
     # Reset post fields
-    post.unprocessed_audio_path = None
+    preserve_unprocessed = bool(params.get("preserve_unprocessed"))
+    if not preserve_unprocessed:
+        post.unprocessed_audio_path = None
     post.processed_audio_path = None
     post.duration = None
     post.chapter_data = None
@@ -244,7 +246,9 @@ def clear_post_processing_data_keep_transcript_action(
 
     # Reset output and most derived processing fields, but preserve transcript/model
     # calls and saved transcript metadata so keep-transcript reprocess can reuse them.
-    post.unprocessed_audio_path = None
+    preserve_unprocessed = bool(params.get("preserve_unprocessed"))
+    if not preserve_unprocessed:
+        post.unprocessed_audio_path = None
     post.processed_audio_path = None
     post.duration = None
     post.chapter_data = None
@@ -458,6 +462,44 @@ def cleanup_processed_post_files_only_action(params: dict[str, Any]) -> dict[str
 
     logger.info(
         "[WRITER] cleanup_processed_post_files_only_action: completed post_id=%s",
+        post_id,
+    )
+
+    return {"post_id": post.id}
+
+
+def cleanup_original_audio_only_action(params: dict[str, Any]) -> dict[str, Any]:
+    """Delete the retained original (unprocessed) audio file and clear its DB path."""
+    post_id = params.get("post_id")
+    if not post_id:
+        raise ValueError("post_id is required")
+    post = db.session.get(Post, int(post_id))
+    if not post:
+        raise ValueError(f"Post {post_id} not found")
+
+    logger.info("[WRITER] cleanup_original_audio_only_action: post_id=%s", post_id)
+
+    if post.unprocessed_audio_path:
+        try:
+            file_path = Path(post.unprocessed_audio_path)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[WRITER] Invalid path for post %s: %s",
+                post.guid,
+                post.unprocessed_audio_path,
+            )
+        else:
+            if file_path.exists() and file_path.is_file():
+                try:
+                    file_path.unlink()
+                    logger.info("[WRITER] Deleted original audio file: %s", file_path)
+                except OSError as exc:
+                    logger.warning("[WRITER] Unable to delete %s: %s", file_path, exc)
+
+    post.unprocessed_audio_path = None
+
+    logger.info(
+        "[WRITER] cleanup_original_audio_only_action: completed post_id=%s",
         post_id,
     )
 

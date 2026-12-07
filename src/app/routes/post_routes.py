@@ -1423,6 +1423,18 @@ def api_process_post(p_guid: str) -> ResponseReturnValue:
         )
 
 
+def _has_kept_original_audio(post: Post) -> bool:
+    """Return True when the post has a non-empty retained original audio file."""
+    path_str = post.unprocessed_audio_path
+    if not path_str:
+        return False
+    try:
+        path = Path(path_str)
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 @post_bp.route("/api/posts/<path:p_guid>/reprocess", methods=["POST"])
 def api_reprocess_post(p_guid: str) -> ResponseReturnValue:
     """Clear all processing data for a post and start processing from scratch.
@@ -1511,7 +1523,10 @@ def api_reprocess_post(p_guid: str) -> ResponseReturnValue:
             getattr(post, "id", None),
         )
         get_jobs_manager().cancel_post_jobs(p_guid)
-        clear_post_processing_data(post)
+        if _has_kept_original_audio(post):
+            clear_post_processing_data(post, preserve_unprocessed=True)
+        else:
+            clear_post_processing_data(post)
         logger.info(
             "[API] Reprocess: starting post processing guid=%s post_id=%s",
             p_guid,
@@ -1669,7 +1684,10 @@ def api_reprocess_post_keep_transcript(p_guid: str) -> ResponseReturnValue:
             post.id,
         )
         get_jobs_manager().cancel_post_jobs(p_guid)
-        clear_post_processing_data_keep_transcript(post)
+        if _has_kept_original_audio(post):
+            clear_post_processing_data_keep_transcript(post, preserve_unprocessed=True)
+        else:
+            clear_post_processing_data_keep_transcript(post)
 
         logger.info(
             "[API] Reprocess (keep transcript): starting post processing "

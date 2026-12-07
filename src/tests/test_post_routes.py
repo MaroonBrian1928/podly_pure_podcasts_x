@@ -2670,3 +2670,54 @@ def test_post_stats_merges_close_ads_into_one_marker(app):
     assert len(stats["edited_ad_markers"]) == 1
     assert len(stats["ad_blocks"]) == 1
     assert stats["estimated_ad_time_seconds"] == pytest.approx(130.0, abs=0.1)
+
+
+def test_reprocess_preserves_kept_original_audio_for_reuse(app, tmp_path):
+    app.testing = True
+    app.register_blueprint(post_bp)
+
+    original_audio = tmp_path / "kept-original.mp3"
+    original_audio.write_bytes(b"original-dai-bytes")
+    processed_audio = tmp_path / "processed.mp3"
+    processed_audio.write_bytes(b"processed-bytes")
+
+    with app.app_context():
+        feed = Feed(
+            title="Reprocess Keep Orig Feed",
+            rss_url="https://example.com/reprocess-keep-orig.xml",
+        )
+        db.session.add(feed)
+        db.session.commit()
+
+        post = Post(
+            feed_id=feed.id,
+            guid="reprocess-keep-orig-guid",
+            download_url="https://example.com/ep.mp3",
+            title="Reprocess Keep Orig Episode",
+            whitelisted=True,
+            unprocessed_audio_path=str(original_audio),
+            processed_audio_path=str(processed_audio),
+        )
+        db.session.add(post)
+        db.session.commit()
+        post_id = post.id
+        guid = post.guid
+
+    client = app.test_client()
+    with mock.patch("app.routes.post_routes.get_jobs_manager") as mock_mgr:
+        mock_mgr.return_value.start_post_processing.return_value = {
+            "status": "started",
+            "job_id": "job-reprocess-1",
+            "message": "ok",
+        }
+        response = client.post(f"/api/posts/{guid}/reprocess")
+
+    assert response.status_code == 200
+    assert original_audio.exists()
+    assert not processed_audio.exists()
+
+    with app.app_context():
+        refreshed = db.session.get(Post, post_id)
+        assert refreshed is not None
+        assert refreshed.unprocessed_audio_path == str(original_audio)
+        assert refreshed.processed_audio_path is None

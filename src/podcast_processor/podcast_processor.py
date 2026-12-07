@@ -336,13 +336,19 @@ class PodcastProcessor:
                 ):
                     self.logger.info(f"Audio already processed: {post}")
                     # Update the database with the processed audio path
+                    original_unprocessed_path = post.unprocessed_audio_path
                     self._remove_unprocessed_audio(post)
                     result = writer_client.update(
                         "Post",
                         post.id,
                         {
                             "processed_audio_path": processed_audio_path,
-                            "unprocessed_audio_path": None,
+                            "unprocessed_audio_path": (
+                                original_unprocessed_path
+                                if self._should_keep_original_audio()
+                                and original_unprocessed_path
+                                else None
+                            ),
                         },
                         wait=True,
                     )
@@ -2212,11 +2218,13 @@ class PodcastProcessor:
                 "recorded" if removed_ad_windows is not None else None
             ),
         }
-        # For the auto-retry handoff we keep the unprocessed path pointed at
-        # the original download. Setting it to None here would force the
-        # retry to re-download — see _remove_unprocessed_audio for the
-        # full DAI rationale.
-        if suppress_for_retry and original_unprocessed_path:
+        # Keep the unprocessed path pointed at the original download when either
+        # an auto-retry handoff is active or original audio retention is enabled.
+        # Setting it to None here would force a retry/reprocess to re-download —
+        # see _remove_unprocessed_audio for the full DAI rationale.
+        if (
+            suppress_for_retry or self._should_keep_original_audio()
+        ) and original_unprocessed_path:
             update_data["unprocessed_audio_path"] = original_unprocessed_path
         else:
             update_data["unprocessed_audio_path"] = None
@@ -2510,12 +2518,19 @@ class PodcastProcessor:
         if not result or not result.success:
             raise RuntimeError(getattr(result, "error", "Failed to update post"))
 
+    def _should_keep_original_audio(self) -> bool:
+        """Return True when original downloads should be retained after processing."""
+        cfg = getattr(self, "config", None)
+        return int(getattr(cfg, "original_audio_retention_days", 0) or 0) > 0
+
     def _remove_unprocessed_audio(self, post: Post) -> None:
         """
         Delete the downloaded source audio and clear its DB reference.
 
         Used after we have a finalized processed file so stale downloads do not
-        accumulate on disk.
+        accumulate on disk. When ``original_audio_retention_days > 0``, the
+        original file and DB path are retained until the scheduled cleanup job
+        expires them.
         """
         # DAI-safety: if this run just triggered a zero-ads-guard auto-retry
         # for this post, keep the downloaded bytes so the retry can reuse
@@ -2535,6 +2550,21 @@ class PodcastProcessor:
                 post.guid,
             )
             self._suppress_unprocessed_cleanup_for_guid = None
+            return
+
+        if self._should_keep_original_audio():
+            retention_days = int(
+                getattr(
+                    getattr(self, "config", None), "original_audio_retention_days", 0
+                )
+                or 0
+            )
+            self.logger.info(
+                "Retaining unprocessed audio for post %s for %d day(s): %s",
+                post.guid,
+                retention_days,
+                post.unprocessed_audio_path,
+            )
             return
 
         path = post.unprocessed_audio_path
