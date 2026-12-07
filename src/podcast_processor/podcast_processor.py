@@ -212,7 +212,7 @@ class PodcastProcessor:
         post: Post,
         job_id: str,
         cancel_callback: Callable[[], bool] | None = None,
-    ) -> str:
+    ) -> str | None:
         """
         Process a podcast by downloading, transcribing, identifying ads, and removing ad segments.
         Updates the existing job record for tracking progress.
@@ -265,11 +265,13 @@ class PodcastProcessor:
                 job, "running", 0, "Starting processing"
             )
 
-            # Validate post
+            # The post was unticked after its job was queued (the job
+            # manager's own whitelist check ran earlier): skip, don't fail.
             if not post.whitelisted:
-                raise ProcessorException(
-                    f"Post with GUID {cached_post_guid} not whitelisted"
+                self.status_manager.update_job_status(
+                    job, "skipped", 0, "Post not whitelisted"
                 )
+                return None
 
             # Zero-ads guard auto-retry: when the worker dequeues a job
             # carrying ``auto_retry_attempted=True`` it's a fresh retry for a
