@@ -238,6 +238,57 @@ def test_openai_transcriber_carries_embeddings_out_of_transcribe(
     )
 
 
+def test_openai_transcriber_reconciles_chunk_local_speaker_labels(
+    tmp_path: Path,
+) -> None:
+    audio_file = tmp_path / "ep.mp3"
+    chunk_dir = tmp_path / "ep.mp3_parts"
+    chunk_dir.mkdir()
+    chunks = [chunk_dir / f"chunk{i}.mp3" for i in range(2)]
+    audio_file.write_bytes(b"audio")
+    for chunk in chunks:
+        chunk.write_bytes(b"chunk")
+    transcriber = OpenAIWhisperTranscriber(
+        logging.getLogger("test_voiceprints"),
+        RemoteWhisperConfig(api_key="test-key", diarize=True, speaker_embeddings=True),
+    )
+    transcriber.openai_client = MagicMock()
+    transcriber.openai_client.audio.transcriptions.create.side_effect = [
+        {
+            "segments": [
+                {"start": 0.0, "end": 5.0, "text": "Alice", "speaker": "SPEAKER_00"},
+            ],
+            "speaker_embeddings": {"SPEAKER_00": [1.0, 0.0]},
+            "speaker_embedding_model": "model",
+        },
+        {
+            "segments": [
+                {"start": 0.0, "end": 5.0, "text": "Bob", "speaker": "SPEAKER_00"},
+                {"start": 5.0, "end": 10.0, "text": "Alice", "speaker": "SPEAKER_01"},
+            ],
+            "speaker_embeddings": {
+                "SPEAKER_00": [0.0, 1.0],
+                "SPEAKER_01": [1.0, 0.0],
+            },
+            "speaker_embedding_model": "model",
+        },
+    ]
+    with patch(
+        "podcast_processor.transcribe.split_audio",
+        return_value=[(chunks[0], 0), (chunks[1], 5000)],
+    ):
+        segments = transcriber.transcribe(str(audio_file))
+    assert [seg.speaker_label for seg in segments] == [
+        "SPEAKER_00",
+        "SPEAKER_01",
+        "SPEAKER_00",
+    ]
+    assert transcriber.last_speaker_embeddings == SpeakerEmbeddingPayload(
+        model="model",
+        embeddings={"SPEAKER_00": [1.0, 0.0], "SPEAKER_01": [0.0, 1.0]},
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2. Canonical space & L2-normalised float32 storage
 # ---------------------------------------------------------------------------

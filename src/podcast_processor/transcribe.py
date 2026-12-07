@@ -240,6 +240,7 @@ class OpenAIWhisperTranscriber(Transcriber):
         merged_embeddings: dict[str, list[float]] = {}
         merged_speaker_durations: dict[str, float] = {}
         embedding_model: str | None = None
+        next_speaker_number = 0
 
         for idx, chunk in enumerate(chunks):
             chunk_path, offset = chunk
@@ -254,26 +255,21 @@ class OpenAIWhisperTranscriber(Transcriber):
                 str(chunk_path),
                 include_word_timestamps=include_word_timestamps,
             )
-            if self._last_chunk_speaker_embeddings is not None:
-                chunk_payload = self._last_chunk_speaker_embeddings
-                if embedding_model is None:
-                    embedding_model = chunk_payload.model
-                if chunk_payload.model == embedding_model:
-                    chunk_durations: dict[str, float] = {}
-                    for seg in segments:
-                        if seg.speaker_label:
-                            dur = max(0.0, float(seg.end) - float(seg.start))
-                            chunk_durations[seg.speaker_label] = (
-                                chunk_durations.get(seg.speaker_label, 0.0) + dur
-                            )
-                    for label, vec in chunk_payload.embeddings.items():
-                        dur = chunk_durations.get(label, 0.0)
-                        if (
-                            label not in merged_embeddings
-                            or dur > merged_speaker_durations.get(label, -1.0)
-                        ):
-                            merged_embeddings[label] = vec
-                            merged_speaker_durations[label] = dur
+            chunk_payload = self._last_chunk_speaker_embeddings
+            if chunk_payload is not None and embedding_model is None:
+                embedding_model = chunk_payload.model
+            chunk_embeddings = (
+                chunk_payload.embeddings
+                if chunk_payload is not None and chunk_payload.model == embedding_model
+                else {}
+            )
+            next_speaker_number = self._reconcile_chunk_speakers(
+                segments,
+                chunk_embeddings,
+                merged_embeddings,
+                merged_speaker_durations,
+                next_speaker_number,
+            )
             self.logger.info(
                 "[WHISPER_REMOTE] Chunk %d/%d complete: %d segments",
                 idx + 1,
@@ -302,6 +298,53 @@ class OpenAIWhisperTranscriber(Transcriber):
             len(all_segments),
         )
         return all_segments
+
+    @staticmethod
+    def _reconcile_chunk_speakers(
+        segments: list[Segment],
+        chunk_embeddings: dict[str, list[float]],
+        merged_embeddings: dict[str, list[float]],
+        merged_speaker_durations: dict[str, float],
+        next_speaker_number: int,
+    ) -> int:
+        """Map chunk-local diarization labels into episode-wide labels."""
+        from podcast_processor.voiceprints import cosine_similarity
+
+        chunk_durations: dict[str, float] = {}
+        for seg in segments:
+            if seg.speaker_label:
+                chunk_durations[seg.speaker_label] = chunk_durations.get(
+                    seg.speaker_label, 0.0
+                ) + max(0.0, float(seg.end) - float(seg.start))
+        label_map: dict[str, str] = {}
+        used_global_labels: set[str] = set()
+        for label in sorted(chunk_durations):
+            vec = chunk_embeddings.get(label)
+            best_label: str | None = None
+            best_score = 0.80
+            if vec is not None:
+                for global_label, global_vec in merged_embeddings.items():
+                    if global_label in used_global_labels or len(vec) != len(
+                        global_vec
+                    ):
+                        continue
+                    score = cosine_similarity(vec, global_vec)
+                    if score > best_score:
+                        best_label, best_score = global_label, score
+            if best_label is None:
+                best_label = f"SPEAKER_{next_speaker_number:02d}"
+                next_speaker_number += 1
+            label_map[label] = best_label
+            used_global_labels.add(best_label)
+            if vec is not None:
+                dur = chunk_durations[label]
+                if dur > merged_speaker_durations.get(best_label, -1.0):
+                    merged_embeddings[best_label] = vec
+                    merged_speaker_durations[best_label] = dur
+        for seg in segments:
+            if seg.speaker_label in label_map:
+                seg.speaker_label = label_map[seg.speaker_label]
+        return next_speaker_number
 
     @staticmethod
     def add_offset_to_segments(
