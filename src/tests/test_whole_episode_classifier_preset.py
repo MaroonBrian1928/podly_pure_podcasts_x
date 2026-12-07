@@ -34,7 +34,9 @@ from app.routes.config_routes import (
 )
 from podcast_processor.ad_classifier import (
     AdClassifier,
+    ClassificationIncompleteError,
     ClassificationOutputTruncatedError,
+    InvalidClassificationOutputError,
 )
 from podcast_processor.llm_model_call_utils import LLMRequestTooLargeError
 from podcast_processor.prompt import (
@@ -44,7 +46,6 @@ from podcast_processor.prompt import (
 from podcast_processor.spans_output import (
     OneShotAdSegment,
     OneShotResponse,
-    deduplicate_spans,
     parse_spans_response,
 )
 from podcast_processor.stream_builder import (
@@ -268,75 +269,100 @@ def test_duration_chunking_matches_live_maybe_chunk_transcript_exactly() -> None
     )
 
 
-def test_duration_chunking_overlap_guard_prevents_infinite_loop() -> None:
+def test_duration_chunking_overlap_guard_falls_back_to_zero_overlap() -> None:
     classifier = _make_unit_classifier()
     segments = [
         _make_segment(i + 1, i, float(i * 5), float((i + 1) * 5)) for i in range(4)
     ]  # 20s total
 
     chunks = classifier._build_duration_chunks(segments, max_duration=10, overlap=15)
-    assert len(chunks) >= 2
-    assert chunks[0][0].start_time == 0.0
-    assert chunks[-1][-1].end_time == 20.0
+    assert len(chunks) == 2
+    assert (chunks[0][0].start_time, chunks[0][-1].end_time) == (0.0, 10.0)
+    assert (chunks[1][0].start_time, chunks[1][-1].end_time) == (10.0, 20.0)
 
-
-# ---------------------------------------------------------------------------
-# 3. Span parsing, midpoint mapping (bde43d3), and cross-chunk merge
-# ---------------------------------------------------------------------------
-
-
-def test_parse_spans_response_json_fallback_skips_invalid_segments() -> None:
-    response = (
-        '{"ad_segments": ['
-        '{"start_time": 10.0, "end_time": 20.0, "confidence": 0.91, "reason": "ad"},'
-        '{"start_time": 21.0, "end_time": 25.0, "confidence": 1.5, "reason": "bad"}'
-        "]}"
+    # Regression: overlap == max_duration on a 7201s episode must produce 2 chunks,
+    # not 7201 1-second chunks.
+    long_segments = [
+        _make_segment(1, 0, 0.0, 3600.0),
+        _make_segment(2, 1, 3600.0, 7200.0),
+        _make_segment(3, 2, 7200.0, 7201.0),
+    ]
+    long_chunks = classifier._build_duration_chunks(
+        long_segments, max_duration=7200, overlap=7200
     )
-    parsed = parse_spans_response(response)
+    assert len(long_chunks) == 2
+    assert [s.id for s in long_chunks[0]] == [1, 2]
+    assert [s.id for s in long_chunks[1]] == [3]
+
+
+# ---------------------------------------------------------------------------
+# 3. Span parsing, midpoint mapping (bde43d3), and per-chunk attribution
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        '{"ads": [{"start_time": 10.0, "end_time": 20.0, "confidence": 0.9}]}',
+        '{"error": "rate limit exceeded"}',
+        "{}",
+        '{"ad_segments": [{"start_time": 10.0, "end_time": 20.0, "confidence": 95}]}',
+        '{"ad_segments": [{"start_time": 10.0, "end_time": 20.0}]}',
+        (
+            '{"ad_segments": ['
+            '{"start_time": 10.0, "end_time": 20.0, "confidence": 0.91, "reason": "ad"},'
+            '{"start_time": 21.0, "end_time": 25.0, "confidence": 1.5, "reason": "bad"}'
+            "]}"
+        ),
+        '```json\n{"ads": [{"start_time": 10.0, "end_time": 20.0, "confidence": 0.9}]}\n```',
+        '{"ad_segments": [{"start_time": 10.0, "end_time": 20.0, "confidence": 0.9}',
+    ],
+)
+def test_parse_spans_response_rejects_missing_key_or_invalid_items(
+    bad_response: str,
+) -> None:
+    with pytest.raises(ValueError):
+        parse_spans_response(bad_response)
+
+
+def test_parse_spans_response_accepts_fenced_json_and_apostrophes() -> None:
+    fenced = (
+        "```json\n"
+        "{\n"
+        '  "ad_segments": [\n'
+        '    {"start_time": 10.0, "end_time": 20.0, "confidence": 0.91, '
+        '"ad_type": "sponsor", "reason": "Host\'s mid-roll sponsor read"}\n'
+        "  ]\n"
+        "}\n"
+        "```"
+    )
+    parsed = parse_spans_response(fenced)
     assert len(parsed) == 1
     assert parsed[0].start_time == 10.0
     assert parsed[0].end_time == 20.0
     assert parsed[0].confidence == 0.91
-
-
-def test_deduplicate_spans_merges_overlap_and_keeps_higher_confidence() -> None:
-    merged = deduplicate_spans(
-        [
-            OneShotAdSegment(
-                start_time=10.0,
-                end_time=20.0,
-                confidence=0.6,
-                ad_type="house_ad",
-                reason="first",
-            ),
-            OneShotAdSegment(
-                start_time=18.0,
-                end_time=25.0,
-                confidence=0.9,
-                ad_type="sponsor",
-                reason="second",
-            ),
-            OneShotAdSegment(start_time=30.0, end_time=35.0, confidence=0.7),
-        ]
-    )
-    assert len(merged) == 2
-    assert merged[0].start_time == 10.0
-    assert merged[0].end_time == 25.0
-    assert merged[0].confidence == 0.9
-    assert merged[1].start_time == 30.0
-    assert merged[1].end_time == 35.0
+    assert parsed[0].reason == "Host's mid-roll sponsor read"
 
 
 def test_create_spans_identifications_midpoint_rule_and_candidate_labeling() -> None:
     config = create_standard_test_config()
     config.output.min_confidence = 0.7
     classifier = _make_unit_classifier(config)
-    model_call = ModelCall(
+    model_call_1 = ModelCall(
         id=42,
         post_id=1,
-        model_name="openai/gpt-5-mini",
-        prompt="prompt",
+        model_name="gemini/gemini-3-flash-preview",
+        prompt="prompt1",
         first_segment_sequence_num=0,
+        last_segment_sequence_num=2,
+        status="success",
+    )
+    model_call_2 = ModelCall(
+        id=43,
+        post_id=1,
+        model_name="gemini/gemini-3-flash-preview",
+        prompt="prompt2",
+        first_segment_sequence_num=2,
         last_segment_sequence_num=4,
         status="success",
     )
@@ -345,23 +371,35 @@ def test_create_spans_identifications_midpoint_rule_and_candidate_labeling() -> 
     transcript_segments = [
         _make_segment(
             1, 0, 30.0, 38.566
-        ),  # mid=34.283 -> inside both spans -> 0.95 (ad)
+        ),  # mid=34.283 -> inside both spans -> 0.95 (ad) from call 43
         _make_segment(2, 1, 38.566, 40.0),  # mid=39.283 -> outside 38.6 -> NOT marked
         _make_segment(
             3, 2, 50.0, 52.0
-        ),  # mid=51.0 -> inside [50, 52) -> 0.6 (ad_candidate)
+        ),  # mid=51.0 -> inside [50, 52) -> 0.6 (ad_candidate) from call 42
         _make_segment(
             4, 3, 52.0, 54.0
-        ),  # mid=53.0 -> equal to span.start? [53, 55) -> included!
+        ),  # mid=53.0 -> inside [53, 55) -> 0.65 (ad_candidate) from call 43
         _make_segment(
             5, 4, 54.0, 56.0
         ),  # mid=55.0 == span.end -> excluded (< span.end)
     ]
     ad_spans = [
-        OneShotAdSegment(start_time=29.0, end_time=38.6, confidence=0.8),
-        OneShotAdSegment(start_time=31.0, end_time=38.6, confidence=0.95),
-        OneShotAdSegment(start_time=50.0, end_time=52.0, confidence=0.6),
-        OneShotAdSegment(start_time=53.0, end_time=55.0, confidence=0.65),
+        (
+            OneShotAdSegment(start_time=29.0, end_time=38.6, confidence=0.8),
+            model_call_1,
+        ),
+        (
+            OneShotAdSegment(start_time=31.0, end_time=38.6, confidence=0.95),
+            model_call_2,
+        ),
+        (
+            OneShotAdSegment(start_time=50.0, end_time=52.0, confidence=0.6),
+            model_call_1,
+        ),
+        (
+            OneShotAdSegment(start_time=53.0, end_time=55.0, confidence=0.65),
+            model_call_2,
+        ),
     ]
 
     with patch.object(
@@ -370,7 +408,6 @@ def test_create_spans_identifications_midpoint_rule_and_candidate_labeling() -> 
         inserted = classifier._create_spans_identifications(
             ad_spans=ad_spans,
             transcript_segments=transcript_segments,
-            model_call=model_call,
         )
 
     assert inserted == 3
@@ -378,7 +415,7 @@ def test_create_spans_identifications_midpoint_rule_and_candidate_labeling() -> 
     assert rows == [
         {
             "transcript_segment_id": 1,
-            "model_call_id": 42,
+            "model_call_id": 43,
             "label": "ad",
             "confidence": 0.95,
         },
@@ -390,9 +427,72 @@ def test_create_spans_identifications_midpoint_rule_and_candidate_labeling() -> 
         },
         {
             "transcript_segment_id": 4,
-            "model_call_id": 42,
+            "model_call_id": 43,
             "label": "ad_candidate",
             "confidence": 0.65,
+        },
+    ]
+
+
+def test_overlapping_low_and_high_confidence_spans_do_not_inflate_neighbor() -> None:
+    """Dropping span merging preserves low confidence on segments outside the high span."""
+    config = create_standard_test_config()
+    config.output.min_confidence = 0.7
+    classifier = _make_unit_classifier(config)
+    mc1 = ModelCall(
+        id=101,
+        post_id=1,
+        model_name="gemini/gemini-3-flash-preview",
+        prompt="p1",
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=2,
+        status="success",
+    )
+    mc2 = ModelCall(
+        id=102,
+        post_id=1,
+        model_name="gemini/gemini-3-flash-preview",
+        prompt="p2",
+        first_segment_sequence_num=1,
+        last_segment_sequence_num=3,
+        status="success",
+    )
+    transcript_segments = [
+        _make_segment(1, 0, 10.0, 18.0),  # mid=14.0 -> only in [10, 20) conf=0.6
+        _make_segment(2, 1, 18.0, 20.0),  # mid=19.0 -> in both -> wins 0.9 from mc2
+        _make_segment(3, 2, 20.0, 25.0),  # mid=22.5 -> only in [18, 25) conf=0.9
+    ]
+    ad_spans = [
+        (OneShotAdSegment(start_time=10.0, end_time=20.0, confidence=0.6), mc1),
+        (OneShotAdSegment(start_time=18.0, end_time=25.0, confidence=0.9), mc2),
+    ]
+
+    with patch.object(
+        classifier, "_insert_identifications_batched", return_value=3
+    ) as mock_insert:
+        classifier._create_spans_identifications(
+            ad_spans=ad_spans,
+            transcript_segments=transcript_segments,
+        )
+
+    assert mock_insert.call_args.args[0] == [
+        {
+            "transcript_segment_id": 1,
+            "model_call_id": 101,
+            "label": "ad_candidate",
+            "confidence": 0.6,
+        },
+        {
+            "transcript_segment_id": 2,
+            "model_call_id": 102,
+            "label": "ad",
+            "confidence": 0.9,
+        },
+        {
+            "transcript_segment_id": 3,
+            "model_call_id": 102,
+            "label": "ad",
+            "confidence": 0.9,
         },
     ]
 
@@ -775,7 +875,7 @@ def test_duration_chunk_shrinks_on_tpm_and_token_limits_and_dedupes_spans(
                 post=post,
             )
 
-        # First call rejected for TPM -> shrunk -> multiple sub-chunks executed and merged!
+        # First call rejected for TPM -> shrunk -> each sub-chunk keeps its own confidence & ModelCall.
         assert call_count >= 3
         idents = (
             db.session.query(Identification)
@@ -784,10 +884,277 @@ def test_duration_chunk_shrinks_on_tpm_and_token_limits_and_dedupes_spans(
             .order_by(TranscriptSegment.sequence_num)
             .all()
         )
-        # Merged span [10.0, 30.0) with max confidence 0.92 covers segments 1 (mid=15) and 2 (mid=25).
+        # Segment 1 (mid=15) is only in [10, 25) -> 0.75 from first successful sub-chunk;
+        # Segment 2 (mid=25) is only in [20, 30) -> 0.92 from second successful sub-chunk.
         assert [
             (i.transcript_segment.sequence_num, i.label, i.confidence) for i in idents
-        ] == [(1, "ad", 0.92), (2, "ad", 0.92)]
+        ] == [(1, "ad", 0.75), (2, "ad", 0.92)]
+        assert idents[0].model_call_id != idents[1].model_call_id
+
+
+def test_spans_multi_chunk_overlap_emits_once_and_attributes_per_chunk_model_call(
+    app: Any,
+) -> None:
+    """Multi-chunk duration spans deduplicate overlap ads and point to each chunk's ModelCall."""
+    with app.app_context():
+        # 8 segments of 10s each (80s total). max_chunk=60, overlap=20 (step=40) ->
+        # Chunk 1: [0, 60) -> seq 0..5
+        # Chunk 2: [40, 80) -> seq 4..7 (overlap: seq 4..5, times 40..60)
+        segments_data = [
+            {
+                "sequence_num": i,
+                "start_time": float(i * 10),
+                "end_time": float((i + 1) * 10),
+                "text": f"Segment {i}",
+            }
+            for i in range(8)
+        ]
+        post, segs = _seed_post(
+            title="Multi-Chunk Overlap Episode",
+            description="Tests overlap dedup and per-chunk ModelCall attribution",
+            segments_data=segments_data,
+        )
+
+        config = _make_live_test_config()
+        config.classifier_max_chunk_seconds = 60
+        config.classifier_chunk_overlap_seconds = 20
+        config.classifier_output_format = "spans"
+        config.enable_boundary_refinement = False
+        config.output.min_confidence = 0.7
+
+        classifier = AdClassifier(config=config, db_session=db.session)
+        call_num = 0
+
+        def fake_complete(completion_args: dict[str, Any], **_kwargs: Any) -> Any:
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                # Chunk 1 finds ad at seq 1 ([10, 20)) and overlap ad at seq 4 ([40, 50)) conf 0.8
+                return _make_litellm_response(
+                    json.dumps(
+                        {
+                            "ad_segments": [
+                                {
+                                    "start_time": 10.0,
+                                    "end_time": 20.0,
+                                    "confidence": 0.9,
+                                },
+                                {
+                                    "start_time": 40.0,
+                                    "end_time": 50.0,
+                                    "confidence": 0.8,
+                                },
+                            ]
+                        }
+                    )
+                )
+            # Chunk 2 finds the same overlap ad at seq 4 with higher conf 0.95, plus late ad at seq 6
+            return _make_litellm_response(
+                json.dumps(
+                    {
+                        "ad_segments": [
+                            {
+                                "start_time": 40.0,
+                                "end_time": 50.0,
+                                "confidence": 0.95,
+                            },
+                            {
+                                "start_time": 60.0,
+                                "end_time": 70.0,
+                                "confidence": 0.85,
+                            },
+                        ]
+                    }
+                )
+            )
+
+        with (
+            patch(
+                "podcast_processor.ad_classifier.model_supports_structured_outputs",
+                return_value=True,
+            ),
+            patch(
+                "podcast_processor.ad_classifier.call_litellm_with_tier_retry",
+                side_effect=fake_complete,
+            ),
+        ):
+            classifier.classify(
+                transcript_segments=segs,
+                system_prompt="ignored",
+                user_prompt_template=Template("ignored"),
+                post=post,
+            )
+
+        model_calls = (
+            db.session.query(ModelCall)
+            .filter_by(post_id=post.id)
+            .order_by(ModelCall.first_segment_sequence_num)
+            .all()
+        )
+        assert len(model_calls) == 2
+        chunk1_mc, chunk2_mc = model_calls
+
+        idents = (
+            db.session.query(Identification)
+            .join(TranscriptSegment)
+            .filter(TranscriptSegment.post_id == post.id)
+            .order_by(TranscriptSegment.sequence_num)
+            .all()
+        )
+        # Overlap ad (seq 4) appears ONCE (with higher confidence 0.95 from chunk 2),
+        # while chunk 1's ad (seq 1) points to chunk 1's ModelCall and chunk 2's ad (seq 6) to chunk 2's!
+        assert [
+            (
+                i.transcript_segment.sequence_num,
+                i.label,
+                i.confidence,
+                i.model_call_id,
+            )
+            for i in idents
+        ] == [
+            (1, "ad", 0.9, chunk1_mc.id),
+            (4, "ad", 0.95, chunk2_mc.id),
+            (6, "ad", 0.85, chunk2_mc.id),
+        ]
+
+
+def test_spans_invalid_response_retries_and_accepts_fenced_json(app: Any) -> None:
+    """Bad spans payloads (e.g. confidence=95, wrong key) trigger retry instead of silent 0 ads."""
+    with app.app_context():
+        segments_data = [
+            {
+                "sequence_num": i,
+                "start_time": float(i * 10),
+                "end_time": float((i + 1) * 10),
+                "text": f"Segment {i}",
+            }
+            for i in range(3)
+        ]
+        post, segs = _seed_post(
+            title="Retry Spans Episode",
+            description="Tests retry on malformed spans reply",
+            segments_data=segments_data,
+        )
+
+        config = _make_live_test_config()
+        config.classifier_max_chunk_seconds = 7200
+        config.classifier_output_format = "spans"
+        config.enable_boundary_refinement = False
+        config.llm_max_retry_attempts = 3
+
+        classifier = AdClassifier(config=config, db_session=db.session)
+        replies = iter(
+            [
+                '{"ads": [{"start_time": 10.0, "end_time": 20.0, "confidence": 0.9}]}',
+                '{"ad_segments": [{"start_time": 10.0, "end_time": 20.0, "confidence": 95}]}',
+                '```json\n{"ad_segments": [{"start_time": 10.0, "end_time": 20.0, "confidence": 0.92}]}\n```',
+            ]
+        )
+
+        with (
+            patch(
+                "podcast_processor.ad_classifier.model_supports_structured_outputs",
+                return_value=False,
+            ),
+            patch(
+                "podcast_processor.ad_classifier.call_litellm_with_tier_retry",
+                side_effect=lambda *_a, **_kw: _make_litellm_response(next(replies)),
+            ),
+            patch("podcast_processor.ad_classifier.time.sleep"),
+        ):
+            classifier.classify(
+                transcript_segments=segs,
+                system_prompt="ignored",
+                user_prompt_template=Template("ignored"),
+                post=post,
+            )
+
+        idents = (
+            db.session.query(Identification)
+            .join(TranscriptSegment)
+            .filter(TranscriptSegment.post_id == post.id)
+            .all()
+        )
+        assert [
+            (i.transcript_segment.sequence_num, i.label, i.confidence) for i in idents
+        ] == [(1, "ad", 0.92)]
+
+
+def test_spans_invalid_response_exhausted_sets_parse_error_or_fails(app: Any) -> None:
+    """Exhausting retries on invalid spans output fails classification instead of returning 0 ads."""
+    with app.app_context():
+        segments_data = [
+            {
+                "sequence_num": 0,
+                "start_time": 0.0,
+                "end_time": 10.0,
+                "text": "Segment 0",
+            }
+        ]
+        post, segs = _seed_post(
+            title="Bad Spans Exhausted",
+            description="Tests retry exhaustion",
+            segments_data=segments_data,
+        )
+
+        config = _make_live_test_config()
+        config.classifier_max_chunk_seconds = 7200
+        config.classifier_output_format = "spans"
+        config.enable_boundary_refinement = False
+        config.llm_max_retry_attempts = 2
+
+        classifier = AdClassifier(config=config, db_session=db.session)
+        with (
+            patch(
+                "podcast_processor.ad_classifier.model_supports_structured_outputs",
+                return_value=False,
+            ),
+            patch(
+                "podcast_processor.ad_classifier.call_litellm_with_tier_retry",
+                return_value=_make_litellm_response('{"error": "bad gateway"}'),
+            ),
+            patch("podcast_processor.ad_classifier.time.sleep"),
+            pytest.raises(InvalidClassificationOutputError),
+        ):
+            classifier.classify(
+                transcript_segments=segs,
+                system_prompt="ignored",
+                user_prompt_template=Template("ignored"),
+                post=post,
+            )
+
+        # Also verify had_parse_error flips True if a bad stored response reaches parse_spans_response.
+        post2, segs2 = _seed_post(
+            title="Stored Bad Spans",
+            description="Tests had_parse_error flag",
+            segments_data=segments_data,
+        )
+        mc = ModelCall(
+            post_id=post2.id,
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=0,
+            model_name=config.llm_model,
+            prompt="p",
+            response='{"ad_segments": [{"start_time": 0.0, "end_time": 10.0, "confidence": 95}]}',
+            status="success",
+        )
+        db.session.add(mc)
+        db.session.commit()
+
+        classifier2 = AdClassifier(config=config, db_session=db.session)
+        with (
+            patch.object(classifier2, "_get_or_create_model_call", return_value=mc),
+            patch.object(classifier2, "_should_call_llm", return_value=False),
+            patch.object(classifier2, "_stored_response_is_stale", return_value=False),
+            pytest.raises(ClassificationIncompleteError),
+        ):
+            classifier2._process_spans_chunk(
+                chunk_segments=segs2,
+                system_prompt="sys",
+                user_prompt_str="p",
+                post=post2,
+            )
+        assert classifier2.had_parse_error is True
 
 
 def test_duration_chunk_shrinks_on_output_truncation(app: Any) -> None:

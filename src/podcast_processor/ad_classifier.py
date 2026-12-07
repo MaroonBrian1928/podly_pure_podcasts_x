@@ -60,7 +60,6 @@ from podcast_processor.repeat_ad_refiner import RepeatAdRefiner
 from podcast_processor.spans_output import (
     OneShotAdSegment,
     OneShotResponse,
-    deduplicate_spans,
     parse_spans_response,
 )
 from podcast_processor.stream_builder import (
@@ -398,12 +397,11 @@ class AdClassifier:
         if overlap >= max_duration:
             self.logger.warning(
                 "Invalid classifier chunk settings (overlap=%s, max_duration=%s). "
-                "Adjusting overlap to %s.",
+                "Disabling overlap (setting overlap=0).",
                 overlap,
                 max_duration,
-                max_duration - 1,
             )
-            overlap = max_duration - 1
+            overlap = 0
 
         first_start = float(segments[0].start_time)
         last_end = float(segments[-1].end_time)
@@ -581,11 +579,9 @@ class AdClassifier:
         build_prompt_for_subchunk: Callable[[list[TranscriptSegment], int], str],
         post: Post,
         is_spans: bool,
-    ) -> tuple[list[OneShotAdSegment], ModelCall | None, int]:
+    ) -> list[tuple[OneShotAdSegment, ModelCall]]:
         """Process one planned chunk, shrinking/splitting on token, TPM, or output limits."""
-        chunk_spans: list[OneShotAdSegment] = []
-        last_model_call: ModelCall | None = None
-        executed = 0
+        chunk_spans: list[tuple[OneShotAdSegment, ModelCall]] = []
         sub_offset = 0
 
         while sub_offset < len(planned_chunk):
@@ -619,9 +615,7 @@ class AdClassifier:
                             user_prompt_str=user_prompt_str,
                             post=post,
                         )
-                        chunk_spans.extend(spans)
-                        last_model_call = model_call
-                        executed += 1
+                        chunk_spans.extend((span, model_call) for span in spans)
                     else:
                         self._process_chunk(
                             chunk_segments=sub_chunk,
@@ -653,7 +647,7 @@ class AdClassifier:
 
             sub_offset += consumed
 
-        return chunk_spans, last_model_call, executed
+        return chunk_spans
 
     def _run_planned_chunks(
         self,
@@ -679,9 +673,7 @@ class AdClassifier:
             enriched = False
             audio_segments = []
 
-        all_spans: list[OneShotAdSegment] = []
-        last_model_call: ModelCall | None = None
-        executed_chunk_count = 0
+        all_spans: list[tuple[OneShotAdSegment, ModelCall]] = []
 
         for planned_idx, planned_chunk in enumerate(planned_chunks):
             planned_len = len(planned_chunk)
@@ -718,28 +710,20 @@ class AdClassifier:
                     includes_end=sub_chunk[-1].id == transcript_segments[-1].id,
                 )
 
-            chunk_spans, chunk_model_call, executed = (
-                self._run_planned_chunk_with_shrink(
-                    planned_chunk=planned_chunk,
-                    system_prompt=effective_system_prompt,
-                    build_prompt_for_subchunk=_build_for_chunk,
-                    post=post,
-                    is_spans=is_spans,
-                )
+            chunk_spans = self._run_planned_chunk_with_shrink(
+                planned_chunk=planned_chunk,
+                system_prompt=effective_system_prompt,
+                build_prompt_for_subchunk=_build_for_chunk,
+                post=post,
+                is_spans=is_spans,
             )
             all_spans.extend(chunk_spans)
-            if chunk_model_call is not None:
-                last_model_call = chunk_model_call
-            executed_chunk_count += executed
 
         if is_spans:
-            if executed_chunk_count > 1:
-                all_spans = deduplicate_spans(all_spans, logger=self.logger)
-            if all_spans and last_model_call is not None:
+            if all_spans:
                 self._create_spans_identifications(
                     ad_spans=all_spans,
                     transcript_segments=transcript_segments,
-                    model_call=last_model_call,
                 )
         else:
             self._restore_deferred_marks()
@@ -890,11 +874,15 @@ class AdClassifier:
     def _create_spans_identifications(
         self,
         *,
-        ad_spans: list[OneShotAdSegment],
+        ad_spans: list[tuple[OneShotAdSegment, ModelCall]],
         transcript_segments: list[TranscriptSegment],
-        model_call: ModelCall,
     ) -> int:
-        """Map detected ad spans onto transcript segments using live's midpoint rule."""
+        """Map detected ad spans onto transcript segments using live's midpoint rule.
+
+        Each segment receives at most one identification carrying the highest
+        confidence among matching spans and the ``model_call_id`` of the chunk
+        that produced that winning span.
+        """
         if not ad_spans:
             return 0
 
@@ -903,21 +891,23 @@ class AdClassifier:
 
         for ts in transcript_segments:
             best_confidence: float | None = None
+            best_model_call_id: int | None = None
             ts_mid = (ts.start_time + ts.end_time) / 2
 
-            for ad_seg in ad_spans:
+            for ad_seg, span_model_call in ad_spans:
                 if ad_seg.start_time <= ts_mid < ad_seg.end_time:
                     if best_confidence is None or ad_seg.confidence > best_confidence:
                         best_confidence = ad_seg.confidence
+                        best_model_call_id = span_model_call.id
 
-            if best_confidence is None:
+            if best_confidence is None or best_model_call_id is None:
                 continue
 
             label = "ad" if best_confidence >= min_confidence else "ad_candidate"
             to_insert.append(
                 {
                     "transcript_segment_id": ts.id,
-                    "model_call_id": model_call.id,
+                    "model_call_id": best_model_call_id,
                     "label": label,
                     "confidence": best_confidence,
                 }

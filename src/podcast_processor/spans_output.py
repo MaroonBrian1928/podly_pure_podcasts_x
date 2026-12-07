@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
-import json
 import logging
+import re
 
 from pydantic import BaseModel, Field, ValidationError
+
+from podcast_processor.model_output import (
+    _merge_duplicate_ad_segments,
+    _truncate_after_balanced_root,
+    has_complete_root_object,
+    has_trailing_prediction_object,
+)
+
+_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
 
 
 class OneShotAdSegment(BaseModel):
@@ -30,9 +39,27 @@ class OneShotResponse(BaseModel):
     """Complete response for one-shot ad detection."""
 
     ad_segments: list[OneShotAdSegment] = Field(
-        default_factory=list,
         description="List of detected ad segments with timestamps and confidence",
     )
+
+
+def _extract_spans_json_candidate(response: str) -> str:
+    """Extract a single balanced top-level JSON object from raw or fenced output."""
+    text = response.strip()
+    if not text:
+        raise ValueError("Spans response was empty")
+
+    fenced_blocks = _FENCE_RE.findall(text)
+    candidate = fenced_blocks[0].strip() if len(fenced_blocks) == 1 else text
+
+    if not has_complete_root_object(candidate):
+        raise ValueError("Spans response is not a complete JSON object")
+    if has_trailing_prediction_object(candidate):
+        raise ValueError("Spans response holds more than one prediction object")
+
+    start_idx = candidate.index("{")
+    root = _truncate_after_balanced_root(candidate[start_idx:])
+    return _merge_duplicate_ad_segments(root)
 
 
 def parse_spans_response(
@@ -40,71 +67,35 @@ def parse_spans_response(
     *,
     logger: logging.Logger | None = None,
 ) -> list[OneShotAdSegment]:
-    """Parse an LLM JSON response into span ad segments.
+    """Parse and strictly validate an LLM JSON response into span ad segments.
 
-    Tries strict ``OneShotResponse`` validation first, then falls back to raw JSON
-    parsing that skips individual malformed segment items (matching live one-shot).
+    Accepts raw JSON as well as replies wrapped in markdown code fences
+    (e.g. ```` ```json ... ``` ````). Requires the ``ad_segments`` key and
+    validates every item strictly so malformed replies raise ``ValueError``
+    (triggering retries and ``had_parse_error`` tracking).
     """
+    text = response.strip()
+    if not text:
+        raise ValueError("Spans response was empty")
+
+    if (
+        text.startswith("{")
+        and text.endswith("}")
+        and not has_trailing_prediction_object(text)
+    ):
+        direct_candidate = _merge_duplicate_ad_segments(text)
+        try:
+            return OneShotResponse.model_validate_json(direct_candidate).ad_segments
+        except ValidationError as exc:
+            if not any(err.get("type") == "json_invalid" for err in exc.errors()):
+                if logger is not None:
+                    logger.warning("Invalid spans response: %s", exc)
+                raise ValueError(f"Invalid spans response: {exc}") from exc
+
+    candidate = _extract_spans_json_candidate(text)
     try:
-        parsed = OneShotResponse.model_validate_json(response)
-        return parsed.ad_segments
-    except ValidationError:
-        pass
-
-    try:
-        data = json.loads(response)
-        if isinstance(data, dict) and "ad_segments" in data:
-            raw_segments = data["ad_segments"]
-            if not isinstance(raw_segments, list):
-                raise ValueError("'ad_segments' must be a list")
-            segments: list[OneShotAdSegment] = []
-            for seg_data in raw_segments:
-                try:
-                    segments.append(OneShotAdSegment.model_validate(seg_data))
-                except ValidationError as exc:
-                    if logger is not None:
-                        logger.warning("Skipping invalid segment in response: %s", exc)
-            return segments
-    except json.JSONDecodeError:
-        pass
-
-    raise ValueError("Failed to parse LLM response as JSON")
-
-
-def deduplicate_spans(
-    segments: list[OneShotAdSegment],
-    *,
-    logger: logging.Logger | None = None,
-) -> list[OneShotAdSegment]:
-    """Deduplicate overlapping ad spans from multi-chunk boundaries.
-
-    Merges overlapping spans (``seg.start_time < last.end_time``), extending the
-    end time and keeping the higher confidence score.
-    """
-    if not segments:
-        return []
-
-    sorted_segments = sorted(segments, key=lambda s: s.start_time)
-
-    merged: list[OneShotAdSegment] = []
-    for seg in sorted_segments:
-        if not merged:
-            merged.append(seg)
-            continue
-
-        last = merged[-1]
-        if seg.start_time < last.end_time:
-            merged[-1] = OneShotAdSegment(
-                start_time=last.start_time,
-                end_time=max(last.end_time, seg.end_time),
-                confidence=max(last.confidence, seg.confidence),
-                ad_type=last.ad_type or seg.ad_type,
-                reason=last.reason or seg.reason,
-            )
-        else:
-            merged.append(seg)
-
-    if logger is not None and len(merged) < len(segments):
-        logger.info("Deduplicated %s segments down to %s", len(segments), len(merged))
-
-    return merged
+        return OneShotResponse.model_validate_json(candidate).ad_segments
+    except ValidationError as exc:
+        if logger is not None:
+            logger.warning("Invalid spans response: %s", exc)
+        raise ValueError(f"Invalid spans response: {exc}") from exc
