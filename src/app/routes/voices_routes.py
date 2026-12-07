@@ -1,0 +1,634 @@
+"""Admin API endpoints for the Voices speaker cataloguing and review UI."""
+
+from __future__ import annotations
+
+import logging
+from collections import defaultdict
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import flask
+from flask import Blueprint, jsonify, request
+from sqlalchemy import func
+from sqlalchemy.orm import defer
+
+from app.auth.guards import require_admin
+from app.cut_stats import stored_cut_windows
+from app.extensions import db
+from app.models import (
+    Feed,
+    Identification,
+    Post,
+    SpeakerIdentity,
+    SpeakerVoiceprint,
+    TranscriptSegment,
+)
+from app.routes.post_stats_utils import parse_refined_windows
+from app.writer.client import writer_client
+from podcast_processor.voiceprints import (
+    UnknownClusterNode,
+    default_unknown_group_threshold,
+    group_unknown_voiceprints,
+    run_matching_all,
+    select_speaker_clips,
+    unpack_embedding,
+)
+
+logger = logging.getLogger("global_logger")
+
+voices_bp = Blueprint("voices", __name__)
+
+
+def _talk_seconds_by_post_label(
+    post_ids: set[int],
+) -> dict[tuple[int, str], float]:
+    if not post_ids:
+        return {}
+    rows = (
+        db.session.query(
+            TranscriptSegment.post_id,
+            TranscriptSegment.speaker_label,
+            func.sum(TranscriptSegment.end_time - TranscriptSegment.start_time),
+        )
+        .filter(
+            TranscriptSegment.post_id.in_(post_ids),
+            TranscriptSegment.speaker_label.isnot(None),
+            TranscriptSegment.end_time > TranscriptSegment.start_time,
+        )
+        .group_by(TranscriptSegment.post_id, TranscriptSegment.speaker_label)
+        .all()
+    )
+    totals: dict[tuple[int, str], float] = {}
+    for post_id, label, seconds in rows:
+        if isinstance(label, str) and label.strip() and seconds is not None:
+            totals[(int(post_id), label.strip())] = round(float(seconds), 1)
+    return totals
+
+
+def _serialize_appearance(
+    vp: SpeakerVoiceprint,
+    post: Post,
+    feed: Feed,
+    talk_seconds_map: dict[tuple[int, str], float],
+) -> dict[str, Any]:
+    label = vp.speaker_label.strip()
+    talk_seconds = talk_seconds_map.get((int(post.id), label))
+    if talk_seconds is None and vp.clean_seconds is not None:
+        talk_seconds = round(float(vp.clean_seconds), 1)
+    return {
+        "voiceprint_id": int(vp.id),
+        "post_id": int(post.id),
+        "post_guid": post.guid,
+        "post_title": post.title,
+        "release_date": post.release_date.isoformat() if post.release_date else None,
+        "feed_id": int(feed.id),
+        "feed_title": feed.title,
+        "speaker_label": label,
+        "talk_seconds": talk_seconds if talk_seconds is not None else 0.0,
+        "match_score": (
+            round(float(vp.match_score), 3) if vp.match_score is not None else None
+        ),
+        "match_status": vp.match_status,
+        "source": vp.source,
+        "model": vp.model,
+        "space": vp.space,
+    }
+
+
+def _unknown_cluster_nodes(
+    rows: Sequence[tuple[SpeakerVoiceprint, Post, Feed, SpeakerIdentity | None]],
+) -> list[UnknownClusterNode]:
+    nodes: list[UnknownClusterNode] = []
+    for vp, _post, _feed, _identity in rows:
+        if vp.match_status not in (None, "unknown"):
+            continue
+        try:
+            vec = unpack_embedding(vp.embedding, int(vp.dim))
+        except ValueError:
+            continue
+        nodes.append(
+            UnknownClusterNode(
+                voiceprint_id=int(vp.id),
+                post_id=int(vp.post_id),
+                speaker_label=vp.speaker_label.strip(),
+                space=vp.space,
+                dim=int(vp.dim),
+                vector=vec,
+            )
+        )
+    return nodes
+
+
+def _load_voiceprint_rows() -> list[
+    tuple[SpeakerVoiceprint, Post, Feed, SpeakerIdentity | None]
+]:
+    rows = (
+        db.session.query(SpeakerVoiceprint, Post, Feed, SpeakerIdentity)
+        .join(Post, SpeakerVoiceprint.post_id == Post.id)
+        .join(Feed, Post.feed_id == Feed.id)
+        .outerjoin(SpeakerIdentity, SpeakerVoiceprint.identity_id == SpeakerIdentity.id)
+        .options(defer(Post.transcript_word_timestamps))
+        .order_by(
+            Post.release_date.desc(),
+            SpeakerVoiceprint.post_id.desc(),
+            SpeakerVoiceprint.id.asc(),
+        )
+        .all()
+    )
+    return [(row[0], row[1], row[2], row[3]) for row in rows]
+
+
+def _removed_windows_for_post(
+    post: Post,
+    segments: Sequence[TranscriptSegment],
+    ad_segment_ids: set[int],
+) -> list[tuple[float, float]]:
+    stored = stored_cut_windows(post)
+    if stored is not None:
+        return stored[0]
+    refined = parse_refined_windows(getattr(post, "refined_ad_boundaries", None))
+    if refined:
+        return refined
+    return [
+        (float(seg.start_time), float(seg.end_time))
+        for seg in segments
+        if int(seg.id) in ad_segment_ids and float(seg.end_time) > float(seg.start_time)
+    ]
+
+
+def _load_segments_and_ads(
+    post_ids: set[int],
+) -> tuple[dict[int, list[TranscriptSegment]], dict[int, set[int]]]:
+    if not post_ids:
+        return {}, {}
+    segments = (
+        db.session.query(TranscriptSegment)
+        .filter(TranscriptSegment.post_id.in_(post_ids))
+        .order_by(TranscriptSegment.post_id, TranscriptSegment.sequence_num)
+        .all()
+    )
+    segments_by_post: dict[int, list[TranscriptSegment]] = defaultdict(list)
+    seg_to_post: dict[int, int] = {}
+    for seg in segments:
+        post_id = int(seg.post_id)
+        segments_by_post[post_id].append(seg)
+        seg_to_post[int(seg.id)] = post_id
+
+    ad_ids_by_post: dict[int, set[int]] = defaultdict(set)
+    if seg_to_post:
+        ad_rows = (
+            db.session.query(Identification.transcript_segment_id)
+            .filter(
+                Identification.transcript_segment_id.in_(seg_to_post.keys()),
+                Identification.label == "ad",
+            )
+            .all()
+        )
+        for (seg_id,) in ad_rows:
+            post_id = seg_to_post.get(int(seg_id))
+            if post_id is not None:
+                ad_ids_by_post[post_id].add(int(seg_id))
+    return segments_by_post, ad_ids_by_post
+
+
+def _clips_for_group_appearances(
+    group_rows: Sequence[tuple[SpeakerVoiceprint, Post, Feed]],
+    segments_by_post: dict[int, list[TranscriptSegment]],
+    ad_ids_by_post: dict[int, set[int]],
+    max_clips: int = 3,
+) -> list[dict[str, Any]]:
+    # Gather clips per appearance first so multi-episode groups play samples across episodes.
+    per_appearance: list[list[dict[str, Any]]] = []
+    for vp, post, feed in group_rows:
+        post_id = int(post.id)
+        segs = segments_by_post.get(post_id, [])
+        if not segs:
+            continue
+        ad_ids = ad_ids_by_post.get(post_id, set())
+        removed_windows = _removed_windows_for_post(post, segs, ad_ids)
+        clips = select_speaker_clips(
+            segs,
+            vp.speaker_label,
+            ad_ids,
+            removed_windows,
+            max_clips=max_clips,
+        )
+        if not clips:
+            continue
+        audio_available = bool(
+            post.processed_audio_path and Path(post.processed_audio_path).is_file()
+        )
+        audio_url = f"/api/posts/{quote(post.guid, safe='/')}/audio"
+        per_appearance.append(
+            [
+                {
+                    "post_id": post_id,
+                    "post_guid": post.guid,
+                    "post_title": post.title,
+                    "feed_title": feed.title,
+                    "speaker_label": vp.speaker_label.strip(),
+                    "original_start": clip.original_start,
+                    "original_end": clip.original_end,
+                    "processed_start": clip.processed_start,
+                    "processed_end": clip.processed_end,
+                    "duration_seconds": clip.duration_seconds,
+                    "text": clip.text,
+                    "audio_url": audio_url,
+                    "audio_available": audio_available,
+                }
+                for clip in clips
+            ]
+        )
+
+    # Round-robin across appearances so multi-episode groups sample different episodes.
+    selected: list[dict[str, Any]] = []
+    round_idx = 0
+    while len(selected) < max_clips:
+        added_this_round = False
+        for clip_list in per_appearance:
+            if round_idx < len(clip_list):
+                selected.append(clip_list[round_idx])
+                added_this_round = True
+                if len(selected) >= max_clips:
+                    break
+        if not added_this_round:
+            break
+        round_idx += 1
+    return selected
+
+
+def _parse_optional_int_arg(name: str) -> tuple[int | None, flask.Response | None]:
+    raw = request.args.get(name)
+    if raw is None or not raw.strip():
+        return None, None
+    try:
+        return int(raw.strip()), None
+    except ValueError:
+        return None, flask.make_response(
+            jsonify({"error": f"Invalid {name} parameter."}), 400
+        )
+
+
+def _parse_threshold_arg() -> tuple[float, flask.Response | None]:
+    raw = request.args.get("threshold")
+    if raw is None or not raw.strip():
+        return default_unknown_group_threshold(), None
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return 0.0, flask.make_response(
+            jsonify({"error": "Invalid threshold parameter."}), 400
+        )
+    if not (-1.0 <= value <= 1.0):
+        return 0.0, flask.make_response(
+            jsonify({"error": "threshold must be between -1.0 and 1.0."}), 400
+        )
+    return value, None
+
+
+@voices_bp.route("/api/voices", methods=["GET"])
+def api_list_voices() -> flask.Response:
+    """Catalogue view: every identity with its appearances, filterable by identity or feed."""
+    _, auth_error = require_admin("view speaker voices")
+    if auth_error is not None:
+        return auth_error
+
+    feed_id_filter, err = _parse_optional_int_arg("feed_id")
+    if err is not None:
+        return err
+    identity_id_filter, err = _parse_optional_int_arg("identity_id")
+    if err is not None:
+        return err
+
+    rows = _load_voiceprint_rows()
+    all_identities = (
+        db.session.query(SpeakerIdentity).order_by(SpeakerIdentity.name.asc()).all()
+    )
+    post_ids = {int(post.id) for _, post, _, _ in rows}
+    talk_seconds_map = _talk_seconds_by_post_label(post_ids)
+
+    appearances_by_identity: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    feed_stats: dict[int, dict[str, Any]] = {}
+    review_count = 0
+    unknown_vp_count = 0
+
+    for vp, post, feed, identity in rows:
+        if vp.match_status == "review":
+            review_count += 1
+        elif vp.match_status in (None, "unknown"):
+            unknown_vp_count += 1
+
+        if identity is None or vp.match_status not in ("verified", "auto"):
+            continue
+        if feed_id_filter is not None and int(feed.id) != feed_id_filter:
+            continue
+        if identity_id_filter is not None and int(identity.id) != identity_id_filter:
+            continue
+
+        appearance = _serialize_appearance(vp, post, feed, talk_seconds_map)
+        appearances_by_identity[int(identity.id)].append(appearance)
+
+        f_entry = feed_stats.setdefault(
+            int(feed.id),
+            {
+                "id": int(feed.id),
+                "title": feed.title,
+                "voice_ids": set(),
+                "appearance_count": 0,
+            },
+        )
+        f_entry["voice_ids"].add(int(identity.id))
+        f_entry["appearance_count"] += 1
+
+    unknown_groups = group_unknown_voiceprints(
+        _unknown_cluster_nodes(rows), threshold=default_unknown_group_threshold()
+    )
+
+    identities_payload: list[dict[str, Any]] = []
+    for identity in all_identities:
+        if identity_id_filter is not None and int(identity.id) != identity_id_filter:
+            continue
+        apps = appearances_by_identity.get(int(identity.id), [])
+        if feed_id_filter is not None and not apps:
+            continue
+        feed_ids = {int(app["feed_id"]) for app in apps}
+        total_talk = round(sum(float(app["talk_seconds"]) for app in apps), 1)
+        identities_payload.append(
+            {
+                "id": int(identity.id),
+                "name": identity.name,
+                "created_at": (
+                    identity.created_at.isoformat() if identity.created_at else None
+                ),
+                "appearance_count": len(apps),
+                "feed_count": len(feed_ids),
+                "total_talk_seconds": total_talk,
+                "appearances": apps,
+            }
+        )
+
+    feeds_payload = [
+        {
+            "id": entry["id"],
+            "title": entry["title"],
+            "voice_count": len(entry["voice_ids"]),
+            "appearance_count": entry["appearance_count"],
+        }
+        for entry in sorted(feed_stats.values(), key=lambda f: f["title"].lower())
+    ]
+
+    return flask.jsonify(
+        {
+            "identities": identities_payload,
+            "feeds": feeds_payload,
+            "summary": {
+                "identity_count": len(all_identities),
+                "review_count": review_count,
+                "unknown_group_count": len(unknown_groups),
+                "unknown_voiceprint_count": unknown_vp_count,
+            },
+        }
+    )
+
+
+@voices_bp.route("/api/voices/review-queue", methods=["GET"])
+def api_voices_review_queue() -> flask.Response:
+    """Return 'review' cards and similarity-grouped 'unknown' cards with playable clips."""
+    _, auth_error = require_admin("review speaker voices")
+    if auth_error is not None:
+        return auth_error
+
+    threshold, err = _parse_threshold_arg()
+    if err is not None:
+        return err
+
+    rows = _load_voiceprint_rows()
+    by_vp_id = {
+        int(vp.id): (vp, post, feed, identity) for vp, post, feed, identity in rows
+    }
+
+    review_rows = [
+        (vp, post, feed, identity)
+        for vp, post, feed, identity in rows
+        if vp.match_status == "review"
+    ]
+    unknown_groups = group_unknown_voiceprints(
+        _unknown_cluster_nodes(rows), threshold=threshold
+    )
+
+    needed_post_ids: set[int] = {int(post.id) for _, post, _, _ in review_rows}
+    for group in unknown_groups:
+        needed_post_ids.update(group.post_ids)
+
+    talk_seconds_map = _talk_seconds_by_post_label(needed_post_ids)
+    segments_by_post, ad_ids_by_post = _load_segments_and_ads(needed_post_ids)
+
+    review_cards: list[dict[str, Any]] = []
+    for vp, post, feed, identity in review_rows:
+        appearance = _serialize_appearance(vp, post, feed, talk_seconds_map)
+        clips = _clips_for_group_appearances(
+            [(vp, post, feed)], segments_by_post, ad_ids_by_post, max_clips=3
+        )
+        review_cards.append(
+            {
+                "card_id": f"review-{vp.id}",
+                "kind": "review",
+                "voiceprint_ids": [int(vp.id)],
+                "suggested_identity_id": int(identity.id) if identity else None,
+                "suggested_identity_name": identity.name if identity else None,
+                "match_score": (
+                    round(float(vp.match_score), 3)
+                    if vp.match_score is not None
+                    else None
+                ),
+                "space": vp.space,
+                "episode_count": 1,
+                "feed_count": 1,
+                "appearances": [appearance],
+                "clips": clips,
+            }
+        )
+
+    unknown_cards: list[dict[str, Any]] = []
+    for group in unknown_groups:
+        group_tuples: list[tuple[SpeakerVoiceprint, Post, Feed]] = []
+        appearances: list[dict[str, Any]] = []
+        feed_ids: set[int] = set()
+        for vp_id in group.voiceprint_ids:
+            entry = by_vp_id.get(vp_id)
+            if entry is None:
+                continue
+            vp, post, feed, _ = entry
+            group_tuples.append((vp, post, feed))
+            appearances.append(_serialize_appearance(vp, post, feed, talk_seconds_map))
+            feed_ids.add(int(feed.id))
+
+        clips = _clips_for_group_appearances(
+            group_tuples, segments_by_post, ad_ids_by_post, max_clips=3
+        )
+        unknown_cards.append(
+            {
+                "card_id": f"unknown-{group.group_number}",
+                "group_number": group.group_number,
+                "kind": "unknown_group",
+                "voiceprint_ids": list(group.voiceprint_ids),
+                "space": group.space,
+                "episode_count": len(group.post_ids),
+                "feed_count": len(feed_ids),
+                "appearances": appearances,
+                "clips": clips,
+            }
+        )
+
+    identities = [
+        {"id": int(item.id), "name": item.name}
+        for item in db.session.query(SpeakerIdentity)
+        .order_by(SpeakerIdentity.name.asc())
+        .all()
+    ]
+
+    return flask.jsonify(
+        {
+            "review_cards": review_cards,
+            "unknown_groups": unknown_cards,
+            "identities": identities,
+            "threshold": threshold,
+        }
+    )
+
+
+@voices_bp.route("/api/voices/assign", methods=["POST"])
+def api_voices_assign() -> flask.Response:
+    """Assign an identity name to one or more voiceprints as 'verified' and re-run matching."""
+    _, auth_error = require_admin("assign speaker identities")
+    if auth_error is not None:
+        return auth_error
+
+    payload = request.get_json(silent=True) or {}
+    vp_ids = payload.get("voiceprint_ids")
+    name = payload.get("name")
+    if not isinstance(vp_ids, list) or not vp_ids:
+        return flask.make_response(
+            jsonify({"error": "voiceprint_ids must be a non-empty list."}), 400
+        )
+    if not isinstance(name, str) or not name.strip():
+        return flask.make_response(
+            jsonify({"error": "name must be a non-empty string."}), 400
+        )
+
+    res = writer_client.action(
+        "assign_voiceprints_identity",
+        {"voiceprint_ids": vp_ids, "identity_name": name.strip()},
+        wait=True,
+    )
+    if not res or not res.success:
+        return flask.make_response(
+            jsonify({"error": getattr(res, "error", "Failed to assign identity.")}),
+            400,
+        )
+
+    match_summary = run_matching_all(rematch_all=False, logger=logger)
+    return flask.jsonify({**(res.data or {}), "match_summary": match_summary})
+
+
+@voices_bp.route("/api/voices/reject", methods=["POST"])
+def api_voices_reject() -> flask.Response:
+    """Reject a 'review' identity suggestion ('not this person')."""
+    _, auth_error = require_admin("reject speaker voice suggestions")
+    if auth_error is not None:
+        return auth_error
+
+    payload = request.get_json(silent=True) or {}
+    vp_ids = payload.get("voiceprint_ids")
+    if not isinstance(vp_ids, list) or not vp_ids:
+        return flask.make_response(
+            jsonify({"error": "voiceprint_ids must be a non-empty list."}), 400
+        )
+
+    res = writer_client.action(
+        "reject_voiceprint_suggestion",
+        {"voiceprint_ids": vp_ids},
+        wait=True,
+    )
+    if not res or not res.success:
+        return flask.make_response(
+            jsonify({"error": getattr(res, "error", "Failed to reject suggestion.")}),
+            400,
+        )
+    return flask.jsonify(res.data or {"updated": 0})
+
+
+@voices_bp.route("/api/voices/match", methods=["POST"])
+def api_voices_match() -> flask.Response:
+    """Re-run voiceprint matching on demand."""
+    _, auth_error = require_admin("run voiceprint matching")
+    if auth_error is not None:
+        return auth_error
+
+    payload = request.get_json(silent=True) or {}
+    rematch_all = bool(payload.get("all", False))
+    summary = run_matching_all(rematch_all=rematch_all, logger=logger)
+    return flask.jsonify(summary)
+
+
+@voices_bp.route("/api/voices/identities/<int:identity_id>", methods=["PATCH"])
+def api_voices_rename_identity(identity_id: int) -> flask.Response:
+    """Rename an existing speaker identity."""
+    _, auth_error = require_admin("rename speaker identities")
+    if auth_error is not None:
+        return auth_error
+
+    payload = request.get_json(silent=True) or {}
+    new_name = payload.get("name")
+    if not isinstance(new_name, str) or not new_name.strip():
+        return flask.make_response(
+            jsonify({"error": "name must be a non-empty string."}), 400
+        )
+
+    res = writer_client.action(
+        "rename_speaker_identity",
+        {"identity_id": identity_id, "new_name": new_name.strip()},
+        wait=True,
+    )
+    if not res or not res.success:
+        err_msg = getattr(res, "error", "Failed to rename identity.")
+        status_code = 404 if "not found" in str(err_msg).lower() else 400
+        return flask.make_response(jsonify({"error": err_msg}), status_code)
+    return flask.jsonify(res.data or {})
+
+
+@voices_bp.route("/api/voices/identities/merge", methods=["POST"])
+def api_voices_merge_identities() -> flask.Response:
+    """Merge source identity into target identity and re-run matching."""
+    _, auth_error = require_admin("merge speaker identities")
+    if auth_error is not None:
+        return auth_error
+
+    payload = request.get_json(silent=True) or {}
+    source_id = payload.get("source_identity_id")
+    target_id = payload.get("target_identity_id")
+    if source_id is None or target_id is None:
+        return flask.make_response(
+            jsonify(
+                {"error": "source_identity_id and target_identity_id are required."}
+            ),
+            400,
+        )
+
+    res = writer_client.action(
+        "merge_speaker_identities",
+        {
+            "source_identity_id": int(source_id),
+            "target_identity_id": int(target_id),
+        },
+        wait=True,
+    )
+    if not res or not res.success:
+        err_msg = getattr(res, "error", "Failed to merge identities.")
+        status_code = 404 if "not found" in str(err_msg).lower() else 400
+        return flask.make_response(jsonify({"error": err_msg}), status_code)
+
+    match_summary = run_matching_all(rematch_all=False, logger=logger)
+    return flask.jsonify({**(res.data or {}), "match_summary": match_summary})
