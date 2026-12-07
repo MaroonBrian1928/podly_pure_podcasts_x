@@ -118,6 +118,143 @@ def test_m4a_named_mp3_round_trip_via_rust_sidecar(tmp_path) -> None:
     assert read_back[0]["start_time_ms"] == 0
 
 
+def test_m4a_chapter_rewrite_drops_old_chapter_track_and_keeps_cover_art(
+    tmp_path, monkeypatch
+) -> None:
+    import json
+    import subprocess
+    from pathlib import Path
+
+    from podcast_processor.chapter_reader import read_chapters
+    from shared.rust_sidecar import rust_tools_bin, try_write_chapters
+
+    monkeypatch.setattr(
+        "podcast_processor.chapter_reader.try_read_chapters", lambda _path: None
+    )
+    source = Path(__file__).parent / "data" / "count_0_99_aac.mp3"
+    cover = tmp_path / "cover.jpg"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:d=1",
+            "-frames:v",
+            "1",
+            str(cover),
+        ],
+        check=True,
+    )
+    initial_meta = tmp_path / "initial.ffmeta"
+    initial_meta.write_text(
+        ";FFMETADATA1\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=5000\ntitle=Old 1\n"
+        "[CHAPTER]\nTIMEBASE=1/1000\nSTART=5000\nEND=10000\ntitle=Old 2\n",
+        encoding="utf-8",
+    )
+    audio = tmp_path / "episode.mp3"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(source),
+            "-i",
+            str(cover),
+            "-i",
+            str(initial_meta),
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-map_chapters",
+            "2",
+            "-c:a",
+            "copy",
+            "-c:v",
+            "mjpeg",
+            "-disposition:v:0",
+            "attached_pic",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            str(audio),
+        ],
+        check=True,
+    )
+
+    def _probe(path: Path) -> dict:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_streams",
+                "-show_chapters",
+                str(path),
+            ],
+            text=True,
+        )
+        return json.loads(out)
+
+    write_chapters(
+        str(audio),
+        [
+            Chapter("c0", "New 1", 0, 4_000),
+            Chapter("c1", "New 2", 4_000, 10_000),
+        ],
+    )
+    probed = _probe(audio)
+    streams = probed["streams"]
+    assert sum(1 for s in streams if s["codec_type"] == "audio") == 1
+    data_streams = [s for s in streams if s["codec_type"] == "data"]
+    assert len(data_streams) == 1
+    assert data_streams[0].get("codec_tag_string") != "gpmd"
+    assert (
+        sum(
+            1
+            for s in streams
+            if s["codec_type"] == "video"
+            and s.get("disposition", {}).get("attached_pic") == 1
+        )
+        == 1
+    )
+    assert [c.title for c in read_chapters(str(audio))] == ["New 1", "New 2"]
+
+    if rust_tools_bin().exists():
+        wrote = try_write_chapters(
+            audio_path=audio,
+            chapters=[{"title": "Final", "start_time_ms": 0, "end_time_ms": 10_000}],
+            removed_windows=[],
+        )
+        assert wrote is True
+        probed_after_rust = _probe(audio)
+        streams_after_rust = probed_after_rust["streams"]
+        assert sum(1 for s in streams_after_rust if s["codec_type"] == "audio") == 1
+        rust_data = [s for s in streams_after_rust if s["codec_type"] == "data"]
+        assert len(rust_data) == 1
+        assert rust_data[0].get("codec_tag_string") != "gpmd"
+        assert (
+            sum(
+                1
+                for s in streams_after_rust
+                if s["codec_type"] == "video"
+                and s.get("disposition", {}).get("attached_pic") == 1
+            )
+            == 1
+        )
+        assert [c.title for c in read_chapters(str(audio))] == ["Final"]
+
+
 def test_padded_mp3_with_leading_zeros_falls_back_to_mp3_writer(
     tmp_path, monkeypatch
 ) -> None:

@@ -6838,6 +6838,8 @@ fn write_mp4_chapters(audio: &Path, chapters: &[ChapterPayload]) -> Result<OkRes
         .args([
             "-map",
             "0",
+            "-map",
+            "-0:d",
             "-map_metadata",
             "0",
             "-map_chapters",
@@ -8543,6 +8545,125 @@ mod tests {
         assert_eq!(result.chapters[0].start_time_ms, 0);
         assert_eq!(result.chapters[1].title, "Main");
         assert!(u64::from(result.chapters[1].end_time_ms).abs_diff(duration_ms) <= 50);
+    }
+
+    #[test]
+    fn chapters_rewrite_mp4_drops_stale_data_stream_and_preserves_cover_art() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp3");
+        let cover = dir.path().join("cover.jpg");
+        let initial_meta = dir.path().join("initial.ffmeta");
+        let audio = dir.path().join("episode.mp3");
+        fs::write(
+            &source,
+            include_bytes!("../../src/tests/data/count_0_99_aac.mp3"),
+        )
+        .unwrap();
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=1",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&cover)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            &initial_meta,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=5000\ntitle=Old 1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=5000\nEND=10000\ntitle=Old 2\n",
+        )
+        .unwrap();
+        assert!(Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(&source)
+            .arg("-i")
+            .arg(&cover)
+            .arg("-i")
+            .arg(&initial_meta)
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-map_chapters",
+                "2",
+                "-c:a",
+                "copy",
+                "-c:v",
+                "mjpeg",
+                "-disposition:v:0",
+                "attached_pic",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ])
+            .arg(&audio)
+            .status()
+            .unwrap()
+            .success());
+
+        let chapters_json = dir.path().join("chapters.json");
+        let removed_json = dir.path().join("removed.json");
+        fs::write(&removed_json, "[]").unwrap();
+        for payload in [
+            r#"[{"title":"New 1","start_time_ms":0,"end_time_ms":4000},{"title":"New 2","start_time_ms":4000,"end_time_ms":10000}]"#,
+            r#"[{"title":"Final","start_time_ms":0,"end_time_ms":10000}]"#,
+        ] {
+            fs::write(&chapters_json, payload).unwrap();
+            write_chapters(ChaptersWriteArgs {
+                audio: audio.clone(),
+                chapters_json: chapters_json.clone(),
+                removed_windows_json: removed_json.clone(),
+            })
+            .unwrap();
+        }
+
+        let probe_output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_streams",
+                "-show_chapters",
+            ])
+            .arg(&audio)
+            .output()
+            .unwrap();
+        assert!(probe_output.status.success());
+        let probed: Value = serde_json::from_slice(&probe_output.stdout).unwrap();
+        let streams = probed["streams"].as_array().unwrap();
+        let audio_count = streams
+            .iter()
+            .filter(|s| s["codec_type"].as_str() == Some("audio"))
+            .count();
+        let data_streams: Vec<&Value> = streams
+            .iter()
+            .filter(|s| s["codec_type"].as_str() == Some("data"))
+            .collect();
+        let cover_art_count = streams
+            .iter()
+            .filter(|s| {
+                s["codec_type"].as_str() == Some("video")
+                    && s["disposition"]["attached_pic"].as_i64() == Some(1)
+            })
+            .count();
+        assert_eq!(audio_count, 1);
+        assert_eq!(data_streams.len(), 1);
+        assert_ne!(data_streams[0]["codec_tag_string"].as_str(), Some("gpmd"));
+        assert_eq!(cover_art_count, 1);
+
+        let result = read_chapters(ChaptersReadArgs { audio }).unwrap();
+        assert_eq!(result.chapters.len(), 1);
+        assert_eq!(result.chapters[0].title, "Final");
     }
 
     #[test]

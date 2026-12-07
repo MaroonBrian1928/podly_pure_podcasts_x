@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.models import Post, ProcessingJob
+from app.models import Feed, Post, ProcessingJob
 from podcast_processor.audio_processor import AudioProcessResult
 from podcast_processor.chapter_reader import Chapter
 from podcast_processor.chapter_writer import ChapterWriteError
@@ -137,7 +137,97 @@ def test_llm_path_keeps_ad_cut_audio_and_records_warning_on_chapter_failure(
     final_status = status_calls[-1]
     assert final_status["status"] == "completed"
     assert final_status["step_name"] == "Processing complete (chapter embedding failed)"
-    assert final_status["error_message"] == "Chapter embedding failed: boom"
+    assert (
+        final_status["error_message"]
+        == "Chapter embedding failed; ad-removed audio was kept: boom"
+    )
+    assert (
+        processor._chapter_embedding_warning
+        == "Chapter embedding failed; ad-removed audio was kept: boom"
+    )
+
+
+def test_process_alerts_failure_not_success_when_llm_chapter_write_fails(
+    tmp_path: Path,
+) -> None:
+    processor = object.__new__(PodcastProcessor)
+    processor.config = create_standard_test_config()
+    processor.logger = logging.getLogger("test_atomic_output.process_alert")
+    processor.status_manager = MagicMock()
+    processor.db_session = MagicMock()
+    processor._chapter_embedding_warning = None
+
+    output = tmp_path / "episode.mp3"
+
+    feed = Feed(
+        id=1,
+        title="Feed",
+        rss_url="https://example.com/feed.xml",
+        ad_detection_strategy="llm",
+        chapter_filter_strings=None,
+        enable_llm_chapter_fallback_tagging=True,
+        enable_profanity_bleeping=False,
+    )
+    post = Post(
+        id=42,
+        feed_id=1,
+        guid="guid-42",
+        title="Episode",
+        download_url="https://example.com/episode.mp3",
+        whitelisted=True,
+        feed=feed,
+    )
+    job = ProcessingJob(
+        id="job-42",
+        post_guid="guid-42",
+        status="running",
+        current_step=4,
+        total_steps=5,
+    )
+    processor.db_session.get.return_value = job
+
+    def fake_steps(*_args, **_kwargs) -> None:
+        output.write_bytes(b"ad-cut audio")
+        with patch(
+            "podcast_processor.podcast_processor.write_adjusted_chapters",
+            side_effect=ChapterWriteError("boom"),
+        ):
+            processor._embed_llm_path_chapters(
+                post=post,
+                processed_audio_path=str(output),
+                chapters_for_output=[Chapter("c0", "Intro", 0, 10_000)],
+                chapter_source="description",
+                removed_segments_sec=[],
+            )
+
+    processor._check_existing_processed_audio = MagicMock(return_value=False)
+    processor._simulate_developer_processing = MagicMock(return_value=None)
+    processor._handle_download_step = MagicMock()
+    processor._acquire_processing_lock = MagicMock(return_value=str(output))
+    processor._perform_processing_steps = MagicMock(side_effect=fake_steps)
+
+    with (
+        patch("app.notifications.notification_service") as mock_notifications,
+        patch(
+            "podcast_processor.podcast_processor.adopts_unrecorded_processed_audio",
+            return_value=False,
+        ),
+    ):
+        result = processor.process(post, job_id="job-42")
+
+    assert result == str(output)
+    assert output.read_bytes() == b"ad-cut audio"
+    mock_notifications.notify_processing_succeeded.assert_not_called()
+    mock_notifications.notify_processing_failed.assert_called_once_with(
+        post_guid="guid-42",
+        post_id=42,
+        post_title="Episode",
+        feed_title="Feed",
+        step_name="Embedding chapters",
+        error_message="Chapter embedding failed; ad-removed audio was kept: boom",
+        job_id="job-42",
+    )
+    assert processor._chapter_embedding_warning is None
 
 
 def test_chapter_based_processing_discards_partial_on_chapter_failure(

@@ -365,6 +365,8 @@ def _write_chapters_mp4(audio_path: str, chapters: list[Chapter]) -> None:
                 metadata_path,
                 "-map",
                 "0",
+                "-map",
+                "-0:d",
                 "-map_metadata",
                 "0",
                 "-map_chapters",

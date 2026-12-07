@@ -207,6 +207,7 @@ class PodcastProcessor:
         # reuse the exact file the transcripts were made from. Cleared
         # after the next ``process()`` call.
         self._suppress_unprocessed_cleanup_for_guid: str | None = None
+        self._chapter_embedding_warning: str | None = None
 
     def process(  # noqa: PLR0912
         self,
@@ -361,6 +362,7 @@ class PodcastProcessor:
                     return processed_audio_path
 
                 # Perform the main processing steps
+                self._chapter_embedding_warning = None
                 self._perform_processing_steps(
                     post,
                     job,
@@ -373,14 +375,17 @@ class PodcastProcessor:
                 )
 
                 self.logger.info(f"Processing podcast: {post} complete")
-                self._notify_processing_succeeded(
+                self._notify_processing_outcome(
                     post_guid=cached_post_guid,
+                    post_id=cached_post_id,
                     post_title=cached_post_title,
                     feed_title=cached_feed_title,
+                    job_id=cached_job_id,
                     ad_windows_count=getattr(job, "ad_windows_count", None),
                 )
                 return processed_audio_path
             finally:
+                self._chapter_embedding_warning = None
                 # Release lock using cached GUID without touching ORM state after potential rollback
                 try:
                     if cached_post_guid is not None:
@@ -480,6 +485,35 @@ class PodcastProcessor:
                 "Failed to dispatch processing-failed notification for post %s",
                 post_guid,
             )
+
+    def _notify_processing_outcome(
+        self,
+        *,
+        post_guid: str,
+        post_id: int | None,
+        post_title: str | None,
+        feed_title: str | None,
+        job_id: str | None,
+        ad_windows_count: int | None,
+    ) -> None:
+        warning = getattr(self, "_chapter_embedding_warning", None)
+        if warning:
+            self._notify_processing_failed(
+                post_guid=post_guid,
+                post_id=post_id,
+                post_title=post_title,
+                feed_title=feed_title,
+                step_name="Embedding chapters",
+                error_message=warning,
+                job_id=job_id,
+            )
+            return
+        self._notify_processing_succeeded(
+            post_guid=post_guid,
+            post_title=post_title,
+            feed_title=feed_title,
+            ad_windows_count=ad_windows_count,
+        )
 
     def _notify_processing_succeeded(
         self,
@@ -865,9 +899,11 @@ class PodcastProcessor:
                 exc,
                 exc_info=True,
             )
+            warning = f"Chapter embedding failed; ad-removed audio was kept: {exc}"
+            self._chapter_embedding_warning = warning
             return {
                 "chapter_data": None,
-                "warning_message": f"Chapter embedding failed: {exc}",
+                "warning_message": warning,
             }
 
         adjusted_chapters = recalculate_chapter_times(
