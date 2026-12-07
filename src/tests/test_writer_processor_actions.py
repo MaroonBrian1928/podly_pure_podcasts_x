@@ -230,7 +230,14 @@ def test_replace_audio_segments_batches_and_returns_count(app, monkeypatch) -> N
 
 def test_transcription_replace_drops_conflicting_duplicate_model_calls(app) -> None:
     post = _create_post()
-    completed = _create_model_call(post, status="failed_permanent")
+    other_history = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=5,
+        model_name="test-whisper",
+        prompt="Whisper transcription job",
+        status="success",
+    )
     placeholder = ModelCall(
         post_id=post.id,
         first_segment_sequence_num=0,
@@ -239,18 +246,6 @@ def test_transcription_replace_drops_conflicting_duplicate_model_calls(app) -> N
         prompt="Whisper transcription job",
         status="pending",
     )
-    db.session.add(placeholder)
-    db.session.commit()
-
-    # Starting replacement on the completed call removes the conflicting (0, -1) row.
-    start_transcription_replace_action(
-        {"post_id": post.id, "model_call_id": completed.id}
-    )
-    db.session.commit()
-    assert ModelCall.query.filter_by(post_id=post.id).count() == 1
-
-    # Finishing replacement when another row already holds the target (0, 1) range
-    # removes the conflicting duplicate before updating the active call.
     conflicting = ModelCall(
         post_id=post.id,
         first_segment_sequence_num=0,
@@ -259,20 +254,33 @@ def test_transcription_replace_drops_conflicting_duplicate_model_calls(app) -> N
         prompt="Whisper transcription job",
         status="failed_permanent",
     )
-    db.session.add(conflicting)
+    db.session.add_all([other_history, placeholder, conflicting])
+    db.session.flush()
+    audio_seg = AudioSegment(
+        post_id=post.id,
+        model_call_id=conflicting.id,
+        label="speech",
+        start_time=0.0,
+        end_time=1.0,
+    )
+    db.session.add(audio_seg)
     db.session.commit()
 
+    # Finishing replacement when another row already holds the target (0, 1) range
+    # removes only that colliding row, clears any AudioSegment FK pointing to it,
+    # and keeps older history rows with other bounds intact.
     finish_transcription_replace_action(
         {
             "post_id": post.id,
-            "model_call_id": completed.id,
+            "model_call_id": placeholder.id,
             "segment_count": 2,
         }
     )
     db.session.commit()
 
-    calls = ModelCall.query.filter_by(post_id=post.id).all()
-    assert len(calls) == 1
-    assert calls[0].id == completed.id
-    assert calls[0].status == "success"
-    assert calls[0].last_segment_sequence_num == 1
+    calls = ModelCall.query.filter_by(post_id=post.id).order_by(ModelCall.id).all()
+    assert [c.id for c in calls] == [other_history.id, placeholder.id]
+    assert calls[1].status == "success"
+    assert calls[1].last_segment_sequence_num == 1
+    db.session.refresh(audio_seg)
+    assert audio_seg.model_call_id is None

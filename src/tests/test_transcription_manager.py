@@ -313,7 +313,6 @@ def test_transcribe_new_writes_transcript_in_chunks(
 ) -> None:
     monkeypatch.setenv("PODLY_WRITER_BATCH_SIZE", "1")
     action_names: list[str] = []
-    action_timeouts: list[tuple[str, int | None]] = []
     original_action = transcription_manager_module.writer_client.action
 
     # Filter out `dequeue_job` because the background job-scheduler thread
@@ -322,13 +321,10 @@ def test_transcribe_new_writes_transcript_in_chunks(
     # the scheduler running, those polls land in `action_names` and break
     # the equality assertion below. We only care about the writes the
     # transcription manager itself emits.
-    def spy_action(
-        action_name: str, params: dict, wait: bool = True, timeout: int | None = None
-    ):
+    def spy_action(action_name: str, params: dict, wait: bool = True):
         if action_name != "dequeue_job":
             action_names.append(action_name)
-            action_timeouts.append((action_name, timeout))
-        return original_action(action_name, params, wait=wait, timeout=timeout)
+        return original_action(action_name, params, wait=wait)
 
     monkeypatch.setattr(
         transcription_manager_module.writer_client, "action", spy_action
@@ -370,7 +366,6 @@ def test_transcribe_new_writes_transcript_in_chunks(
             "insert_transcript_segments",
             "finish_transcription_replace",
         ]
-        assert action_timeouts[-1] == ("finish_transcription_replace", 300)
 
 
 def test_transcribe_handles_error(
@@ -774,12 +769,7 @@ def _persist_with_artifact(
         transcription_manager_module, "get_base_podcast_data_dir", lambda: tmp_path
     )
 
-    def fake_action(
-        action: str,
-        params: dict[str, Any],
-        wait: bool = True,
-        timeout: int | None = None,
-    ) -> Any:
+    def fake_action(action: str, params: dict[str, Any], wait: bool = True) -> Any:
         if action.startswith("finish_"):
             return SimpleNamespace(success=finish_succeeds, error="boom", data={})
         return SimpleNamespace(success=True, error=None, data={"inserted": 1})

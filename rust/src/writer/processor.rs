@@ -130,6 +130,45 @@ fn delete_model_calls_for_post_by_model_name(
     Ok(json!({"deleted": deleted}))
 }
 
+fn delete_colliding_model_calls(
+    transaction: &Transaction<'_>,
+    post_id: i64,
+    model_name: &str,
+    first_seq: i64,
+    last_seq: i64,
+    keep_id: i64,
+) -> Result<(), RpcError> {
+    let mut statement = transaction
+        .prepare(
+            "SELECT id FROM model_call
+             WHERE post_id=?1 AND model_name=?2
+               AND first_segment_sequence_num=?3
+               AND last_segment_sequence_num=?4
+               AND id<>?5",
+        )
+        .map_err(database_error)?;
+    let ids = statement
+        .query_map(
+            rusqlite::params![post_id, model_name, first_seq, last_seq, keep_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(database_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(database_error)?;
+    for colliding_id in ids {
+        transaction
+            .execute(
+                "UPDATE audio_segment SET model_call_id=NULL WHERE model_call_id=?1",
+                [colliding_id],
+            )
+            .map_err(database_error)?;
+        transaction
+            .execute("DELETE FROM model_call WHERE id=?1", [colliding_id])
+            .map_err(database_error)?;
+    }
+    Ok(())
+}
+
 fn upsert_whisper_model_call(
     transaction: &Transaction<'_>,
     params: &Map<String, Value>,
@@ -200,13 +239,7 @@ fn upsert_whisper_model_call(
         )?,
     };
     if key.last == -1 {
-        transaction
-            .execute(
-                "DELETE FROM model_call WHERE post_id=?1 AND model_name=?2
-                 AND first_segment_sequence_num=?3 AND id<>?4",
-                rusqlite::params![key.post_id, key.model_name, key.first, id],
-            )
-            .map_err(database_error)?;
+        delete_colliding_model_calls(transaction, key.post_id, &key.model_name, key.first, -1, id)?;
         transaction
             .execute(
                 "UPDATE model_call SET last_segment_sequence_num=-1 WHERE id=?1",
@@ -287,15 +320,6 @@ fn start_transcription_replace_inner(
         .map_err(database_error)?;
     if !model_call_id.is_null() {
         let id = py_int(model_call_id)?;
-        transaction
-            .execute(
-                "DELETE FROM model_call WHERE post_id=?1 AND model_name=(
-                    SELECT model_name FROM model_call WHERE id=?2
-                 ) AND first_segment_sequence_num=0 AND last_segment_sequence_num=-1
-                 AND id<>?2",
-                rusqlite::params![post_id, id],
-            )
-            .map_err(database_error)?;
         transaction
             .execute(
                 "UPDATE model_call SET first_segment_sequence_num=0,
@@ -448,15 +472,17 @@ fn finish_transcription_replace_inner(
         .map_err(database_error)?;
     if !model_call_id.is_null() {
         let id = py_int(model_call_id)?;
-        transaction
-            .execute(
-                "DELETE FROM model_call WHERE post_id=?1 AND model_name=(
-                    SELECT model_name FROM model_call WHERE id=?2
-                 ) AND first_segment_sequence_num=0 AND last_segment_sequence_num=?3
-                 AND id<>?2",
-                rusqlite::params![post_id, id, count - 1],
+        let model_name: Option<String> = transaction
+            .query_row(
+                "SELECT model_name FROM model_call WHERE id=?1",
+                [id],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(database_error)?;
+        if let Some(model_name) = model_name {
+            delete_colliding_model_calls(transaction, post_id, &model_name, 0, count - 1, id)?;
+        }
         transaction
             .execute(
                 "UPDATE model_call SET first_segment_sequence_num=0,
@@ -1276,22 +1302,19 @@ mod tests {
     }
 
     #[test]
-    fn whisper_retry_reuses_call_with_completed_range() {
+    fn whisper_retry_reuses_latest_call_and_keeps_other_history_bounds() {
         let mut connection = Connection::open_in_memory().unwrap();
         schema(&connection);
         let transaction = connection.transaction().unwrap();
-        let params = Map::from_iter([
-            ("post_id".to_owned(), json!(1)),
-            ("model_name".to_owned(), json!("whisper")),
-            ("last_segment_sequence_num".to_owned(), json!(1)),
-        ]);
-        let id = upsert_whisper_model_call(&transaction, &params).unwrap()["model_call_id"]
-            .as_i64()
-            .unwrap();
         transaction
             .execute(
-                "UPDATE model_call SET status='failed_permanent' WHERE id=?1",
-                [id],
+                "INSERT INTO model_call(
+                    id,post_id,first_segment_sequence_num,last_segment_sequence_num,
+                    model_name,prompt,status,retry_attempts,timestamp
+                 ) VALUES
+                    (10,1,0,1,'whisper','Whisper transcription job','success',0,'2026-01-01'),
+                    (11,1,0,5,'whisper','Whisper transcription job','failed_permanent',0,'2026-01-02')",
+                [],
             )
             .unwrap();
         let retry = Map::from_iter([
@@ -1300,29 +1323,48 @@ mod tests {
         ]);
         assert_eq!(
             upsert_whisper_model_call(&transaction, &retry).unwrap()["model_call_id"],
-            json!(id)
+            json!(11)
         );
-        let row: (i64, String) = transaction
+        let reused: (i64, String) = transaction
             .query_row(
-                "SELECT last_segment_sequence_num,status FROM model_call WHERE id=?1",
-                [id],
+                "SELECT last_segment_sequence_num,status FROM model_call WHERE id=11",
+                [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(row, (-1, "pending".to_owned()));
+        assert_eq!(reused, (-1, "pending".to_owned()));
+        let history_count: i64 = transaction
+            .query_row("SELECT COUNT(*) FROM model_call WHERE id=10", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(history_count, 1);
     }
 
     #[test]
-    fn whisper_completion_removes_conflicting_call() {
+    fn whisper_completion_removes_conflicting_call_and_clears_audio_segment_fk() {
         let mut connection = Connection::open_in_memory().unwrap();
         schema(&connection);
         let transaction = connection.transaction().unwrap();
-        let first = Map::from_iter([
-            ("post_id".to_owned(), json!(1)),
-            ("model_name".to_owned(), json!("whisper")),
-            ("last_segment_sequence_num".to_owned(), json!(1)),
-        ]);
-        upsert_whisper_model_call(&transaction, &first).unwrap();
+        transaction
+            .execute(
+                "INSERT INTO model_call(
+                    id,post_id,first_segment_sequence_num,last_segment_sequence_num,
+                    model_name,prompt,status,retry_attempts,timestamp
+                 ) VALUES
+                    (10,1,0,1,'whisper','Whisper transcription job','failed_permanent',0,'2026-01-01'),
+                    (11,1,0,5,'whisper','Whisper transcription job','success',0,'2026-01-01'),
+                    (12,1,0,-1,'whisper','Whisper transcription job','pending',0,'2026-01-02')",
+                [],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO audio_segment(id,post_id,model_call_id,label,start_time,end_time)
+                 VALUES (99,1,10,'speech',0.0,1.0)",
+                [],
+            )
+            .unwrap();
         let placeholder = Map::from_iter([
             ("post_id".to_owned(), json!(1)),
             ("model_name".to_owned(), json!("whisper")),
@@ -1330,42 +1372,24 @@ mod tests {
         let id = upsert_whisper_model_call(&transaction, &placeholder).unwrap()["model_call_id"]
             .as_i64()
             .unwrap();
-        upsert_whisper_model_call(&transaction, &first).unwrap();
+        assert_eq!(id, 12);
         finish_transcription_replace_inner(&transaction, 1, &json!(id), 2, None).unwrap();
-        let count: i64 = transaction
-            .query_row("SELECT COUNT(*) FROM model_call", [], |row| row.get(0))
+        let remaining_ids: Vec<i64> = transaction
+            .prepare("SELECT id FROM model_call ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn whisper_start_removes_conflicting_placeholder_call() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        schema(&connection);
-        let transaction = connection.transaction().unwrap();
-        let completed = Map::from_iter([
-            ("post_id".to_owned(), json!(1)),
-            ("model_name".to_owned(), json!("whisper")),
-            ("last_segment_sequence_num".to_owned(), json!(1)),
-        ]);
-        let completed_id = upsert_whisper_model_call(&transaction, &completed).unwrap()
-            ["model_call_id"]
-            .as_i64()
-            .unwrap();
-        transaction
-            .execute(
-                "INSERT INTO model_call(
-                    post_id,first_segment_sequence_num,last_segment_sequence_num,
-                    model_name,prompt,status,retry_attempts,timestamp
-                 ) VALUES (1,0,-1,'whisper','Whisper transcription job','pending',0,'2026-01-01')",
+        assert_eq!(remaining_ids, vec![11, 12]);
+        let audio_fk: Option<i64> = transaction
+            .query_row(
+                "SELECT model_call_id FROM audio_segment WHERE id=99",
                 [],
+                |row| row.get(0),
             )
             .unwrap();
-        start_transcription_replace_inner(&transaction, 1, &json!(completed_id)).unwrap();
-        let count: i64 = transaction
-            .query_row("SELECT COUNT(*) FROM model_call", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(audio_fk, None);
     }
 
     #[test]

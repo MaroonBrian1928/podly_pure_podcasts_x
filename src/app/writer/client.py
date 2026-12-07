@@ -681,52 +681,33 @@ class WriterClient:
             )
 
     def create(
-        self,
-        model: str,
-        data: dict[str, Any],
-        wait: bool = True,
-        timeout: int | None = None,
+        self, model: str, data: dict[str, Any], wait: bool = True
     ) -> WriteResult | None:
         cmd = WriteCommand(
             id=str(uuid.uuid4()), type=WriteCommandType.CREATE, model=model, data=data
         )
-        return self.submit(cmd, wait=wait, timeout=timeout)
+        return self.submit(cmd, wait=wait)
 
     def update(
-        self,
-        model: str,
-        pk: Any,
-        data: dict[str, Any],
-        wait: bool = True,
-        timeout: int | None = None,
+        self, model: str, pk: Any, data: dict[str, Any], wait: bool = True
     ) -> WriteResult | None:
         data["id"] = pk
         cmd = WriteCommand(
             id=str(uuid.uuid4()), type=WriteCommandType.UPDATE, model=model, data=data
         )
-        return self.submit(cmd, wait=wait, timeout=timeout)
+        return self.submit(cmd, wait=wait)
 
-    def delete(
-        self,
-        model: str,
-        pk: Any,
-        wait: bool = True,
-        timeout: int | None = None,
-    ) -> WriteResult | None:
+    def delete(self, model: str, pk: Any, wait: bool = True) -> WriteResult | None:
         cmd = WriteCommand(
             id=str(uuid.uuid4()),
             type=WriteCommandType.DELETE,
             model=model,
             data={"id": pk},
         )
-        return self.submit(cmd, wait=wait, timeout=timeout)
+        return self.submit(cmd, wait=wait)
 
     def action(
-        self,
-        action_name: str,
-        params: dict[str, Any],
-        wait: bool = True,
-        timeout: int | None = None,
+        self, action_name: str, params: dict[str, Any], wait: bool = True
     ) -> WriteResult | None:
         cmd = WriteCommand(
             id=str(uuid.uuid4()),
@@ -734,7 +715,7 @@ class WriterClient:
             model=None,
             data={"action": action_name, "params": params},
         )
-        return self.submit(cmd, wait=wait, timeout=timeout)
+        return self.submit(cmd, wait=wait)
 
 
 # Singleton instance

@@ -129,6 +129,36 @@ def delete_model_calls_for_post_by_model_name_action(
     return {"deleted": int(deleted or 0)}
 
 
+def _delete_colliding_model_calls(
+    *,
+    post_id: int,
+    model_name: str,
+    first_seq: int,
+    last_seq: int,
+    keep_id: int,
+) -> None:
+    colliding_ids = [
+        row_id
+        for (row_id,) in db.session.query(ModelCall.id)
+        .filter(
+            ModelCall.post_id == post_id,
+            ModelCall.model_name == model_name,
+            ModelCall.first_segment_sequence_num == first_seq,
+            ModelCall.last_segment_sequence_num == last_seq,
+            ModelCall.id != keep_id,
+        )
+        .all()
+    ]
+    if not colliding_ids:
+        return
+    db.session.query(AudioSegment).filter(
+        AudioSegment.model_call_id.in_(colliding_ids)
+    ).update({AudioSegment.model_call_id: None}, synchronize_session=False)
+    db.session.query(ModelCall).filter(ModelCall.id.in_(colliding_ids)).delete(
+        synchronize_session=False
+    )
+
+
 def upsert_whisper_model_call_action(params: dict[str, Any]) -> dict[str, Any]:
     post_id = params.get("post_id")
     model_name = params.get("model_name")
@@ -196,12 +226,13 @@ def upsert_whisper_model_call_action(params: dict[str, Any]) -> dict[str, Any]:
                 raise
 
     if int(last_seq) == -1:
-        db.session.query(ModelCall).filter(
-            ModelCall.post_id == int(post_id),
-            ModelCall.model_name == str(model_name),
-            ModelCall.first_segment_sequence_num == int(first_seq),
-            ModelCall.id != model_call.id,
-        ).delete(synchronize_session=False)
+        _delete_colliding_model_calls(
+            post_id=int(post_id),
+            model_name=str(model_name),
+            first_seq=int(first_seq),
+            last_seq=-1,
+            keep_id=int(model_call.id),
+        )
         model_call.last_segment_sequence_num = -1
 
     for k, v in reset_fields.items():
@@ -363,13 +394,6 @@ def start_transcription_replace_action(params: dict[str, Any]) -> dict[str, Any]
     if model_call_id is not None:
         mc = db.session.get(ModelCall, int(model_call_id))
         if mc is not None:
-            db.session.query(ModelCall).filter(
-                ModelCall.post_id == post_id_i,
-                ModelCall.model_name == mc.model_name,
-                ModelCall.first_segment_sequence_num == 0,
-                ModelCall.last_segment_sequence_num == -1,
-                ModelCall.id != mc.id,
-            ).delete(synchronize_session=False)
             mc.first_segment_sequence_num = 0
             mc.last_segment_sequence_num = -1
             mc.response = None
@@ -477,13 +501,13 @@ def finish_transcription_replace_action(params: dict[str, Any]) -> dict[str, Any
     if model_call_id is not None:
         mc = db.session.get(ModelCall, int(model_call_id))
         if mc is not None:
-            db.session.query(ModelCall).filter(
-                ModelCall.post_id == post_id_i,
-                ModelCall.model_name == mc.model_name,
-                ModelCall.first_segment_sequence_num == 0,
-                ModelCall.last_segment_sequence_num == segment_count - 1,
-                ModelCall.id != mc.id,
-            ).delete(synchronize_session=False)
+            _delete_colliding_model_calls(
+                post_id=post_id_i,
+                model_name=mc.model_name,
+                first_seq=0,
+                last_seq=segment_count - 1,
+                keep_id=int(mc.id),
+            )
             mc.first_segment_sequence_num = 0
             mc.last_segment_sequence_num = segment_count - 1
             mc.response = f"{segment_count} segments transcribed."

@@ -55,6 +55,29 @@ def test_failed_job_uses_step_name_as_error_message(app) -> None:
         assert cancelled.error_message == "Cancelled by operator"
         assert explicit.error_message == "Explicit root cause"
 
+        preserved = ProcessingJob(post_guid="cancelled-preserve", status="running")
+        db.session.add(preserved)
+        db.session.commit()
+        update_job_status_action(
+            {
+                "job_id": preserved.id,
+                "status": "cancelled",
+                "step": 2,
+                "step_name": "Cancelling",
+                "error_message": "Cancelled by user request",
+            }
+        )
+        update_job_status_action(
+            {
+                "job_id": preserved.id,
+                "status": "cancelled",
+                "step": 2,
+                "step_name": "Cancelled",
+            }
+        )
+        db.session.flush()
+        assert preserved.error_message == "Cancelled by user request"
+
 
 def test_clear_post_processing_data_action_clears_chapter_data(app) -> None:
     with app.app_context():

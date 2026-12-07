@@ -265,7 +265,6 @@ class TranscriptionManager:
             finish_action,
             finish_payload,
             wait=True,
-            timeout=300,
         )
         if not finish_res or not finish_res.success:
             raise RuntimeError(
