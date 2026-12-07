@@ -21,6 +21,8 @@
     "delete_model_calls_for_post_by_model_name": {"parity_case": "processor_delete_model_calls_by_name"},
     "delete_user": {"parity_case": "user_delete_removes_related_state"},
     "dequeue_job": {"parity_case": "action_dequeue_job_claim"},
+    "dismiss_all_failed_jobs": {"parity_case": "action_dismiss_all_failed_jobs"},
+    "dismiss_failed_job": {"parity_case": "action_dismiss_failed_job"},
     "ensure_active_run": {"parity_case": "system_ensure_active_run_create"},
     "ensure_user_feed_membership": {"parity_case": "feed_ensure_membership"},
     "finish_transcription_replace": {"parity_case": "processor_finish_transcription_replace_updates_model_and_json"},

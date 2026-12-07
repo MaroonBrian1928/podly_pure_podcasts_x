@@ -23,6 +23,8 @@ pub(super) const JOB_ACTIONS: &[&str] = &[
     "record_ad_windows_count",
     "mark_auto_retry_attempted",
     "reassign_pending_jobs",
+    "dismiss_failed_job",
+    "dismiss_all_failed_jobs",
 ];
 
 pub fn is_job_action(action: &str) -> bool {
@@ -49,6 +51,8 @@ pub fn execute(
         "record_ad_windows_count" => record_ad_windows_count(transaction, params),
         "mark_auto_retry_attempted" => mark_auto_retry_attempted(transaction, params),
         "reassign_pending_jobs" => reassign_pending_jobs(transaction, params),
+        "dismiss_failed_job" => dismiss_failed_job(transaction, params),
+        "dismiss_all_failed_jobs" => dismiss_all_failed_jobs(transaction),
         _ => Err(error(
             "unsupported_action",
             "writer action is not registered",
@@ -458,6 +462,102 @@ fn reassign_pending_jobs(
     Ok(json!(count))
 }
 
+fn dismiss_failed_job(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let job_value = params
+        .get("job_id")
+        .filter(|value| truthy(value))
+        .ok_or_else(|| error("invalid_params", "job_id is required"))?;
+    let job_id = py_string(job_value);
+    let existing = transaction
+        .query_row(
+            "SELECT status, dismissed_at FROM processing_job WHERE id=?1",
+            [&job_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(database_error)?;
+    let Some((status, dismissed_at)) = existing else {
+        return Ok(json!({
+            "job_id": job_id,
+            "found": false,
+            "dismissed": false,
+            "already_dismissed": false,
+        }));
+    };
+    if status != "failed" {
+        return Ok(json!({
+            "job_id": job_id,
+            "found": true,
+            "dismissed": false,
+            "already_dismissed": false,
+            "status": status,
+        }));
+    }
+    if dismissed_at.is_some() {
+        return Ok(json!({
+            "job_id": job_id,
+            "found": true,
+            "dismissed": true,
+            "already_dismissed": true,
+            "status": status,
+        }));
+    }
+    update_job_column(
+        transaction,
+        &job_id,
+        "dismissed_at",
+        SqlValue::Text(database_now()),
+    )?;
+    Ok(json!({
+        "job_id": job_id,
+        "found": true,
+        "dismissed": true,
+        "already_dismissed": false,
+        "status": status,
+    }))
+}
+
+fn dismiss_all_failed_jobs(transaction: &Transaction<'_>) -> RpcActionResult {
+    let count = transaction
+        .execute(
+            "WITH ranked_jobs AS (
+                 SELECT
+                     pj.id,
+                     pj.post_guid,
+                     pj.status,
+                     pj.dismissed_at,
+                     ROW_NUMBER() OVER (
+                         PARTITION BY pj.post_guid
+                         ORDER BY pj.created_at DESC, pj.id DESC
+                     ) AS rn
+                 FROM processing_job pj
+             )
+             UPDATE processing_job
+             SET dismissed_at = ?1
+             WHERE status = 'failed'
+               AND dismissed_at IS NULL
+               AND id IN (
+                   SELECT rj.id
+                   FROM ranked_jobs rj
+                   WHERE rj.rn = 1
+                     AND rj.status = 'failed'
+                     AND rj.dismissed_at IS NULL
+                     AND EXISTS (
+                         SELECT 1
+                         FROM post p
+                         WHERE p.guid = rj.post_guid
+                           AND p.whitelisted = 1
+                     )
+               )",
+            [database_now()],
+        )
+        .map_err(database_error)?;
+    Ok(json!({"dismissed_count": count}))
+}
+
 fn insert_job(
     transaction: &Transaction<'_>,
     data: &Map<String, Value>,
@@ -530,6 +630,7 @@ fn insert_job(
                 | "ad_windows_count"
                 | "had_classification_parse_error"
                 | "auto_retry_attempted"
+                | "dismissed_at"
         ) {
             return Err(error("invalid_params", "invalid job field"));
         }
@@ -654,6 +755,7 @@ fn update_job_column(
             | "had_classification_parse_error"
             | "ad_windows_count"
             | "auto_retry_attempted"
+            | "dismissed_at"
     ) {
         return Err(error("internal_error", "invalid job update column"));
     }

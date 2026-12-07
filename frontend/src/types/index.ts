@@ -123,6 +123,34 @@ export interface JobManagerRun {
 
 export interface JobManagerStatus {
   run: JobManagerRun | null;
+  failed_queue_count?: number;
+}
+
+export interface FailedJobItem {
+  job_id: string;
+  post_guid: string;
+  post_id: number;
+  post_title: string | null;
+  feed_id: number | null;
+  feed_title: string | null;
+  status: string;
+  step: number;
+  step_name: string | null;
+  total_steps: number;
+  progress_percentage: number;
+  created_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  failed_at: string | null;
+  error_message: string | null;
+  attempt_count: number;
+}
+
+export interface FailedJobsResponse {
+  items: FailedJobItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface CleanupPreview {

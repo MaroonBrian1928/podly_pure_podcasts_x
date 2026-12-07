@@ -16,6 +16,10 @@ from app.extensions import db as _db
 from app.extensions import scheduler
 from app.feeds import refresh_feed
 from app.job_manager import JobManager as SingleJobManager
+from app.jobs_manager_run_service import (
+    count_failed_jobs_queue,
+    list_failed_jobs_queue,
+)
 from app.memory_pressure import release_memory_to_os
 from app.models import Feed, JobsManagerRun, ModelCall, Post, ProcessingJob
 from app.writer.client import writer_client
@@ -705,6 +709,122 @@ class JobsManager:
                 "cancelled_count": len(cancelled_job_ids),
                 "message": f"Cancelled {len(cancelled_job_ids)} queued jobs",
             }
+
+    def list_failed_jobs(self, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        """List undismissed latest failed jobs for whitelisted posts."""
+        with _scheduler_app_context():
+            return list_failed_jobs_queue(_db.session, limit=limit, offset=offset)
+
+    def count_failed_jobs(self) -> int:
+        """Count undismissed latest failed jobs for whitelisted posts."""
+        with _scheduler_app_context():
+            return count_failed_jobs_queue(_db.session)
+
+    def dismiss_failed_job(self, job_id: str) -> dict[str, Any]:
+        """Dismiss a single failed job via the writer service."""
+        result = writer_client.action(
+            "dismiss_failed_job",
+            {"job_id": job_id},
+            wait=True,
+        )
+        if not result or not result.success or not isinstance(result.data, dict):
+            error_msg = getattr(result, "error", None) or "Unknown writer error"
+            raise RuntimeError(f"Failed to dismiss job {job_id}: {error_msg}")
+
+        data = result.data
+        if not data.get("found"):
+            return {
+                "status": "error",
+                "error_code": "NOT_FOUND",
+                "message": "Job not found",
+            }
+        if not data.get("dismissed"):
+            job_status = data.get("status")
+            return {
+                "status": "error",
+                "error_code": "NOT_FAILED",
+                "message": f"Only failed jobs can be dismissed (status is {job_status})",
+            }
+        return {
+            "status": "dismissed",
+            "job_id": data.get("job_id", job_id),
+            "already_dismissed": bool(data.get("already_dismissed", False)),
+            "message": "Failed job dismissed",
+        }
+
+    def dismiss_all_failed_jobs(self) -> dict[str, Any]:
+        """Dismiss all currently queued failed jobs via the writer service."""
+        result = writer_client.action("dismiss_all_failed_jobs", {}, wait=True)
+        if not result or not result.success or not isinstance(result.data, dict):
+            error_msg = getattr(result, "error", None) or "Unknown writer error"
+            raise RuntimeError(f"Failed to dismiss failed jobs: {error_msg}")
+
+        dismissed_count = int(result.data.get("dismissed_count", 0))
+        return {
+            "status": "dismissed",
+            "dismissed_count": dismissed_count,
+            "message": f"Dismissed {dismissed_count} failed job{'s' if dismissed_count != 1 else ''}",
+        }
+
+    def retry_all_failed_jobs(
+        self,
+        *,
+        requested_by_user_id: int | None = None,
+        billing_user_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Re-queue all currently queued failed jobs using the standard start path."""
+        post_guids: list[str] = []
+        with _scheduler_app_context():
+            offset = 0
+            page_size = 200
+            while True:
+                page = list_failed_jobs_queue(
+                    _db.session, limit=page_size, offset=offset
+                )
+                items = page["items"]
+                if not items:
+                    break
+                post_guids.extend(item["post_guid"] for item in items)
+                offset += len(items)
+                if offset >= page["total"]:
+                    break
+
+        retried_count = 0
+        skipped_count = 0
+        failed_count = 0
+        job_ids: list[str] = []
+        for post_guid in post_guids:
+            try:
+                start_result = self.start_post_processing(
+                    post_guid,
+                    priority="interactive",
+                    requested_by_user_id=requested_by_user_id,
+                    billing_user_id=billing_user_id,
+                )
+                status = start_result.get("status")
+                if status in {"started", "running"}:
+                    retried_count += 1
+                    job_id = start_result.get("job_id")
+                    if isinstance(job_id, str):
+                        job_ids.append(job_id)
+                elif status in {"skipped", "completed"}:
+                    skipped_count += 1
+                else:
+                    failed_count += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "Failed to retry queued failed post %s: %s", post_guid, exc
+                )
+                failed_count += 1
+
+        return {
+            "status": "ok",
+            "retried_count": retried_count,
+            "skipped_count": skipped_count,
+            "failed_count": failed_count,
+            "job_ids": job_ids,
+            "message": f"Retried {retried_count} failed job{'s' if retried_count != 1 else ''}",
+        }
 
     def cleanup_stale_jobs(self, older_than: timedelta) -> int:
         try:

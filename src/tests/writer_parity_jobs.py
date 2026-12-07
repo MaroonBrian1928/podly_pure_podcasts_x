@@ -35,6 +35,12 @@ _JOBS = (
     ("mark_auto_retry_attempted", "mark_auto_retry_attempted"),
     ("reassign_pending_jobs", "reassign_pending_jobs"),
     ("reassign_pending_jobs", "reassign_pending_jobs_repeat"),
+    ("dismiss_failed_job", "dismiss_failed_job"),
+    ("dismiss_failed_job", "dismiss_failed_job_already_dismissed"),
+    ("dismiss_failed_job", "dismiss_failed_job_non_failed_noop"),
+    ("dismiss_failed_job", "dismiss_failed_job_missing_noop"),
+    ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs"),
+    ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_empty_noop"),
 )
 
 WRITER_DIFFERENTIAL_CASES = (
@@ -223,6 +229,54 @@ WRITER_DIFFERENTIAL_CASES = (
         "owner": "reassign_pending_jobs",
         "source": "src/app/writer/actions/jobs.py:reassign_pending_jobs_action",
     },
+    {
+        "case_id": "action_dismiss_failed_job",
+        "operation": "action",
+        "action": "dismiss_failed_job",
+        "owner_group": "job",
+        "owner": "dismiss_failed_job",
+        "source": "src/app/writer/actions/jobs.py:dismiss_failed_job_action",
+    },
+    {
+        "case_id": "action_dismiss_failed_job_already_dismissed",
+        "operation": "action",
+        "action": "dismiss_failed_job",
+        "owner_group": "job",
+        "owner": "dismiss_failed_job",
+        "source": "src/app/writer/actions/jobs.py:dismiss_failed_job_action",
+    },
+    {
+        "case_id": "action_dismiss_failed_job_non_failed_noop",
+        "operation": "action",
+        "action": "dismiss_failed_job",
+        "owner_group": "job",
+        "owner": "dismiss_failed_job",
+        "source": "src/app/writer/actions/jobs.py:dismiss_failed_job_action",
+    },
+    {
+        "case_id": "action_dismiss_failed_job_missing_noop",
+        "operation": "action",
+        "action": "dismiss_failed_job",
+        "owner_group": "job",
+        "owner": "dismiss_failed_job",
+        "source": "src/app/writer/actions/jobs.py:dismiss_failed_job_action",
+    },
+    {
+        "case_id": "action_dismiss_all_failed_jobs",
+        "operation": "action",
+        "action": "dismiss_all_failed_jobs",
+        "owner_group": "job",
+        "owner": "dismiss_all_failed_jobs",
+        "source": "src/app/writer/actions/jobs.py:dismiss_all_failed_jobs_action",
+    },
+    {
+        "case_id": "action_dismiss_all_failed_jobs_empty_noop",
+        "operation": "action",
+        "action": "dismiss_all_failed_jobs",
+        "owner_group": "job",
+        "owner": "dismiss_all_failed_jobs",
+        "source": "src/app/writer/actions/jobs.py:dismiss_all_failed_jobs_action",
+    },
 )
 
 _SINGLETON_RUN = "jobs-manager-singleton"
@@ -272,15 +326,19 @@ def _insert_job(
     *,
     run_id: str | None = _SINGLETON_RUN,
     created_at: str = "2026-01-02 03:04:05.000000",
+    completed_at: str | None = None,
+    error_message: str | None = None,
+    dismissed_at: str | None = None,
     requested_by_user_id: int | None = 101,
     billing_user_id: int | None = 101,
 ) -> None:
     connection.execute(
         """INSERT INTO processing_job
            (id,jobs_manager_run_id,post_guid,status,current_step,step_name,total_steps,
-            progress_percentage,created_at,requested_by_user_id,billing_user_id,
-            stage_history,ad_windows_count,had_classification_parse_error,auto_retry_attempted)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            progress_percentage,completed_at,error_message,created_at,requested_by_user_id,
+            billing_user_id,stage_history,ad_windows_count,had_classification_parse_error,
+            auto_retry_attempted,dismissed_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             job_id,
             run_id,
@@ -290,6 +348,8 @@ def _insert_job(
             "Queued",
             4,
             0.0,
+            completed_at,
+            error_message,
             created_at,
             requested_by_user_id,
             billing_user_id,
@@ -297,6 +357,7 @@ def _insert_job(
             None,
             0,
             0,
+            dismissed_at,
         ),
     )
 
@@ -315,6 +376,10 @@ def _seed_case(pair: WriterParityPair, case_id: str) -> dict[str, Any]:
         "reassign": "00000000-0000-0000-0000-000000000458",
         "stale_old": "00000000-0000-0000-0000-000000000459",
         "stale_recent": "00000000-0000-0000-0000-000000000460",
+        "dismiss_target": "00000000-0000-0000-0000-000000000461",
+        "dismiss_already": "00000000-0000-0000-0000-000000000462",
+        "dismiss_superseded": "00000000-0000-0000-0000-000000000463",
+        "dismiss_unwhitelisted": "00000000-0000-0000-0000-000000000464",
     }
     stale_reference_time = datetime.now(UTC).replace(tzinfo=None)
     for backend in (pair.python, pair.rust):
@@ -408,6 +473,58 @@ def _seed_case(pair: WriterParityPair, case_id: str) -> dict[str, Any]:
                         else _SINGLETON_RUN
                     ),
                 )
+            elif case_id == "dismiss_failed_job":
+                _insert_job(
+                    connection,
+                    ids["dismiss_target"],
+                    manifest.post_guids[0],
+                    "failed",
+                    created_at="2026-01-04 03:04:05.000000",
+                    completed_at="2026-01-04 03:05:05.000000",
+                    error_message="Whisper timeout",
+                )
+            elif case_id == "dismiss_failed_job_already_dismissed":
+                _insert_job(
+                    connection,
+                    ids["dismiss_already"],
+                    manifest.post_guids[0],
+                    "failed",
+                    created_at="2026-01-04 03:04:05.000000",
+                    completed_at="2026-01-04 03:05:05.000000",
+                    error_message="Already dismissed error",
+                    dismissed_at="2026-01-04 04:00:00.000000",
+                )
+            elif case_id == "dismiss_all_failed_jobs":
+                # Older failed job superseded by dismiss_target (must stay untouched).
+                _insert_job(
+                    connection,
+                    ids["dismiss_superseded"],
+                    manifest.post_guids[0],
+                    "failed",
+                    created_at="2026-01-03 03:04:05.000000",
+                    completed_at="2026-01-03 03:05:05.000000",
+                    error_message="Older failure",
+                )
+                # Latest failed job for whitelisted post_guids[0] (must be dismissed).
+                _insert_job(
+                    connection,
+                    ids["dismiss_target"],
+                    manifest.post_guids[0],
+                    "failed",
+                    created_at="2026-01-04 03:04:05.000000",
+                    completed_at="2026-01-04 03:05:05.000000",
+                    error_message="Latest failure",
+                )
+                # Latest failed job for non-whitelisted post_guids[1] (must stay untouched).
+                _insert_job(
+                    connection,
+                    ids["dismiss_unwhitelisted"],
+                    manifest.post_guids[1],
+                    "failed",
+                    created_at="2026-01-04 03:04:05.000000",
+                    completed_at="2026-01-04 03:05:05.000000",
+                    error_message="Unticked post failure",
+                )
     return ids
 
 
@@ -418,7 +535,12 @@ def _simple_params(case_id: str) -> dict[str, Any] | None:
         return {"older_than_seconds": 86400}
     if case_id == "cleanup_stale_jobs_cutoff_sides":
         return {"older_than_seconds": 120}
-    if case_id in {"clear_all_jobs", "clear_active_jobs"}:
+    if case_id in {
+        "clear_all_jobs",
+        "clear_active_jobs",
+        "dismiss_all_failed_jobs",
+        "dismiss_all_failed_jobs_empty_noop",
+    }:
         return {}
     return None
 
@@ -533,6 +655,14 @@ def _transition_params(  # noqa: PLR0912 - action-specific parameter matrix
         return {"job_id": manifest.job_ids[1]}
     if case_id in {"reassign_pending_jobs", "reassign_pending_jobs_repeat"}:
         return {"run_id": _SINGLETON_RUN}
+    if case_id == "dismiss_failed_job":
+        return {"job_id": ids["dismiss_target"]}
+    if case_id == "dismiss_failed_job_already_dismissed":
+        return {"job_id": ids["dismiss_already"]}
+    if case_id == "dismiss_failed_job_non_failed_noop":
+        return {"job_id": manifest.job_ids[0]}
+    if case_id == "dismiss_failed_job_missing_noop":
+        return {"job_id": manifest.missing_job_id}
     return None
 
 
@@ -592,7 +722,7 @@ def _normalize_time_columns(
         ]
     time_columns: set[str] = set()
     if table == "processing_job":
-        time_columns.update({"started_at", "completed_at"})
+        time_columns.update({"started_at", "completed_at", "dismissed_at"})
     elif table == "jobs_manager_run":
         time_columns.update(
             {"started_at", "completed_at", "updated_at", "counters_reset_at"}
@@ -775,6 +905,18 @@ def _assert_field_effects(case_id: str, jobs: dict[str, dict[str, Any]]) -> None
     elif case_id == "reassign_pending_jobs":
         reassigned = jobs["00000000-0000-0000-0000-000000000458"]
         assert reassigned["jobs_manager_run_id"] == _SINGLETON_RUN
+    elif case_id == "dismiss_failed_job":
+        dismissed = jobs["00000000-0000-0000-0000-000000000461"]
+        assert dismissed["dismissed_at"] is not None
+        assert dismissed["status"] == "failed"
+        assert dismissed["error_message"] == "Whisper timeout"
+    elif case_id == "dismiss_failed_job_already_dismissed":
+        already = jobs["00000000-0000-0000-0000-000000000462"]
+        assert already["dismissed_at"] == "2026-01-04 04:00:00.000000"
+    elif case_id == "dismiss_all_failed_jobs":
+        assert jobs["00000000-0000-0000-0000-000000000461"]["dismissed_at"] is not None
+        assert jobs["00000000-0000-0000-0000-000000000463"]["dismissed_at"] is None
+        assert jobs["00000000-0000-0000-0000-000000000464"]["dismissed_at"] is None
 
 
 def assert_writer_job_parity(observation: dict[str, Any]) -> None:

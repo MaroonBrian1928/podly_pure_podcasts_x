@@ -8,7 +8,7 @@ import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import HomePage from './pages/HomePage';
 import LoginPage from './pages/LoginPage';
 import AudioPlayer from './components/AudioPlayer';
-import { billingApi } from './services/api';
+import { billingApi, jobsApi } from './services/api';
 import { DiagnosticsProvider, useDiagnostics } from './contexts/DiagnosticsContext';
 import ThemeToggle from './components/ThemeToggle';
 import PageTransitionFrame from './components/PageTransitionFrame';
@@ -105,12 +105,22 @@ function AppShell() {
   const desktopNavRef = useRef<HTMLElement>(null);
   const location = useLocation();
   const previousPathnameRef = useRef<string | null>(null);
+  const isAdmin = !requireAuth || user?.role === 'admin';
+  const showJobsNavQuery = status === 'ready' && (!requireAuth || (isAuthenticated && isAdmin));
   const { data: billingSummary } = useQuery({
     queryKey: ['billing', 'summary'],
     queryFn: billingApi.getSummary,
     enabled: !!user && requireAuth && isAuthenticated,
     retry: false,
   });
+  const { data: jobsManagerStatus } = useQuery({
+    queryKey: ['jobs', 'manager-status'],
+    queryFn: jobsApi.getJobManagerStatus,
+    enabled: showJobsNavQuery,
+    refetchInterval: 30_000,
+    retry: false,
+  });
+  const failedQueueCount = jobsManagerStatus?.failed_queue_count ?? 0;
 
   // Close mobile menu on route change
   useEffect(() => {
@@ -163,7 +173,6 @@ function AppShell() {
     );
   }
 
-  const isAdmin = !requireAuth || user?.role === 'admin';
   const showConfigLink = !requireAuth || isAdmin;
   const showJobsLink = !requireAuth || isAdmin;
   const showBillingLink = requireAuth && !isAdmin;
@@ -227,7 +236,18 @@ function AppShell() {
               )}
               {showJobsLink && (
                 <NavLink to="/jobs" className={deskItemClass}>
-                  Jobs
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Jobs</span>
+                    {failedQueueCount > 0 && (
+                      <span
+                        data-testid="jobs-nav-failed-badge"
+                        aria-label={`${failedQueueCount} failed job${failedQueueCount === 1 ? '' : 's'} needing attention`}
+                        className="inline-flex min-w-[1.25rem] items-center justify-center rounded-full bg-danger px-1.5 py-0.5 text-[11px] font-semibold leading-none text-white tabular-nums"
+                      >
+                        {failedQueueCount > 99 ? '99+' : failedQueueCount}
+                      </span>
+                    )}
+                  </span>
                 </NavLink>
               )}
               {showConfigLink && (
@@ -317,7 +337,18 @@ function AppShell() {
                     )}
                     {showJobsLink && (
                       <NavLink to="/jobs" className={({ isActive }) => `block ${navItemClass({ isActive })}`}>
-                        Jobs
+                        <span className="inline-flex items-center justify-between gap-2 w-full">
+                          <span>Jobs</span>
+                          {failedQueueCount > 0 && (
+                            <span
+                              data-testid="jobs-mobile-nav-failed-badge"
+                              aria-label={`${failedQueueCount} failed job${failedQueueCount === 1 ? '' : 's'} needing attention`}
+                              className="inline-flex min-w-[1.25rem] items-center justify-center rounded-full bg-danger px-1.5 py-0.5 text-[11px] font-semibold leading-none text-white tabular-nums"
+                            >
+                              {failedQueueCount > 99 ? '99+' : failedQueueCount}
+                            </span>
+                          )}
+                        </span>
                       </NavLink>
                     )}
                     {showConfigLink && (

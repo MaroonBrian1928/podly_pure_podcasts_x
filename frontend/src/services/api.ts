@@ -7,6 +7,7 @@ import type {
   Job,
   JobManagerStatus,
   JobStageEvent,
+  FailedJobsResponse,
   CleanupPreview,
   CleanupRunResult,
   CombinedConfig,
@@ -935,6 +936,35 @@ export const jobsApi = {
   },
   getAllJobs: async (limit: number = 200): Promise<Job[]> => {
     const response = await api.get('/api/jobs/all', { params: { limit } });
+    return response.data;
+  },
+  getFailedJobs: async (limit: number = 50, offset: number = 0): Promise<FailedJobsResponse> => {
+    const response = await api.get('/api/jobs/failed', { params: { limit, offset } });
+    return response.data;
+  },
+  dismissJob: async (
+    jobId: string
+  ): Promise<{ status: string; job_id: string; already_dismissed?: boolean; message: string }> => {
+    const response = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/dismiss`);
+    return response.data;
+  },
+  dismissAllFailedJobs: async (): Promise<{
+    status: string;
+    dismissed_count: number;
+    message: string;
+  }> => {
+    const response = await api.post('/api/jobs/failed/dismiss-all');
+    return response.data;
+  },
+  retryAllFailedJobs: async (): Promise<{
+    status: string;
+    retried_count: number;
+    skipped_count: number;
+    failed_count: number;
+    job_ids: string[];
+    message: string;
+  }> => {
+    const response = await api.post('/api/jobs/failed/retry-all');
     return response.data;
   },
   cancelJob: async (jobId: string): Promise<{ status: string; job_id: string; message: string }> => {

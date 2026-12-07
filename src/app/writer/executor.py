@@ -79,6 +79,12 @@ class CommandExecutor:
         self.register_action(
             "reassign_pending_jobs", writer_actions.reassign_pending_jobs_action
         )
+        self.register_action(
+            "dismiss_failed_job", writer_actions.dismiss_failed_job_action
+        )
+        self.register_action(
+            "dismiss_all_failed_jobs", writer_actions.dismiss_all_failed_jobs_action
+        )
         self.register_action("refresh_feed", writer_actions.refresh_feed_action)
         self.register_action("add_feed", writer_actions.add_feed_action)
         self.register_action(

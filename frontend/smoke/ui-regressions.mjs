@@ -138,11 +138,19 @@ async function openPage(viewport) {
   await page.route('**/api/jobs/active*', (r) => r.fulfill({ json: jobs }));
   await page.route('**/api/config', (r) => r.fulfill({ json: config }));
   await page.route('**/api/jobs/all*', (r) => r.fulfill({ json: jobs }));
+  await page.route('**/api/jobs/failed*', (r) =>
+    r.fulfill({ json: { items: [], total: 0, limit: 50, offset: 0 } })
+  );
   await page.route('**/api/jobs/cleanup/preview', (r) =>
     r.fulfill({ json: { count: 0, cutoff_utc: '2026-10-01T00:00:00', retention_days: 14 } })
   );
   await page.route('**/api/job-manager/status', (r) =>
-    r.fulfill({ json: { total_jobs: 0, run_id: null, queued_jobs: 0, running_jobs: 0, workers: 0 } })
+    r.fulfill({
+      json: {
+        run: null,
+        failed_queue_count: 0,
+      },
+    })
   );
   return { context, page, pageErrors };
 }
@@ -264,6 +272,97 @@ await scenario('jobs page (desktop)', { width: 1280, height: 600 }, async (page)
   await page.getByText('Episode 4', { exact: true }).first().waitFor({ timeout: 15000 });
   await settle(page);
   await expectWheelScrolls(page, page.locator('main'), page.getByText('Episode 4', { exact: true }).first(), 'jobs page');
+});
+
+await scenario('jobs page needs attention queue (desktop)', { width: 1280, height: 720 }, async (page) => {
+  let queue = [
+    {
+      job_id: 'fail-1',
+      post_guid: 'guid-fail-1',
+      post_id: 101,
+      post_title: 'Broken Episode One',
+      feed_id: 1,
+      feed_title: 'Mock Feed',
+      status: 'failed',
+      step: 2,
+      step_name: 'Transcribing',
+      total_steps: 4,
+      progress_percentage: 50,
+      created_at: '2026-10-01T10:00:00',
+      started_at: '2026-10-01T10:00:05',
+      completed_at: '2026-10-01T10:05:00',
+      failed_at: '2026-10-01T10:05:00',
+      error_message: 'Long Whisper failure detail. '.repeat(12),
+      attempt_count: 2,
+    },
+    {
+      job_id: 'fail-2',
+      post_guid: 'guid-fail-2',
+      post_id: 102,
+      post_title: 'Broken Episode Two',
+      feed_id: 1,
+      feed_title: 'Mock Feed',
+      status: 'failed',
+      step: 3,
+      step_name: 'Classifying ads',
+      total_steps: 4,
+      progress_percentage: 75,
+      created_at: '2026-10-01T09:00:00',
+      started_at: '2026-10-01T09:00:05',
+      completed_at: '2026-10-01T09:02:00',
+      failed_at: '2026-10-01T09:02:00',
+      error_message: 'Rate limit exceeded',
+      attempt_count: 1,
+    },
+  ];
+  let dismissedId = null;
+  let retriedGuid = null;
+
+  await page.route('**/api/jobs/failed*', (r) =>
+    r.fulfill({ json: { items: queue, total: queue.length, limit: 50, offset: 0 } })
+  );
+  await page.route('**/api/job-manager/status', (r) =>
+    r.fulfill({ json: { run: null, failed_queue_count: queue.length } })
+  );
+  await page.route('**/api/jobs/*/dismiss', (r) => {
+    const match = r.request().url().match(/\/api\/jobs\/([^/]+)\/dismiss/);
+    dismissedId = match ? decodeURIComponent(match[1]) : null;
+    queue = queue.filter((item) => item.job_id !== dismissedId);
+    return r.fulfill({ json: { status: 'dismissed', job_id: dismissedId, message: 'Failed job dismissed' } });
+  });
+  await page.route('**/api/posts/*/process', (r) => {
+    const match = r.request().url().match(/\/api\/posts\/([^/]+)\/process/);
+    retriedGuid = match ? decodeURIComponent(match[1]) : null;
+    queue = queue.filter((item) => item.post_guid !== retriedGuid);
+    return r.fulfill({ json: { status: 'started', job_id: 'retry-job-1', message: 'Started' } });
+  });
+
+  await page.goto(`${base}/`);
+  const navBadge = page.getByTestId('jobs-nav-failed-badge');
+  await navBadge.waitFor({ timeout: 10000 });
+  check((await navBadge.textContent())?.trim() === '2', 'Jobs nav badge shows failed queue count 2');
+
+  await page.getByRole('link', { name: /Jobs/ }).first().click();
+  const section = page.getByRole('region', { name: 'Needs attention' });
+  await section.waitFor({ timeout: 10000 });
+  check(await section.getByRole('link', { name: 'Broken Episode One' }).isVisible(), 'Needs attention links to episode feed');
+
+  // Expand and collapse long error message
+  await section.getByRole('button', { name: 'Show more' }).click();
+  check(await section.getByRole('button', { name: 'Show less' }).isVisible(), 'Long error message toggles open');
+  await section.getByRole('button', { name: 'Show less' }).click();
+
+  // Dismiss first row
+  await section.getByRole('button', { name: 'Dismiss', exact: true }).first().click();
+  await page.waitForFunction(() => !document.body.innerText.includes('Broken Episode One'));
+  check(dismissedId === 'fail-1', 'Dismiss calls /api/jobs/fail-1/dismiss');
+  check((await navBadge.textContent())?.trim() === '1', 'Nav badge decrements to 1 after dismiss');
+
+  // Retry remaining row
+  await section.getByRole('button', { name: 'Retry', exact: true }).first().click();
+  await page.waitForFunction(() => !document.body.innerText.includes('Needs attention'));
+  check(retriedGuid === 'guid-fail-2', 'Retry calls /api/posts/guid-fail-2/process');
+  check((await navBadge.count()) === 0, 'Nav badge disappears when queue is empty');
 });
 
 await scenario('config page (desktop)', { width: 1280, height: 400 }, async (page) => {

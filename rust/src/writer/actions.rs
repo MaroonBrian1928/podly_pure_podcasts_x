@@ -99,6 +99,8 @@ impl ActionRegistry {
                         | "record_ad_windows_count"
                         | "mark_auto_retry_attempted"
                         | "reassign_pending_jobs"
+                        | "dismiss_failed_job"
+                        | "dismiss_all_failed_jobs"
                         | "upsert_model_call"
                         | "delete_model_calls_for_post_by_model_name"
                         | "upsert_whisper_model_call"

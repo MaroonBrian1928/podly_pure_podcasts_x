@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import text
+
 from app.extensions import db
 from app.job_stage_history import initial_stage_history
 from app.jobs_manager_run_service import recalculate_run_counts
@@ -344,3 +346,99 @@ def reassign_pending_jobs_action(params: dict[str, Any]) -> int:
         recalculate_run_counts(db.session)
 
     return reassigned
+
+
+_FAILED_QUEUE_JOB_IDS_SQL = text(
+    """
+    WITH ranked_jobs AS (
+        SELECT
+            pj.id,
+            pj.post_guid,
+            pj.status,
+            pj.dismissed_at,
+            ROW_NUMBER() OVER (
+                PARTITION BY pj.post_guid
+                ORDER BY pj.created_at DESC, pj.id DESC
+            ) AS rn
+        FROM processing_job pj
+    )
+    SELECT rj.id
+    FROM ranked_jobs rj
+    WHERE rj.rn = 1
+      AND rj.status = 'failed'
+      AND rj.dismissed_at IS NULL
+      AND EXISTS (
+          SELECT 1
+          FROM post p
+          WHERE p.guid = rj.post_guid
+            AND p.whitelisted = 1
+      )
+    """
+)
+
+
+def dismiss_failed_job_action(params: dict[str, Any]) -> dict[str, Any]:
+    """Dismiss a single failed ProcessingJob from the Needs Attention queue.
+
+    Only sets ``processing_job.dismissed_at``; leaves status, error_message,
+    run counters, post state, and all other fields untouched.
+    """
+    job_id = params.get("job_id")
+    if not job_id:
+        raise ValueError("job_id is required")
+
+    job_id_str = str(job_id)
+    job = db.session.get(ProcessingJob, job_id_str)
+    if not job:
+        return {
+            "job_id": job_id_str,
+            "found": False,
+            "dismissed": False,
+            "already_dismissed": False,
+        }
+
+    if job.status != "failed":
+        return {
+            "job_id": job.id,
+            "found": True,
+            "dismissed": False,
+            "already_dismissed": False,
+            "status": job.status,
+        }
+
+    if job.dismissed_at is not None:
+        return {
+            "job_id": job.id,
+            "found": True,
+            "dismissed": True,
+            "already_dismissed": True,
+            "status": job.status,
+        }
+
+    job.dismissed_at = datetime.now(UTC).replace(tzinfo=None)
+    return {
+        "job_id": job.id,
+        "found": True,
+        "dismissed": True,
+        "already_dismissed": False,
+        "status": job.status,
+    }
+
+
+def dismiss_all_failed_jobs_action(params: dict[str, Any]) -> dict[str, Any]:
+    """Dismiss every currently queued failed job (latest job per whitelisted post).
+
+    Only sets ``processing_job.dismissed_at``; leaves all other fields untouched.
+    """
+    del params
+    job_ids = [row[0] for row in db.session.execute(_FAILED_QUEUE_JOB_IDS_SQL).all()]
+    if not job_ids:
+        return {"dismissed_count": 0}
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    updated = ProcessingJob.query.filter(
+        ProcessingJob.id.in_(job_ids),
+        ProcessingJob.status == "failed",
+        ProcessingJob.dismissed_at.is_(None),
+    ).update({"dismissed_at": now}, synchronize_session=False)
+    return {"dismissed_count": int(updated)}

@@ -199,6 +199,7 @@ struct JobsCommand {
 enum JobsSubcommand {
     Active(JobsListArgs),
     All(JobsListArgs),
+    Failed(JobsFailedArgs),
     Status(JobsStatusArgs),
 }
 
@@ -208,6 +209,16 @@ struct JobsListArgs {
     db: PathBuf,
     #[arg(long, default_value_t = 100)]
     limit: i64,
+}
+
+#[derive(Args)]
+struct JobsFailedArgs {
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long, default_value_t = 50)]
+    limit: i64,
+    #[arg(long, default_value_t = 0)]
+    offset: i64,
 }
 
 #[derive(Args)]
@@ -825,6 +836,7 @@ fn run() -> Result<()> {
         Commands::Jobs(jobs) => match jobs.command {
             JobsSubcommand::Active(args) => print_json(&render_jobs(args, true)?),
             JobsSubcommand::All(args) => print_json(&render_jobs(args, false)?),
+            JobsSubcommand::Failed(args) => print_json(&render_failed_jobs(args)?),
             JobsSubcommand::Status(args) => print_json(&render_jobs_status(args)?),
         },
         Commands::Posts(posts) => match posts.command {
@@ -3825,6 +3837,134 @@ fn load_llm_max_retry_attempts(conn: &Connection) -> Option<i64> {
     .flatten()
 }
 
+const FAILED_QUEUE_COUNT_SQL: &str = "
+    WITH ranked_jobs AS (
+        SELECT
+            pj.id,
+            pj.post_guid,
+            pj.status,
+            pj.dismissed_at,
+            ROW_NUMBER() OVER (
+                PARTITION BY pj.post_guid
+                ORDER BY pj.created_at DESC, pj.id DESC
+            ) AS rn
+        FROM processing_job pj
+    )
+    SELECT COUNT(*)
+    FROM ranked_jobs rj
+    WHERE rj.rn = 1
+      AND rj.status = 'failed'
+      AND rj.dismissed_at IS NULL
+      AND EXISTS (
+          SELECT 1
+          FROM post p
+          WHERE p.guid = rj.post_guid
+            AND p.whitelisted = 1
+      )
+";
+
+fn count_failed_jobs_queue(conn: &Connection) -> Result<i64> {
+    let count: i64 = conn.query_row(FAILED_QUEUE_COUNT_SQL, [], |row| row.get(0))?;
+    Ok(count)
+}
+
+fn render_failed_jobs(args: JobsFailedArgs) -> Result<Value> {
+    let conn = open_readonly_sqlite(&args.db)?;
+    let limit = args.limit.clamp(1, 200);
+    let offset = args.offset.max(0);
+    let total = count_failed_jobs_queue(&conn)?;
+    let mut stmt = conn.prepare(
+        "WITH ranked_jobs AS (
+             SELECT
+                 pj.id,
+                 pj.post_guid,
+                 pj.status,
+                 pj.current_step,
+                 pj.step_name,
+                 pj.total_steps,
+                 pj.progress_percentage,
+                 pj.created_at,
+                 pj.started_at,
+                 pj.completed_at,
+                 pj.error_message,
+                 pj.dismissed_at,
+                 ROW_NUMBER() OVER (
+                     PARTITION BY pj.post_guid
+                     ORDER BY pj.created_at DESC, pj.id DESC
+                 ) AS rn,
+                 COUNT(*) OVER (PARTITION BY pj.post_guid) AS attempt_count
+             FROM processing_job pj
+         ),
+         queue_jobs AS (
+             SELECT
+                 rj.*,
+                 (
+                     SELECT p.id
+                     FROM post p
+                     WHERE p.guid = rj.post_guid
+                       AND p.whitelisted = 1
+                     ORDER BY p.id ASC
+                     LIMIT 1
+                 ) AS matched_post_id
+             FROM ranked_jobs rj
+             WHERE rj.rn = 1
+               AND rj.status = 'failed'
+               AND rj.dismissed_at IS NULL
+         )
+         SELECT
+             qj.id,
+             qj.post_guid,
+             p.id AS post_id,
+             p.title AS post_title,
+             p.feed_id,
+             f.title AS feed_title,
+             qj.status,
+             qj.current_step,
+             qj.step_name,
+             qj.total_steps,
+             qj.progress_percentage,
+             qj.created_at,
+             qj.started_at,
+             qj.completed_at,
+             COALESCE(qj.completed_at, qj.started_at, qj.created_at) AS failed_at,
+             qj.error_message,
+             qj.attempt_count
+         FROM queue_jobs qj
+         INNER JOIN post p ON p.id = qj.matched_post_id
+         LEFT JOIN feed f ON f.id = p.feed_id
+         ORDER BY COALESCE(qj.completed_at, qj.started_at, qj.created_at) DESC, qj.id DESC
+         LIMIT ?1 OFFSET ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![limit, offset], |row| {
+        Ok(json!({
+            "job_id": row.get::<_, String>(0)?,
+            "post_guid": row.get::<_, String>(1)?,
+            "post_id": row.get::<_, i64>(2)?,
+            "post_title": row.get::<_, Option<String>>(3)?,
+            "feed_id": row.get::<_, Option<i64>>(4)?,
+            "feed_title": row.get::<_, Option<String>>(5)?,
+            "status": row.get::<_, String>(6)?,
+            "step": row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+            "step_name": row.get::<_, Option<String>>(8)?,
+            "total_steps": row.get::<_, Option<i64>>(9)?.unwrap_or(4),
+            "progress_percentage": row.get::<_, Option<f64>>(10)?.unwrap_or(0.0),
+            "created_at": row.get::<_, Option<String>>(11)?.map(|value| sqlite_datetime_to_iso(&value)),
+            "started_at": row.get::<_, Option<String>>(12)?.map(|value| sqlite_datetime_to_iso(&value)),
+            "completed_at": row.get::<_, Option<String>>(13)?.map(|value| sqlite_datetime_to_iso(&value)),
+            "failed_at": row.get::<_, Option<String>>(14)?.map(|value| sqlite_datetime_to_iso(&value)),
+            "error_message": row.get::<_, Option<String>>(15)?,
+            "attempt_count": row.get::<_, Option<i64>>(16)?.unwrap_or(1),
+        }))
+    })?;
+    let items: Vec<Value> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }))
+}
+
 const JOBS_MANAGER_SINGLETON_RUN_ID: &str = "jobs-manager-singleton";
 
 // Read-only equivalent of `build_run_status_snapshot` in
@@ -3834,6 +3974,7 @@ const JOBS_MANAGER_SINGLETON_RUN_ID: &str = "jobs-manager-singleton";
 // fall through to either implementation.
 fn render_jobs_status(args: JobsStatusArgs) -> Result<Value> {
     let conn = open_readonly_sqlite(&args.db)?;
+    let failed_queue_count = count_failed_jobs_queue(&conn)?;
 
     let run = conn.query_row(
         "SELECT id, status, trigger, started_at, completed_at, updated_at,
@@ -3867,10 +4008,15 @@ fn render_jobs_status(args: JobsStatusArgs) -> Result<Value> {
         context_json_raw,
     ) = match run {
         Ok(values) => values,
-        // The Python jobs-manager-status route returns `{"run": null}` when
-        // the singleton row hasn't been created yet; mirror that shape so
+        // The Python jobs-manager-status route returns `{"run": null, "failed_queue_count": N}`
+        // when the singleton row hasn't been created yet; mirror that shape so
         // callers can pass our payload through unchanged.
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(json!({ "run": Value::Null })),
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Ok(json!({
+                "run": Value::Null,
+                "failed_queue_count": failed_queue_count,
+            }))
+        }
         Err(err) => return Err(err.into()),
     };
 
@@ -3939,7 +4085,8 @@ fn render_jobs_status(args: JobsStatusArgs) -> Result<Value> {
             "context": context_value,
             "counters_reset_at": counters_reset_at.map(|value| sqlite_datetime_to_iso(&value)),
             "progress_percentage": progress_percentage,
-        }
+        },
+        "failed_queue_count": failed_queue_count,
     }))
 }
 
@@ -8854,6 +9001,13 @@ mod tests {
                 counters_reset_at TEXT,
                 context_json TEXT
             );
+            CREATE TABLE post (
+                id INTEGER PRIMARY KEY,
+                feed_id INTEGER NOT NULL,
+                guid TEXT NOT NULL,
+                title TEXT NOT NULL,
+                whitelisted INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE processing_job (
                 id TEXT PRIMARY KEY,
                 jobs_manager_run_id TEXT,
@@ -8867,22 +9021,24 @@ mod tests {
                 completed_at TEXT,
                 error_message TEXT,
                 created_at TEXT,
-                stage_history TEXT
+                stage_history TEXT,
+                dismissed_at TEXT
             );
+            INSERT INTO post VALUES (1, 1, 'g5', 'Failed Ep', 1), (2, 1, 'g6', 'Cancelled Ep', 1);
             INSERT INTO jobs_manager_run VALUES (
                 'jobs-manager-singleton', 'running', 'manual',
                 '2026-05-08 12:00:00', NULL, '2026-05-08 12:00:30',
                 '2026-05-08 12:00:00', '{\"last_trigger\":\"manual\"}'
             );
             INSERT INTO processing_job VALUES
-                ('j1', 'jobs-manager-singleton', 'g1', 'running', 2, 'Work', 4, 50.0, '2026-05-08 12:00:00', NULL, NULL, '2026-05-08 12:00:00', NULL),
-                ('j2', 'jobs-manager-singleton', 'g2', 'pending', 0, 'Queued', 4, 0.0, NULL, NULL, NULL, '2026-05-08 12:00:10', NULL),
-                ('j3', 'jobs-manager-singleton', 'g3', 'completed', 4, 'Done', 4, 100.0, '2026-05-08 12:00:00', '2026-05-08 12:00:20', NULL, '2026-05-08 12:00:00', NULL),
-                ('j4', 'jobs-manager-singleton', 'g4', 'skipped', 4, 'Skipped', 4, 100.0, NULL, '2026-05-08 12:00:25', NULL, '2026-05-08 12:00:00', NULL),
-                ('j5', 'jobs-manager-singleton', 'g5', 'failed', 2, 'Failed', 4, 50.0, '2026-05-08 12:00:00', '2026-05-08 12:00:15', 'boom', '2026-05-08 12:00:00', NULL),
-                ('j6', 'jobs-manager-singleton', 'g6', 'cancelled', 0, 'Cancelled', 4, 0.0, NULL, '2026-05-08 12:00:18', 'stopped', '2026-05-08 12:00:00', NULL),
-                ('j7', 'other-run', 'g7', 'running', 1, 'Work', 4, 25.0, NULL, NULL, NULL, '2026-05-08 12:00:00', NULL),
-                ('j8', 'jobs-manager-singleton', 'g8', 'pending', 0, 'Queued', 4, 0.0, NULL, NULL, NULL, '2026-05-08 11:59:00', NULL);",
+                ('j1', 'jobs-manager-singleton', 'g1', 'running', 2, 'Work', 4, 50.0, '2026-05-08 12:00:00', NULL, NULL, '2026-05-08 12:00:00', NULL, NULL),
+                ('j2', 'jobs-manager-singleton', 'g2', 'pending', 0, 'Queued', 4, 0.0, NULL, NULL, NULL, '2026-05-08 12:00:10', NULL, NULL),
+                ('j3', 'jobs-manager-singleton', 'g3', 'completed', 4, 'Done', 4, 100.0, '2026-05-08 12:00:00', '2026-05-08 12:00:20', NULL, '2026-05-08 12:00:00', NULL, NULL),
+                ('j4', 'jobs-manager-singleton', 'g4', 'skipped', 4, 'Skipped', 4, 100.0, NULL, '2026-05-08 12:00:25', NULL, '2026-05-08 12:00:00', NULL, NULL),
+                ('j5', 'jobs-manager-singleton', 'g5', 'failed', 2, 'Failed', 4, 50.0, '2026-05-08 12:00:00', '2026-05-08 12:00:15', 'boom', '2026-05-08 12:00:00', NULL, NULL),
+                ('j6', 'jobs-manager-singleton', 'g6', 'cancelled', 0, 'Cancelled', 4, 0.0, NULL, '2026-05-08 12:00:18', 'stopped', '2026-05-08 12:00:00', NULL, NULL),
+                ('j7', 'other-run', 'g7', 'running', 1, 'Work', 4, 25.0, NULL, NULL, NULL, '2026-05-08 12:00:00', NULL, NULL),
+                ('j8', 'jobs-manager-singleton', 'g8', 'pending', 0, 'Queued', 4, 0.0, NULL, NULL, NULL, '2026-05-08 11:59:00', NULL, NULL);",
         )
         .unwrap();
         drop(conn);
@@ -8891,6 +9047,7 @@ mod tests {
             db: db_path.clone(),
         })
         .unwrap();
+        assert_eq!(response["failed_queue_count"], 1);
         let run = response["run"].as_object().unwrap();
         assert_eq!(run["id"], "jobs-manager-singleton");
         // running > 0 → status "running"; idle override only kicks in when
@@ -8926,12 +9083,18 @@ mod tests {
                 started_at TEXT, completed_at TEXT, updated_at TEXT,
                 counters_reset_at TEXT, context_json TEXT
             );
+            CREATE TABLE post (
+                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL,
+                guid TEXT NOT NULL, title TEXT NOT NULL,
+                whitelisted INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE processing_job (
                 id TEXT PRIMARY KEY, jobs_manager_run_id TEXT,
                 post_guid TEXT NOT NULL, status TEXT NOT NULL,
                 current_step INTEGER, step_name TEXT, total_steps INTEGER,
                 progress_percentage REAL, started_at TEXT, completed_at TEXT,
-                error_message TEXT, created_at TEXT, stage_history TEXT
+                error_message TEXT, created_at TEXT, stage_history TEXT,
+                dismissed_at TEXT
             );",
         )
         .unwrap();
@@ -8939,6 +9102,7 @@ mod tests {
 
         let response = render_jobs_status(JobsStatusArgs { db: db_path }).unwrap();
         assert_eq!(response["run"], Value::Null);
+        assert_eq!(response["failed_queue_count"], 0);
     }
 
     #[test]
@@ -8952,12 +9116,18 @@ mod tests {
                 started_at TEXT, completed_at TEXT, updated_at TEXT,
                 counters_reset_at TEXT, context_json TEXT
             );
+            CREATE TABLE post (
+                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL,
+                guid TEXT NOT NULL, title TEXT NOT NULL,
+                whitelisted INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE processing_job (
                 id TEXT PRIMARY KEY, jobs_manager_run_id TEXT,
                 post_guid TEXT NOT NULL, status TEXT NOT NULL,
                 current_step INTEGER, step_name TEXT, total_steps INTEGER,
                 progress_percentage REAL, started_at TEXT, completed_at TEXT,
-                error_message TEXT, created_at TEXT, stage_history TEXT
+                error_message TEXT, created_at TEXT, stage_history TEXT,
+                dismissed_at TEXT
             );
             INSERT INTO jobs_manager_run VALUES (
                 'jobs-manager-singleton', 'running', 'manual',
@@ -8967,12 +9137,13 @@ mod tests {
             INSERT INTO processing_job VALUES
                 ('j1', 'jobs-manager-singleton', 'g1', 'completed', 4, 'Done', 4, 100.0,
                     '2026-05-08 12:00:00', '2026-05-08 12:00:20', NULL,
-                    '2026-05-08 12:00:00', NULL);",
+                    '2026-05-08 12:00:00', NULL, NULL);",
         )
         .unwrap();
         drop(conn);
 
         let response = render_jobs_status(JobsStatusArgs { db: db_path }).unwrap();
+        assert_eq!(response["failed_queue_count"], 0);
         let run = response["run"].as_object().unwrap();
         // No queued/running jobs left → idle override regardless of what
         // status the run row carries.
@@ -8982,6 +9153,79 @@ mod tests {
         assert_eq!(run["running_jobs"], 0);
         // 1/1 * 100 = 100.0
         assert!((run["progress_percentage"].as_f64().unwrap() - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn jobs_failed_applies_dead_letter_queue_rules_and_paging() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("podly.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE feed (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+             CREATE TABLE post (
+                 id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL,
+                 guid TEXT NOT NULL, title TEXT NOT NULL,
+                 whitelisted INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE processing_job (
+                 id TEXT PRIMARY KEY, jobs_manager_run_id TEXT,
+                 post_guid TEXT NOT NULL, status TEXT NOT NULL,
+                 current_step INTEGER, step_name TEXT, total_steps INTEGER,
+                 progress_percentage REAL, started_at TEXT, completed_at TEXT,
+                 error_message TEXT, created_at TEXT, dismissed_at TEXT
+             );
+             INSERT INTO feed VALUES (10, 'Show A');
+             INSERT INTO post VALUES
+                 (1, 10, 'g-failed-latest', 'Ep 1', 1),
+                 (2, 10, 'g-reappeared', 'Ep 2', 1),
+                 (3, 10, 'g-dismissed', 'Ep 3', 1),
+                 (4, 10, 'g-superseded', 'Ep 4', 1),
+                 (5, 10, 'g-skipped', 'Ep 5', 1),
+                 (6, 10, 'g-cancelled', 'Ep 6', 1),
+                 (7, 10, 'g-unwhitelisted', 'Ep 7', 0);
+             INSERT INTO processing_job VALUES
+                 ('j-old-1', NULL, 'g-failed-latest', 'failed', 1, 'Download', 4, 25.0, '2026-05-08 10:00:00', '2026-05-08 10:01:00', 'old err', '2026-05-08 10:00:00', NULL),
+                 ('j-new-1', NULL, 'g-failed-latest', 'failed', 2, 'Transcribing', 4, 50.0, '2026-05-08 11:00:00', '2026-05-08 11:02:00', 'timeout', '2026-05-08 11:00:00', NULL),
+                 ('j-old-2', NULL, 'g-reappeared', 'failed', 2, 'Transcribing', 4, 50.0, '2026-05-08 10:00:00', '2026-05-08 10:05:00', 'first', '2026-05-08 10:00:00', '2026-05-08 10:10:00'),
+                 ('j-new-2', NULL, 'g-reappeared', 'failed', 3, 'Classifying', 4, 75.0, '2026-05-08 12:00:00', '2026-05-08 12:05:00', 'second', '2026-05-08 12:00:00', NULL),
+                 ('j-dis', NULL, 'g-dismissed', 'failed', 2, 'Transcribing', 4, 50.0, '2026-05-08 11:00:00', '2026-05-08 11:05:00', 'ignored', '2026-05-08 11:00:00', '2026-05-08 11:06:00'),
+                 ('j-sup-1', NULL, 'g-superseded', 'failed', 2, 'Transcribing', 4, 50.0, '2026-05-08 10:00:00', '2026-05-08 10:05:00', 'err', '2026-05-08 10:00:00', NULL),
+                 ('j-sup-2', NULL, 'g-superseded', 'completed', 4, 'Done', 4, 100.0, '2026-05-08 11:00:00', '2026-05-08 11:05:00', NULL, '2026-05-08 11:00:00', NULL),
+                 ('j-skip', NULL, 'g-skipped', 'skipped', 4, 'Skipped', 4, 100.0, NULL, '2026-05-08 11:05:00', NULL, '2026-05-08 11:00:00', NULL),
+                 ('j-cancel', NULL, 'g-cancelled', 'cancelled', 0, 'Cancelled', 4, 0.0, NULL, '2026-05-08 11:05:00', 'cancelled', '2026-05-08 11:00:00', NULL),
+                 ('j-unwl', NULL, 'g-unwhitelisted', 'failed', 1, 'Download', 4, 25.0, '2026-05-08 12:30:00', '2026-05-08 12:31:00', 'nope', '2026-05-08 12:30:00', NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let page1 = render_failed_jobs(JobsFailedArgs {
+            db: db_path.clone(),
+            limit: 1,
+            offset: 0,
+        })
+        .unwrap();
+        assert_eq!(page1["total"], 2);
+        assert_eq!(page1["limit"], 1);
+        assert_eq!(page1["offset"], 0);
+        let items1 = page1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 1);
+        assert_eq!(items1[0]["job_id"], "j-new-2");
+        assert_eq!(items1[0]["feed_id"], 10);
+        assert_eq!(items1[0]["feed_title"], "Show A");
+        assert_eq!(items1[0]["attempt_count"], 2);
+        assert_eq!(items1[0]["failed_at"], "2026-05-08T12:05:00");
+
+        let page2 = render_failed_jobs(JobsFailedArgs {
+            db: db_path,
+            limit: 1,
+            offset: 1,
+        })
+        .unwrap();
+        assert_eq!(page2["total"], 2);
+        let items2 = page2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 1);
+        assert_eq!(items2[0]["job_id"], "j-new-1");
+        assert_eq!(items2[0]["attempt_count"], 2);
     }
 
     fn seg(seq: i64, start: f64, end: f64) -> StatsTranscriptSegmentRow {
