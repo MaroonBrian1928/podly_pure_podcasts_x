@@ -37,6 +37,12 @@ def _apply_existing_post_updates(
         for field_name in ("guid", "title", "description", "image_url", "duration"):
             if field_name not in post_update:
                 continue
+            if field_name == "guid" and post_update["guid"] != post.guid:
+                # Jobs reference posts by guid; repoint them so the repaired
+                # post keeps its job history and isn't re-queued as job-less.
+                ProcessingJob.query.filter_by(post_guid=post.guid).update(
+                    {"post_guid": post_update["guid"]}, synchronize_session=False
+                )
             setattr(post, field_name, post_update[field_name])
             updated = True
 

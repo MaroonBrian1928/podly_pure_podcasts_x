@@ -383,6 +383,14 @@ def _params(case_id: str, pair: WriterParityPair) -> dict[str, Any]:
                 }
             ],
         },
+        "feed_refresh_repaired_guid_relinks_jobs": lambda: {
+            "feed_id": feed_id,
+            "updates": {},
+            "new_posts": [],
+            "existing_post_updates": [
+                {"post_id": post_id, "guid": "parity-repaired-upstream-guid"}
+            ],
+        },
         "feed_refresh_empty_payload_noop": lambda: {
             "feed_id": feed_id,
             "updates": {},
