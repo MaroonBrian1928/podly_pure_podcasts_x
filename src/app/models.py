@@ -703,6 +703,11 @@ class AppSettings(db.Model):  # type: ignore[name-defined, misc]
         nullable=True,
         default=DEFAULTS.APP_POST_CLEANUP_RETENTION_DAYS,
     )
+    original_audio_retention_days = db.Column(
+        db.Integer,
+        nullable=False,
+        default=DEFAULTS.APP_ORIGINAL_AUDIO_RETENTION_DAYS,
+    )
     number_of_episodes_to_whitelist_from_archive_of_new_feed = db.Column(
         db.Integer,
         nullable=False,

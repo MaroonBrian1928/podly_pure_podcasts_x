@@ -1,5 +1,5 @@
 {
-  "revision": "e034b58ee2bd",
+  "revision": "3e8824409905",
   "tables": {
     "app_settings": {
       "id": {
@@ -26,6 +26,13 @@
       "post_cleanup_retention_days": {
         "type": "INTEGER",
         "nullable": true,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": false
+      },
+      "original_audio_retention_days": {
+        "type": "INTEGER",
+        "nullable": false,
         "primary_key": false,
         "python_default": true,
         "server_default": false

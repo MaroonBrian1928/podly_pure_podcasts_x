@@ -45,12 +45,16 @@ def _auth_enabled() -> bool:
 @auth_bp.route("/api/auth/status", methods=["GET"])
 def auth_status() -> Response:
     landing_enabled = bool(getattr(runtime_config, "enable_public_landing_page", False))
+    original_audio_retention_days = int(
+        getattr(runtime_config, "original_audio_retention_days", 0) or 0
+    )
     return jsonify(
         {
             "require_auth": _auth_enabled(),
             "landing_page_enabled": landing_enabled,
             "show_discord_integration": show_discord_integration(),
             "show_report_issue_button": show_report_issue_button(),
+            "original_audio_retention_days": original_audio_retention_days,
         }
     )
 

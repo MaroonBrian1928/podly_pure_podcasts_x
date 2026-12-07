@@ -115,6 +115,28 @@ If the service is down, processing still finishes without the INA cues.
 Turn on profanity bleeping per feed in the feed's settings. The Output section
 of the Config page sets how much padding goes around each bleep.
 
+## Original audio retention
+
+By default Podly deletes the downloaded original audio immediately after
+processing finishes (`ORIGINAL_AUDIO_RETENTION_DAYS=0`). Set
+`ORIGINAL_AUDIO_RETENTION_DAYS` (or **Settings > Advanced > General > Original
+audio retention (days)**) to a positive number of days `N` to keep the original
+download for `N` days after processing completes:
+
+```env
+ORIGINAL_AUDIO_RETENTION_DAYS=0
+```
+
+- While the original is retained, reprocessing an episode reuses the kept file
+  instead of re-downloading (preserving byte-for-byte alignment with existing
+  transcripts on dynamic-ad-insertion feeds), and the UI shows a **Download
+  original** button next to each episode's **Download** button.
+- The daily cleanup job removes originals older than `N` days and clears their
+  paths without re-queueing the episode. Episode expiry (`Retention (days)`)
+  still deletes both files, so whichever retention window is shorter applies.
+- Setting `ORIGINAL_AUDIO_RETENTION_DAYS` in the environment makes the field
+  read-only in the web UI.
+
 ## UI flags
 
 ```env
