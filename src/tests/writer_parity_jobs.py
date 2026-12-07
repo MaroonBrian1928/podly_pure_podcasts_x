@@ -41,6 +41,7 @@ _JOBS = (
     ("dismiss_failed_job", "dismiss_failed_job_missing_noop"),
     ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs"),
     ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_cutoff"),
+    ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_date_cutoff"),
     ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_empty_noop"),
 )
 
@@ -280,6 +281,14 @@ WRITER_DIFFERENTIAL_CASES = (
     },
     {
         "case_id": "action_dismiss_all_failed_jobs_empty_noop",
+        "operation": "action",
+        "action": "dismiss_all_failed_jobs",
+        "owner_group": "job",
+        "owner": "dismiss_all_failed_jobs",
+        "source": "src/app/writer/actions/jobs.py:dismiss_all_failed_jobs_action",
+    },
+    {
+        "case_id": "action_dismiss_all_failed_jobs_date_cutoff",
         "operation": "action",
         "action": "dismiss_all_failed_jobs",
         "owner_group": "job",
@@ -535,7 +544,10 @@ def _seed_case(pair: WriterParityPair, case_id: str) -> dict[str, Any]:
                     completed_at="2026-01-04 03:05:05.000000",
                     error_message="Unticked post failure",
                 )
-            elif case_id == "dismiss_all_failed_jobs_cutoff":
+            elif case_id in {
+                "dismiss_all_failed_jobs_cutoff",
+                "dismiss_all_failed_jobs_date_cutoff",
+            }:
                 # Whitelist post_guids[1] too so we have two whitelisted failures:
                 # one at the cutoff and one arriving AFTER the cutoff.
                 connection.execute(
@@ -548,7 +560,9 @@ def _seed_case(pair: WriterParityPair, case_id: str) -> dict[str, Any]:
                     manifest.post_guids[0],
                     "failed",
                     created_at="2026-01-04 03:04:05.000000",
-                    completed_at="2026-01-04 03:05:05.000000",
+                    completed_at="2026-01-04"
+                    if case_id == "dismiss_all_failed_jobs_date_cutoff"
+                    else "2026-01-04 03:05:05.5",
                     error_message="At cutoff",
                 )
                 _insert_job(
@@ -557,7 +571,7 @@ def _seed_case(pair: WriterParityPair, case_id: str) -> dict[str, Any]:
                     manifest.post_guids[1],
                     "failed",
                     created_at="2026-01-04 03:06:00.000000",
-                    completed_at="2026-01-04 03:07:00.000000",
+                    completed_at="2026-01-04 03:05:05.9",
                     error_message="Arrived after cutoff",
                 )
     return ids
@@ -573,8 +587,6 @@ def _simple_params(case_id: str) -> dict[str, Any] | None:
     if case_id in {
         "clear_all_jobs",
         "clear_active_jobs",
-        "dismiss_all_failed_jobs",
-        "dismiss_all_failed_jobs_empty_noop",
     }:
         return {}
     return None
@@ -696,9 +708,16 @@ def _transition_params(  # noqa: PLR0912 - action-specific parameter matrix
         return {"job_id": ids["dismiss_already"]}
     if case_id == "dismiss_failed_job_non_failed_noop":
         return {"job_id": manifest.job_ids[0]}
-    if case_id == "dismiss_all_failed_jobs_cutoff":
+    if case_id in {"dismiss_all_failed_jobs", "dismiss_all_failed_jobs_empty_noop"}:
+        return {"before_at": "2026-01-04T03:05:05"}
+    if case_id in {
+        "dismiss_all_failed_jobs_cutoff",
+        "dismiss_all_failed_jobs_date_cutoff",
+    }:
         return {
-            "before_at": "2026-01-04T03:05:05",
+            "before_at": "2026-01-04T00:00:00"
+            if case_id == "dismiss_all_failed_jobs_date_cutoff"
+            else "2026-01-04T03:05:05.5",
             "before_job_id": ids["dismiss_target"],
         }
     if case_id == "dismiss_failed_job_missing_noop":
@@ -957,7 +976,10 @@ def _assert_field_effects(case_id: str, jobs: dict[str, dict[str, Any]]) -> None
         assert jobs["00000000-0000-0000-0000-000000000461"]["dismissed_at"] is not None
         assert jobs["00000000-0000-0000-0000-000000000463"]["dismissed_at"] is None
         assert jobs["00000000-0000-0000-0000-000000000464"]["dismissed_at"] is None
-    elif case_id == "dismiss_all_failed_jobs_cutoff":
+    elif case_id in {
+        "dismiss_all_failed_jobs_cutoff",
+        "dismiss_all_failed_jobs_date_cutoff",
+    }:
         assert jobs["00000000-0000-0000-0000-000000000461"]["dismissed_at"] is not None
         assert jobs["00000000-0000-0000-0000-000000000465"]["dismissed_at"] is None
 

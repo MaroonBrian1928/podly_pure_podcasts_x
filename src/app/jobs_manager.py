@@ -788,43 +788,66 @@ class JobsManager:
     ) -> dict[str, Any]:
         """Re-queue up to ``limit`` (max 100) queued failed jobs up to an optional cutoff."""
         clamped_limit = max(1, min(int(limit), 100))
-        with _scheduler_app_context():
-            post_guids, total_matching = select_failed_queue_post_guids_for_retry(
-                _db.session,
-                limit=clamped_limit,
-                before_at=before_at,
-                before_job_id=before_job_id,
-            )
-
         retried_count = 0
         skipped_count = 0
         failed_count = 0
         job_ids: list[str] = []
-        for post_guid in post_guids:
-            try:
-                start_result = self.start_post_processing(
-                    post_guid,
-                    priority="interactive",
-                    requested_by_user_id=requested_by_user_id,
-                    billing_user_id=billing_user_id,
+        could_not_start: list[dict[str, str]] = []
+        attempted: set[str] = set()
+        while retried_count < clamped_limit:
+            with _scheduler_app_context():
+                post_guids, _ = select_failed_queue_post_guids_for_retry(
+                    _db.session,
+                    limit=clamped_limit - retried_count,
+                    before_at=before_at,
+                    before_job_id=before_job_id,
+                    exclude_post_guids=attempted,
                 )
-                status = start_result.get("status")
-                if status in {"started", "running"}:
-                    retried_count += 1
-                    job_id = start_result.get("job_id")
-                    if isinstance(job_id, str):
-                        job_ids.append(job_id)
-                elif status in {"skipped", "completed"}:
-                    skipped_count += 1
-                else:
+            if not post_guids:
+                break
+            for post_guid in post_guids:
+                attempted.add(post_guid)
+                try:
+                    start_result = self.start_post_processing(
+                        post_guid,
+                        priority="interactive",
+                        requested_by_user_id=requested_by_user_id,
+                        billing_user_id=billing_user_id,
+                    )
+                    status = start_result.get("status")
+                    if status in {"started", "running"}:
+                        retried_count += 1
+                        job_id = start_result.get("job_id")
+                        if isinstance(job_id, str):
+                            job_ids.append(job_id)
+                    else:
+                        if status in {"skipped", "completed"}:
+                            skipped_count += 1
+                        else:
+                            failed_count += 1
+                        could_not_start.append(
+                            {
+                                "post_guid": post_guid,
+                                "reason": str(
+                                    start_result.get("message")
+                                    or status
+                                    or "Unknown status"
+                                ),
+                            }
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "Failed to retry queued failed post %s: %s", post_guid, exc
+                    )
                     failed_count += 1
-            except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "Failed to retry queued failed post %s: %s", post_guid, exc
-                )
-                failed_count += 1
-
-        remaining_count = max(0, total_matching - len(post_guids))
+                    could_not_start.append({"post_guid": post_guid, "reason": str(exc)})
+        with _scheduler_app_context():
+            _, remaining_count = select_failed_queue_post_guids_for_retry(
+                _db.session,
+                limit=1,
+                before_at=before_at,
+                before_job_id=before_job_id,
+            )
         message = (
             f"Retried {retried_count} failed job{'s' if retried_count != 1 else ''}"
         )
@@ -836,6 +859,7 @@ class JobsManager:
             "retried_count": retried_count,
             "skipped_count": skipped_count,
             "failed_count": failed_count,
+            "could_not_start": could_not_start,
             "remaining_count": remaining_count,
             "job_ids": job_ids,
             "message": message,

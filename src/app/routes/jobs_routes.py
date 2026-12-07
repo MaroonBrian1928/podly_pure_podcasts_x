@@ -8,6 +8,7 @@ from app.auth.guards import require_admin
 from app.extensions import db
 from app.jobs_manager import get_jobs_manager
 from app.jobs_manager_run_service import (
+    _normalize_cutoff_timestamp,
     build_run_status_snapshot,
     count_failed_jobs_queue,
     list_failed_jobs_queue,
@@ -27,6 +28,22 @@ logger = logging.getLogger("global_logger")
 
 
 jobs_bp = Blueprint("jobs", __name__)
+
+
+def _bulk_cutoff(payload: object) -> tuple[str | None, str | None]:
+    if not isinstance(payload, dict):
+        raise ValueError("before_at or before_job_id is required")
+    before_at = payload.get("before_at")
+    before_job_id = payload.get("before_job_id")
+    if before_job_id is not None:
+        if not isinstance(before_job_id, str):
+            raise ValueError("before_job_id must be a string")
+        before_job_id = before_job_id.strip() or None
+    if before_at is not None:
+        before_at = _normalize_cutoff_timestamp(before_at)
+    if before_at is None and before_job_id is None:
+        raise ValueError("before_at or before_job_id is required")
+    return before_at, before_job_id
 
 
 @jobs_bp.route("/api/jobs/active", methods=["GET"])
@@ -154,10 +171,8 @@ def api_dismiss_all_failed_jobs() -> ResponseReturnValue:
         return error_response
 
     payload = request.get_json(silent=True)
-    before_at = payload.get("before_at") if isinstance(payload, dict) else None
-    before_job_id = payload.get("before_job_id") if isinstance(payload, dict) else None
-
     try:
+        before_at, before_job_id = _bulk_cutoff(payload)
         result = get_jobs_manager().dismiss_all_failed_jobs(
             before_at=before_at,
             before_job_id=before_job_id,
@@ -196,8 +211,6 @@ def api_retry_all_failed_jobs() -> ResponseReturnValue:
         return error_response
 
     payload = request.get_json(silent=True)
-    before_at = payload.get("before_at") if isinstance(payload, dict) else None
-    before_job_id = payload.get("before_job_id") if isinstance(payload, dict) else None
     raw_limit = payload.get("limit") if isinstance(payload, dict) else None
     try:
         limit = int(raw_limit) if raw_limit is not None else 100
@@ -206,6 +219,7 @@ def api_retry_all_failed_jobs() -> ResponseReturnValue:
 
     user_id = getattr(user, "id", None)
     try:
+        before_at, before_job_id = _bulk_cutoff(payload)
         result = get_jobs_manager().retry_all_failed_jobs(
             requested_by_user_id=user_id,
             billing_user_id=user_id,

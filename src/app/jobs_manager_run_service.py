@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -331,13 +332,16 @@ _FAILED_QUEUE_LIST_SQL = text(
         qj.created_at,
         qj.started_at,
         qj.completed_at,
-        COALESCE(qj.completed_at, qj.started_at, qj.created_at) AS failed_at,
+        strftime('%Y-%m-%d %H:%M:%S', COALESCE(qj.completed_at, qj.started_at, qj.created_at)) || '.' ||
+        substr(CASE WHEN instr(COALESCE(qj.completed_at, qj.started_at, qj.created_at), '.') > 0
+            THEN substr(COALESCE(qj.completed_at, qj.started_at, qj.created_at), instr(COALESCE(qj.completed_at, qj.started_at, qj.created_at), '.') + 1)
+            ELSE '' END || '000000', 1, 6) AS failed_at,
         qj.error_message,
         qj.attempt_count
     FROM queue_jobs qj
     INNER JOIN post p ON p.id = qj.matched_post_id
     LEFT JOIN feed f ON f.id = p.feed_id
-    ORDER BY COALESCE(qj.completed_at, qj.started_at, qj.created_at) DESC, qj.id DESC
+    ORDER BY failed_at DESC, qj.id DESC
     LIMIT :limit OFFSET :offset
     """
 )
@@ -355,18 +359,26 @@ def _sql_datetime_to_iso(value: Any) -> str | None:
 
 
 def _normalize_cutoff_timestamp(raw: str) -> str:
-    parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(UTC).replace(tzinfo=None)
+    if not isinstance(raw, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z?",
+        raw.strip(),
+    ):
+        raise ValueError(
+            "before_at must be a full timestamp (YYYY-MM-DD HH:MM:SS[.ffffff])"
+        )
+    try:
+        parsed = datetime.fromisoformat(raw.strip().removesuffix("Z"))
+    except ValueError as exc:
+        raise ValueError("before_at must be a valid timestamp") from exc
     return parsed.strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
-_NORM_FAILED_AT_SQL = """
-CASE
-    WHEN instr(replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' '), '.') > 0
-        THEN replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ')
-    ELSE replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ') || '.000000'
-END
+_FAILED_AT_VALUE = "COALESCE(pj.completed_at, pj.started_at, pj.created_at)"
+_NORM_FAILED_AT_SQL = f"""
+strftime('%Y-%m-%d %H:%M:%S', {_FAILED_AT_VALUE}) || '.' ||
+substr(CASE WHEN instr({_FAILED_AT_VALUE}, '.') > 0
+    THEN substr({_FAILED_AT_VALUE}, instr({_FAILED_AT_VALUE}, '.') + 1)
+    ELSE '' END || '000000', 1, 6)
 """
 
 
@@ -376,6 +388,7 @@ def select_failed_queue_post_guids_for_retry(
     limit: int = 100,
     before_at: str | None = None,
     before_job_id: str | None = None,
+    exclude_post_guids: set[str] | None = None,
 ) -> tuple[list[str], int]:
     """Return ``(post_guids, total_matching)`` in the failed queue up to a cutoff.
 
@@ -388,7 +401,7 @@ def select_failed_queue_post_guids_for_retry(
         cutoff_job_id = None
 
     cutoff_ts: str | None = None
-    if isinstance(before_at, str) and before_at.strip():
+    if before_at is not None:
         cutoff_ts = _normalize_cutoff_timestamp(before_at)
     elif cutoff_job_id is not None:
         row = session.execute(
@@ -400,7 +413,10 @@ def select_failed_queue_post_guids_for_retry(
         ).first()
         if row is None or row[0] is None:
             return [], 0
-        cutoff_ts = _normalize_cutoff_timestamp(str(row[0]))
+        stored_at = str(row[0])
+        cutoff_ts = _normalize_cutoff_timestamp(
+            f"{stored_at} 00:00:00" if len(stored_at) == 10 else stored_at
+        )
 
     cutoff_clause = ""
     bind: dict[str, Any] = {"limit": clamped_limit}
@@ -414,6 +430,15 @@ def select_failed_queue_post_guids_for_retry(
             )
         else:
             cutoff_clause = " AND rj.norm_failed_at <= :cutoff_ts"
+
+    excluded_clause = ""
+    if exclude_post_guids:
+        placeholders = []
+        for index, guid in enumerate(sorted(exclude_post_guids)):
+            key = f"excluded_{index}"
+            bind[key] = guid
+            placeholders.append(f":{key}")
+        excluded_clause = f" AND rj.post_guid NOT IN ({', '.join(placeholders)})"
 
     base_cte = f"""
         WITH ranked_jobs AS (
@@ -442,6 +467,7 @@ def select_failed_queue_post_guids_for_retry(
                     AND p.whitelisted = 1
               )
               {cutoff_clause}
+              {excluded_clause}
         )
     """
     total_matching = int(

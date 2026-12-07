@@ -5,7 +5,11 @@ from sqlalchemy import text
 
 from app.extensions import db
 from app.job_stage_history import initial_stage_history
-from app.jobs_manager_run_service import recalculate_run_counts
+from app.jobs_manager_run_service import (
+    _NORM_FAILED_AT_SQL,
+    _normalize_cutoff_timestamp,
+    recalculate_run_counts,
+)
 from app.models import ModelCall, Post, ProcessingJob
 
 
@@ -348,24 +352,6 @@ def reassign_pending_jobs_action(params: dict[str, Any]) -> int:
     return reassigned
 
 
-_NORM_FAILED_AT_EXPR = """
-CASE
-    WHEN instr(replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' '), '.') > 0
-        THEN replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ')
-    ELSE replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ') || '.000000'
-END
-"""
-
-
-def _normalize_cutoff_timestamp(raw: Any) -> str:
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("before_at must be an ISO timestamp string")
-    parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(UTC).replace(tzinfo=None)
-    return parsed.strftime("%Y-%m-%d %H:%M:%S.%f")
-
-
 def _resolve_bulk_cutoff(
     params: dict[str, Any],
 ) -> tuple[str | None, str | None, bool]:
@@ -373,11 +359,11 @@ def _resolve_bulk_cutoff(
     raw_before_at = params.get("before_at")
     raw_before_job_id = params.get("before_job_id")
     cutoff_job_id = (
-        str(raw_before_job_id)
-        if raw_before_job_id is not None and str(raw_before_job_id) != ""
-        else None
+        str(raw_before_job_id).strip() if raw_before_job_id is not None else None
     )
-    if raw_before_at is not None and raw_before_at != "":
+    if cutoff_job_id == "":
+        cutoff_job_id = None
+    if raw_before_at is not None:
         return _normalize_cutoff_timestamp(raw_before_at), cutoff_job_id, False
     if cutoff_job_id is not None:
         row = db.session.execute(
@@ -389,8 +375,15 @@ def _resolve_bulk_cutoff(
         ).first()
         if row is None or row[0] is None:
             return None, cutoff_job_id, True
-        return _normalize_cutoff_timestamp(str(row[0])), cutoff_job_id, False
-    return None, None, False
+        stored_at = str(row[0])
+        return (
+            _normalize_cutoff_timestamp(
+                f"{stored_at} 00:00:00" if len(stored_at) == 10 else stored_at
+            ),
+            cutoff_job_id,
+            False,
+        )
+    raise ValueError("before_at or before_job_id is required")
 
 
 def _failed_queue_job_ids_for_cutoff(
@@ -417,7 +410,7 @@ def _failed_queue_job_ids_for_cutoff(
                 pj.post_guid,
                 pj.status,
                 pj.dismissed_at,
-                {_NORM_FAILED_AT_EXPR} AS norm_failed_at,
+                {_NORM_FAILED_AT_SQL} AS norm_failed_at,
                 ROW_NUMBER() OVER (
                     PARTITION BY pj.post_guid
                     ORDER BY pj.created_at DESC, pj.id DESC

@@ -100,7 +100,7 @@ export function NeedsAttentionSection({
           <button
             type="button"
             onClick={onRetryAll}
-            disabled={bulkBusy || displayCount === 0}
+            disabled={bulkBusy || items.length === 0}
             className="btn btn-primary btn-sm"
           >
             {retryingAll ? 'Retrying all…' : 'Retry all'}
@@ -108,7 +108,7 @@ export function NeedsAttentionSection({
           <button
             type="button"
             onClick={onDismissAll}
-            disabled={bulkBusy || displayCount === 0}
+            disabled={bulkBusy || items.length === 0}
             className="btn btn-secondary btn-sm text-red-700 disabled:text-gray-600"
           >
             {dismissingAll ? 'Dismissing all…' : 'Dismiss all'}

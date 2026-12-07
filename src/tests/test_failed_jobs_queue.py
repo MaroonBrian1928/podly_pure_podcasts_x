@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 from flask import Flask
 from flask_migrate import upgrade
+from sqlalchemy import text
 
 from app.auth.middleware import SESSION_USER_KEY, init_auth_middleware
 from app.extensions import db, migrate, migrations_dir
@@ -365,6 +366,54 @@ def test_failed_queue_listing_rules_and_rust_sidecar_parity(
             assert rust_status == status_resp.get_json()
 
 
+def test_failed_queue_orders_date_only_and_short_fractions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, db_path = _create_app(tmp_path)
+    with app.app_context():
+        feed = None
+        for index in range(3):
+            feed, _ = _seed_feed_and_post(post_guid=f"time-{index}", feed=feed)
+            _seed_job(
+                job_id=f"time-job-{index}",
+                post_guid=f"time-{index}",
+                status="failed",
+                created_at=datetime(2026, 1, 1),
+            )
+        db.session.flush()
+        for index, raw in enumerate(
+            ("2026-01-01", "2026-01-01 00:00:00.5", "2026-01-01 00:00:00.9")
+        ):
+            db.session.execute(
+                text("UPDATE processing_job SET completed_at = :raw WHERE id = :id"),
+                {"raw": raw, "id": f"time-job-{index}"},
+            )
+        db.session.commit()
+
+        monkeypatch.setenv(RUST_JOBS_ENABLED_ENV, "0")
+        python_items = app.test_client().get("/api/jobs/failed").get_json()["items"]
+        assert [item["job_id"] for item in python_items] == [
+            "time-job-2",
+            "time-job-1",
+            "time-job-0",
+        ]
+        assert [item["failed_at"] for item in python_items] == [
+            "2026-01-01T00:00:00.900000",
+            "2026-01-01T00:00:00.500000",
+            "2026-01-01T00:00:00",
+        ]
+        rust_bin = os.environ.get(RUST_TOOLS_BIN_ENV)
+        if rust_bin and Path(rust_bin).is_file():
+            monkeypatch.setenv(RUST_JOBS_ENABLED_ENV, "1")
+            rust_items = try_list_failed_jobs(db_path=db_path, limit=50, offset=0)
+            assert rust_items is not None
+            assert [item["job_id"] for item in rust_items["items"]] == [
+                "time-job-2",
+                "time-job-1",
+                "time-job-0",
+            ]
+
+
 def test_dismiss_only_sets_dismissed_at_and_leaves_everything_else_identical(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -587,16 +636,51 @@ def test_dismiss_error_cases_and_bulk_dismiss_and_retry(
                 "app.jobs_manager._scheduler_app_context",
                 return_value=app.app_context(),
             ):
+                for action in ("retry-all", "dismiss-all"):
+                    for cutoff in (
+                        {},
+                        {"before_at": "2026-01-01"},
+                        {"before_at": "bad"},
+                        {"before_at": " "},
+                    ):
+                        invalid = client.post(f"/api/jobs/failed/{action}", json=cutoff)
+                        assert invalid.status_code == 400
+                        assert invalid.get_json()["error_code"] == "INVALID_CUTOFF"
+
                 # Cap of 1 retries only the newest job and reports remaining_count=1
                 capped_resp = client.post(
                     "/api/jobs/failed/retry-all",
-                    json={"limit": 1},
+                    json={"before_job_id": "job-2", "limit": 1},
                 )
                 assert capped_resp.status_code == 200
                 capped_data = capped_resp.get_json()
                 assert capped_data["retried_count"] == 1
-                assert capped_data["remaining_count"] == 1
+                assert capped_data["remaining_count"] == 2
                 assert retried_guids == ["ep-2"]
+
+                retried_guids.clear()
+
+                def start_with_skip(post_guid: str, **kwargs: object) -> dict[str, str]:
+                    del kwargs
+                    retried_guids.append(post_guid)
+                    if post_guid == "ep-2":
+                        return {"status": "skipped", "message": "Already processed"}
+                    return {"status": "started", "job_id": "retry-ep-1"}
+
+                manager.start_post_processing = start_with_skip  # type: ignore[method-assign]
+                skipped_resp = client.post(
+                    "/api/jobs/failed/retry-all",
+                    json={"before_job_id": "job-2", "limit": 1},
+                )
+                skipped_data = skipped_resp.get_json()
+                assert skipped_resp.status_code == 200
+                assert retried_guids == ["ep-2", "ep-1"]
+                assert skipped_data["retried_count"] == 1
+                assert skipped_data["could_not_start"] == [
+                    {"post_guid": "ep-2", "reason": "Already processed"}
+                ]
+                assert skipped_data["remaining_count"] == 2
+                manager.start_post_processing = fake_start  # type: ignore[method-assign]
 
                 # Cutoff at job-1 excludes newer job-2 (which arrived after cutoff)
                 retried_guids.clear()
@@ -604,12 +688,12 @@ def test_dismiss_error_cases_and_bulk_dismiss_and_retry(
                     "/api/jobs/failed/retry-all",
                     json={
                         "before_at": (base + timedelta(minutes=1)).isoformat(),
-                        "before_job_id": "job-1",
+                        "before_job_id": " job-1 ",
                     },
                 )
                 assert cutoff_retry.status_code == 200
                 assert cutoff_retry.get_json()["retried_count"] == 1
-                assert cutoff_retry.get_json()["remaining_count"] == 0
+                assert cutoff_retry.get_json()["remaining_count"] == 1
                 assert retried_guids == ["ep-1"]
 
             # Bulk dismiss with cutoff at job-1 dismisses ONLY job-1; newer job-2 stays in queue
@@ -617,7 +701,7 @@ def test_dismiss_error_cases_and_bulk_dismiss_and_retry(
                 "/api/jobs/failed/dismiss-all",
                 json={
                     "before_at": (base + timedelta(minutes=1)).isoformat(),
-                    "before_job_id": "job-1",
+                    "before_job_id": " job-1 ",
                 },
             )
             assert dismiss_cutoff_resp.status_code == 200
@@ -724,6 +808,16 @@ def test_failed_queue_endpoints_require_admin_auth(
     ):
         assert admin_client.get("/api/jobs/failed").status_code == 200
         assert admin_client.get("/api/jobs/failed/count").status_code == 200
-        assert admin_client.post("/api/jobs/failed/retry-all").status_code == 200
+        assert (
+            admin_client.post(
+                "/api/jobs/failed/retry-all", json={"before_job_id": "job-auth"}
+            ).status_code
+            == 200
+        )
         assert admin_client.post("/api/jobs/job-auth/dismiss").status_code == 200
-        assert admin_client.post("/api/jobs/failed/dismiss-all").status_code == 200
+        assert (
+            admin_client.post(
+                "/api/jobs/failed/dismiss-all", json={"before_job_id": "job-auth"}
+            ).status_code
+            == 200
+        )

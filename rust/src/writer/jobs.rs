@@ -527,15 +527,24 @@ fn normalize_cutoff_timestamp(value: &Value) -> Result<String, RpcError> {
             "before_at must be an ISO timestamp string",
         ));
     };
-    let parsed = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f")
-        .or_else(|_| NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f"))
-        .or_else(|_| {
-            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-                .map(|date| date.and_hms_opt(0, 0, 0).expect("midnight is valid"))
-        })
-        .or_else(|_| {
-            chrono::DateTime::parse_from_rfc3339(raw).map(|dt| dt.with_timezone(&Utc).naive_utc())
-        })
+    let timestamp = raw.strip_suffix('Z').unwrap_or(raw);
+    let bytes = timestamp.as_bytes();
+    let valid_shape = (bytes.len() == 19 || (21..=26).contains(&bytes.len()))
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            10 => *byte == b'T' || *byte == b' ',
+            13 | 16 => *byte == b':',
+            19 => *byte == b'.',
+            _ => byte.is_ascii_digit(),
+        });
+    if !valid_shape {
+        return Err(error(
+            "invalid_params",
+            "before_at must be a full timestamp (YYYY-MM-DD HH:MM:SS[.ffffff])",
+        ));
+    }
+    let parsed = NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f"))
         .map_err(|_| error("invalid_params", "Invalid isoformat string"))?;
     Ok(format_database_time(parsed))
 }
@@ -548,12 +557,11 @@ fn dismiss_all_failed_jobs(
         .get("before_job_id")
         .filter(|value| !value.is_null())
         .map(py_string)
+        .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
     let cutoff_ts = match params.get("before_at") {
-        Some(value) if !value.is_null() && value.as_str() != Some("") => {
-            Some(normalize_cutoff_timestamp(value)?)
-        }
+        Some(value) if !value.is_null() => Some(normalize_cutoff_timestamp(value)?),
         _ => match cutoff_job_id.as_deref() {
             Some(job_id) => {
                 let raw: Option<String> = transaction
@@ -569,9 +577,19 @@ fn dismiss_all_failed_jobs(
                 let Some(raw) = raw else {
                     return Ok(json!({"dismissed_count": 0}));
                 };
-                Some(normalize_cutoff_timestamp(&Value::String(raw))?)
+                let stored = if raw.len() == 10 {
+                    format!("{raw} 00:00:00")
+                } else {
+                    raw
+                };
+                Some(normalize_cutoff_timestamp(&Value::String(stored))?)
             }
-            None => None,
+            None => {
+                return Err(error(
+                    "invalid_params",
+                    "before_at or before_job_id is required",
+                ))
+            }
         },
     };
 
@@ -596,11 +614,10 @@ fn dismiss_all_failed_jobs(
                  pj.post_guid,
                  pj.status,
                  pj.dismissed_at,
-                 CASE
-                     WHEN instr(replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' '), '.') > 0
-                         THEN replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ')
-                     ELSE replace(COALESCE(pj.completed_at, pj.started_at, pj.created_at), 'T', ' ') || '.000000'
-                 END AS norm_failed_at,
+                 strftime('%Y-%m-%d %H:%M:%S', COALESCE(pj.completed_at, pj.started_at, pj.created_at)) || '.' ||
+                 substr(CASE WHEN instr(COALESCE(pj.completed_at, pj.started_at, pj.created_at), '.') > 0
+                     THEN substr(COALESCE(pj.completed_at, pj.started_at, pj.created_at), instr(COALESCE(pj.completed_at, pj.started_at, pj.created_at), '.') + 1)
+                     ELSE '' END || '000000', 1, 6) AS norm_failed_at,
                  ROW_NUMBER() OVER (
                      PARTITION BY pj.post_guid
                      ORDER BY pj.created_at DESC, pj.id DESC

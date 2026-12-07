@@ -972,6 +972,7 @@ export const jobsApi = {
     retried_count: number;
     skipped_count: number;
     failed_count: number;
+    could_not_start: { post_guid: string; reason: string }[];
     remaining_count: number;
     job_ids: string[];
     message: string;

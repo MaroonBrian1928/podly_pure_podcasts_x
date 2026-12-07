@@ -3934,13 +3934,16 @@ fn render_failed_jobs(args: JobsFailedArgs) -> Result<Value> {
              qj.created_at,
              qj.started_at,
              qj.completed_at,
-             COALESCE(qj.completed_at, qj.started_at, qj.created_at) AS failed_at,
+             strftime('%Y-%m-%d %H:%M:%S', COALESCE(qj.completed_at, qj.started_at, qj.created_at)) || '.' ||
+             substr(CASE WHEN instr(COALESCE(qj.completed_at, qj.started_at, qj.created_at), '.') > 0
+                 THEN substr(COALESCE(qj.completed_at, qj.started_at, qj.created_at), instr(COALESCE(qj.completed_at, qj.started_at, qj.created_at), '.') + 1)
+                 ELSE '' END || '000000', 1, 6) AS failed_at,
              qj.error_message,
              qj.attempt_count
          FROM queue_jobs qj
          INNER JOIN post p ON p.id = qj.matched_post_id
          LEFT JOIN feed f ON f.id = p.feed_id
-         ORDER BY COALESCE(qj.completed_at, qj.started_at, qj.created_at) DESC, qj.id DESC
+         ORDER BY failed_at DESC, qj.id DESC
          LIMIT ?1 OFFSET ?2",
     )?;
     let rows = stmt.query_map(rusqlite::params![limit, offset], |row| {

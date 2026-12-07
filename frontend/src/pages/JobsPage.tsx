@@ -255,17 +255,15 @@ export default function JobsPage() {
 
   const retryAllFailedJobs = useCallback(async () => {
     const count = Math.max(failedQueueTotal, failedQueue.length);
-    if (count <= 0) {
+    if (count <= 0 || failedQueue.length === 0) {
       return;
     }
     const newest = failedQueue[0];
-    const cutoff = newest
-      ? {
-          before_at: newest.failed_at ?? newest.completed_at ?? newest.created_at,
-          before_job_id: newest.job_id,
-          limit: RETRY_ALL_CAP,
-        }
-      : { limit: RETRY_ALL_CAP };
+    const cutoff = {
+      before_at: newest.failed_at ?? newest.completed_at ?? newest.created_at,
+      before_job_id: newest.job_id,
+      limit: RETRY_ALL_CAP,
+    };
     const confirmMessage =
       count > RETRY_ALL_CAP
         ? `Retry up to ${RETRY_ALL_CAP} of ${count} failed episodes?`
@@ -278,11 +276,11 @@ export default function JobsPage() {
     setFailedQueueNotice(null);
     try {
       const result = await jobsApi.retryAllFailedJobs(cutoff);
-      if (result.remaining_count > 0) {
-        setFailedQueueNotice(
-          `Retried ${result.retried_count} failed episode${result.retried_count === 1 ? '' : 's'}. ${result.remaining_count} more remaining — click Retry all again to continue.`
-        );
-      }
+      const failed = result.could_not_start ?? [];
+      const details = failed.map(item => `${item.post_guid}: ${item.reason}`).join('; ');
+      setFailedQueueNotice(
+        `${result.retried_count} retried, ${failed.length} couldn't be started.${details ? ` ${details}` : ''}${result.remaining_count > 0 ? ` ${result.remaining_count} still in the queue.` : ''}`
+      );
       await refresh();
     } catch (e) {
       console.error('Failed to retry all failed jobs:', e);
@@ -298,16 +296,14 @@ export default function JobsPage() {
 
   const dismissAllFailedJobs = useCallback(async () => {
     const count = Math.max(failedQueueTotal, failedQueue.length);
-    if (count <= 0) {
+    if (count <= 0 || failedQueue.length === 0) {
       return;
     }
     const newest = failedQueue[0];
-    const cutoff = newest
-      ? {
-          before_at: newest.failed_at ?? newest.completed_at ?? newest.created_at,
-          before_job_id: newest.job_id,
-        }
-      : undefined;
+    const cutoff = {
+      before_at: newest.failed_at ?? newest.completed_at ?? newest.created_at,
+      before_job_id: newest.job_id,
+    };
     const confirmMessage = `Dismiss all ${count} failed episode${count === 1 ? '' : 's'}? This only hides these failures from Needs attention; future failures will still appear.`;
     if (!window.confirm(confirmMessage)) {
       return;
