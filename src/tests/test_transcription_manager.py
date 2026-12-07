@@ -211,7 +211,7 @@ def test_transcribe_new(
         assert ModelCall.query.filter_by(post_id=post.id).first().status == "success"
 
 
-def test_transcribe_reuses_failed_call_with_completed_sequence_range(
+def test_transcribe_replaces_failed_call_with_same_sequence_range(
     test_config: Config, test_logger: logging.Logger, app: Flask
 ) -> None:
     with app.app_context():
@@ -250,8 +250,8 @@ def test_transcribe_reuses_failed_call_with_completed_sequence_range(
         assert len(manager.transcribe(post)) == 2
         calls = ModelCall.query.filter_by(post_id=post.id).all()
         assert len(calls) == 1
-        assert calls[0].id == previous.id
         assert calls[0].status == "success"
+        assert calls[0].last_segment_sequence_num == 1
 
 
 def test_transcribe_removes_conflicting_call_before_completing(

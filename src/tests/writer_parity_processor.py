@@ -65,14 +65,6 @@ WRITER_DIFFERENTIAL_CASES = (
         "source": "src/app/writer/actions/processor.py",
     },
     {
-        "case_id": "processor_upsert_whisper_model_call_reuses_completed_range",
-        "operation": "action",
-        "action": "upsert_whisper_model_call",
-        "owner": "upsert_whisper_model_call",
-        "owner_group": "processor",
-        "source": "src/app/writer/actions/processor.py",
-    },
-    {
         "case_id": "processor_replace_transcription_large_precision",
         "operation": "action",
         "action": "replace_transcription",
@@ -403,13 +395,6 @@ def _params_for_case(case_id: str, pair: WriterParityPair) -> dict[str, Any]:
                 "response": "Synthetic prior response",
             },
         },
-        "processor_upsert_whisper_model_call_reuses_completed_range": lambda: {
-            "post_id": manifest.post_ids[0],
-            "model_name": "synthetic/parity-model",
-            "first_segment_sequence_num": 0,
-            "last_segment_sequence_num": -1,
-            "prompt": "Whisper transcription job",
-        },
         "processor_replace_transcription_large_precision": lambda: {
             "post_id": manifest.post_ids[0],
             "model_call_id": 601,
@@ -639,28 +624,6 @@ def _seed_retry_model_call(pair: WriterParityPair) -> None:
             )
 
 
-def _seed_whisper_history_rows(pair: WriterParityPair) -> None:
-    for backend in (pair.python, pair.rust):
-        with sqlite3.connect(backend.db_path) as connection:
-            connection.execute(
-                """INSERT INTO model_call(
-                       id,post_id,first_segment_sequence_num,last_segment_sequence_num,
-                       model_name,prompt,timestamp,status,retry_attempts
-                   ) VALUES (?,?,?,?,?,?,?,?,?)""",
-                (
-                    602,
-                    pair.manifest.post_ids[0],
-                    0,
-                    5,
-                    "synthetic/parity-model",
-                    "Whisper transcription job",
-                    "2026-01-03 00:00:00",
-                    "failed_permanent",
-                    0,
-                ),
-            )
-
-
 def _seed_finish_transcription_conflict(pair: WriterParityPair) -> None:
     for backend in (pair.python, pair.rust):
         with sqlite3.connect(backend.db_path) as connection:
@@ -757,7 +720,6 @@ def build_writer_processor_case(
         "processor_delete_model_calls_by_name": _seed_delete_target,
         "processor_compress_post_word_timestamps": _seed_raw_word_timestamps,
         "processor_upsert_model_call_retry_reuses_failed_row": _seed_retry_model_call,
-        "processor_upsert_whisper_model_call_reuses_completed_range": _seed_whisper_history_rows,
         "processor_finish_transcription_replace_removes_conflicting_call": _seed_finish_transcription_conflict,
     }
     if seeder := seeders.get(case_id):
@@ -1187,16 +1149,7 @@ def assert_writer_processor_parity(  # noqa: PLR0912 - action-specific parity br
     else:
         assert python_data == rust_result
 
-    if case_id == "processor_upsert_whisper_model_call_reuses_completed_range":
-        assert python_data == {"model_call_id": 602}
-        for backend in (pair.python, pair.rust):
-            with sqlite3.connect(backend.db_path) as connection:
-                rows = connection.execute(
-                    "SELECT id,last_segment_sequence_num FROM model_call WHERE post_id=? ORDER BY id",
-                    (pair.manifest.post_ids[0],),
-                ).fetchall()
-            assert rows == [(601, 0), (602, -1)]
-    elif case_id == "processor_finish_transcription_replace_removes_conflicting_call":
+    if case_id == "processor_finish_transcription_replace_removes_conflicting_call":
         for backend in (pair.python, pair.rust):
             with sqlite3.connect(backend.db_path) as connection:
                 rows = connection.execute(

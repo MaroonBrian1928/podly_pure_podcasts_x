@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 
+import pytest
+from sqlalchemy.exc import IntegrityError
+
 from app.extensions import db
 from app.models import (
     AudioSegment,
@@ -12,6 +15,7 @@ from app.models import (
     TranscriptSegment,
 )
 from app.writer.actions.processor import (
+    _delete_colliding_whisper_model_calls,
     finish_transcription_replace_action,
     finish_transcription_replace_from_artifact_action,
     insert_transcript_segments_action,
@@ -284,3 +288,49 @@ def test_transcription_replace_drops_conflicting_duplicate_model_calls(app) -> N
     assert calls[1].last_segment_sequence_num == 1
     db.session.refresh(audio_seg)
     assert audio_seg.model_call_id is None
+
+
+def test_finish_transcription_replace_does_not_delete_non_whisper_model_call(
+    app,
+) -> None:
+    post = _create_post()
+    llm_call = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=1,
+        model_name="shared-model",
+        prompt="Classify podcast ads",
+        status="success",
+    )
+    whisper_placeholder = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=-1,
+        model_name="shared-model",
+        prompt="Whisper transcription job",
+        status="pending",
+    )
+    db.session.add_all([llm_call, whisper_placeholder])
+    db.session.commit()
+
+    _delete_colliding_whisper_model_calls(
+        post_id=post.id,
+        model_name="shared-model",
+        first_seq=0,
+        last_seq=1,
+        keep_id=whisper_placeholder.id,
+    )
+    db.session.flush()
+    assert db.session.get(ModelCall, llm_call.id) is not None
+
+    with pytest.raises(IntegrityError):
+        finish_transcription_replace_action(
+            {
+                "post_id": post.id,
+                "model_call_id": whisper_placeholder.id,
+                "segment_count": 2,
+            }
+        )
+    db.session.rollback()
+
+    assert db.session.get(ModelCall, llm_call.id) is not None
