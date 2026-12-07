@@ -50,6 +50,10 @@ def _sanitize_config_for_client(cfg: dict[str, Any]) -> dict[str, Any]:
         if llm_api_key:
             llm["llm_api_key_preview"] = _mask_secret(llm_api_key)
 
+        classifier_api_key = llm.pop("classifier_api_key", None)
+        if classifier_api_key:
+            llm["classifier_api_key_preview"] = _mask_secret(classifier_api_key)
+
         whisper_api_key = whisper.pop("api_key", None)
         if whisper_api_key:
             whisper["api_key_preview"] = _mask_secret(whisper_api_key)
@@ -204,6 +208,11 @@ def _hydrate_llm_config(data: dict[str, Any]) -> None:
         "classifier_model",
         llm.get("classifier_model"),
     )
+    llm["classifier_api_key"] = getattr(
+        runtime_config,
+        "classifier_api_key",
+        llm.get("classifier_api_key"),
+    )
 
 
 def _hydrate_whisper_config(data: dict[str, Any]) -> None:
@@ -350,6 +359,16 @@ def _register_llm_overrides(overrides: dict[str, Any]) -> None:
     env_var, env_value = _first_env(["LLM_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY"])
     _register_override(overrides, "llm.llm_api_key", env_var, env_value, secret=True)
 
+    classifier_api_key = os.environ.get("CLASSIFIER_API_KEY")
+    if classifier_api_key:
+        _register_override(
+            overrides,
+            "llm.classifier_api_key",
+            "CLASSIFIER_API_KEY",
+            classifier_api_key,
+            secret=True,
+        )
+
     for env_key, field_path in _SIMPLE_LLM_ENV_MAP.items():
         val = os.environ.get(env_key)
         if val:
@@ -495,6 +514,9 @@ def _get_llm_overridden_fields() -> set[str]:
     ):
         overridden.add("llm.llm_api_key")
 
+    if os.environ.get("CLASSIFIER_API_KEY"):
+        overridden.add("llm.classifier_api_key")
+
     for env_key, field_path in _SIMPLE_LLM_ENV_MAP.items():
         if os.environ.get(env_key):
             overridden.add(field_path)
@@ -556,8 +578,12 @@ def _strip_env_overridden_fields(
     llm = cleaned.get("llm")
     if isinstance(llm, dict):
         llm = dict(llm)
-        # llm_api_key has multi-env fallback, so it's not in _SIMPLE_LLM_ENV_MAP
-        llm_field_paths = ["llm.llm_api_key", *_SIMPLE_LLM_ENV_MAP.values()]
+        # Secret fields with custom registration are not in _SIMPLE_LLM_ENV_MAP
+        llm_field_paths = [
+            "llm.llm_api_key",
+            "llm.classifier_api_key",
+            *_SIMPLE_LLM_ENV_MAP.values(),
+        ]
         for field_path in llm_field_paths:
             field_key = field_path.split(".", 1)[1]
             if field_path in overridden and field_key in llm:
@@ -600,6 +626,7 @@ def api_put_config() -> flask.Response:
     llm_payload = payload.get("llm")
     if isinstance(llm_payload, dict):
         llm_payload.pop("llm_api_key_preview", None)
+        llm_payload.pop("classifier_api_key_preview", None)
 
     whisper_payload = payload.get("whisper")
     if isinstance(whisper_payload, dict):

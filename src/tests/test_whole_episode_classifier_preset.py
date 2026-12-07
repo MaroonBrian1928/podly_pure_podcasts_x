@@ -27,6 +27,7 @@ from app.models import (
 )
 from app.routes.config_routes import (
     _build_env_override_metadata,
+    _sanitize_config_for_client,
     _strip_env_overridden_fields,
 )
 from podcast_processor.ad_classifier import (
@@ -918,3 +919,122 @@ def test_classifier_settings_db_roundtrip_and_env_overrides(
             "llm.classifier_output_format",
             "llm.classifier_model",
         }
+
+
+def test_classifier_api_key_completion_args_and_never_logged(
+    app: Any, caplog: Any
+) -> None:
+    secret_key = "sk-classifier-super-secret-value-9876"
+    with app.app_context():
+        post, segs = _seed_post(
+            title="Key Test Episode",
+            description="Verifies classifier_api_key forwarding and non-logging",
+            segments_data=[
+                {
+                    "sequence_num": 0,
+                    "start_time": 0.0,
+                    "end_time": 10.0,
+                    "text": "Hello world",
+                }
+            ],
+        )
+
+        # 1) Unset: completion_args must NOT contain api_key (byte-identical)
+        cfg_unset = _make_live_test_config()
+        cfg_unset.classifier_api_key = None
+        clf_unset = AdClassifier(config=cfg_unset, db_session=db.session)
+        mc_unset = ModelCall(
+            id=1,
+            post_id=post.id,
+            model_name=cfg_unset.llm_model,
+            prompt="hello",
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=0,
+            status="pending",
+        )
+        args_unset = clf_unset._prepare_api_call(mc_unset, "sys")
+        assert args_unset is not None
+        assert "api_key" not in args_unset
+
+        # 2) Set: api_key passed explicitly and never appears in logs
+        cfg_set = _make_live_test_config()
+        cfg_set.llm_model = "gemini/gemini-2.5-flash"
+        cfg_set.classifier_model = "openai/gpt-5-mini"
+        cfg_set.classifier_api_key = secret_key
+        cfg_set.classifier_max_chunk_seconds = 7200
+        cfg_set.classifier_output_format = "spans"
+        cfg_set.enable_boundary_refinement = False
+
+        assert cfg_set.redacted().classifier_api_key == "XXXXXXXXXX"
+
+        clf_set = AdClassifier(config=cfg_set, db_session=db.session)
+        captured_args: list[dict[str, Any]] = []
+
+        def fake_complete(completion_args: dict[str, Any], **_kwargs: Any) -> Any:
+            captured_args.append(dict(completion_args))
+            return _make_litellm_response('{"ad_segments": []}')
+
+        caplog.clear()
+        with (
+            caplog.at_level("DEBUG"),
+            patch(
+                "podcast_processor.ad_classifier.model_supports_structured_outputs",
+                return_value=True,
+            ),
+            patch(
+                "podcast_processor.ad_classifier.call_litellm_with_tier_retry",
+                side_effect=fake_complete,
+            ),
+        ):
+            clf_set.classify(
+                transcript_segments=segs,
+                system_prompt="ignored",
+                user_prompt_template=Template("ignored"),
+                post=post,
+            )
+
+        assert len(captured_args) == 1
+        assert captured_args[0]["api_key"] == secret_key
+        assert captured_args[0]["model"] == "openai/gpt-5-mini"
+        assert secret_key not in caplog.text
+
+
+def test_classifier_api_key_masked_in_config_api_and_env_overrides(
+    app: Any, monkeypatch: Any
+) -> None:
+    db_secret = "sk-db-classifier-secret-1111"
+    env_secret = "sk-env-classifier-secret-2222"
+    with app.app_context():
+        app.config["PODLY_APP_ROLE"] = "writer"
+        ensure_defaults()
+        update_combined({"llm": {"classifier_api_key": db_secret}})
+        # Empty update must preserve stored secret (matching llm_api_key)
+        combined = update_combined({"llm": {"classifier_api_key": ""}})
+        assert combined["llm"]["classifier_api_key"] == db_secret
+
+        sanitized = _sanitize_config_for_client(combined)
+        assert "classifier_api_key" not in sanitized["llm"]
+        assert sanitized["llm"]["classifier_api_key_preview"] == "sk-d...1111"
+        assert db_secret not in json.dumps(sanitized)
+
+        cfg = to_pydantic_config()
+        assert cfg.classifier_api_key == db_secret
+
+        monkeypatch.setenv("CLASSIFIER_API_KEY", env_secret)
+        _apply_top_level_env_overrides(cfg)
+        assert cfg.classifier_api_key == env_secret
+
+        meta = _build_env_override_metadata(combined)
+        entry = meta["llm.classifier_api_key"]
+        assert entry["env_var"] == "CLASSIFIER_API_KEY"
+        assert entry["read_only"] is True
+        assert entry["is_secret"] is True
+        assert entry["value_preview"] == "sk-e...2222"
+        assert "value" not in entry
+        assert env_secret not in json.dumps(meta)
+
+        cleaned, stripped = _strip_env_overridden_fields(
+            {"llm": {"classifier_api_key": "sk-attempted-overwrite"}}
+        )
+        assert cleaned["llm"] == {}
+        assert stripped == ["llm.classifier_api_key"]

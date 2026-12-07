@@ -237,6 +237,13 @@ class AdClassifier:
             return override.strip()
         return self.config.llm_model
 
+    def _effective_api_key(self) -> str | None:
+        """Return the optional API key override for ad classification calls."""
+        override = getattr(self.config, "classifier_api_key", None)
+        if override is not None and isinstance(override, str) and override.strip():
+            return override.strip()
+        return None
+
     def _is_spans_mode(self) -> bool:
         """Return True when configured for whole-episode spans output format."""
         return getattr(self.config, "classifier_output_format", "offsets") == "spans"
@@ -1577,11 +1584,14 @@ class AdClassifier:
                 return None
 
         # Prepare completion arguments
-        completion_args = {
+        completion_args: dict[str, Any] = {
             "model": model_call_obj.model_name,
             "messages": messages,
             "timeout": self.config.openai_timeout,
         }
+        classifier_api_key = self._effective_api_key()
+        if classifier_api_key:
+            completion_args["api_key"] = classifier_api_key
 
         # Use max_completion_tokens for newer OpenAI models (o1, gpt-5, gpt-4o variants)
         # OpenAI deprecated max_tokens for these models in favor of max_completion_tokens

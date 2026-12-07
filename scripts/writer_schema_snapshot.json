@@ -1,5 +1,5 @@
 {
-  "revision": "08348116f946",
+  "revision": "d3a56ec73ed4",
   "tables": {
     "app_settings": {
       "id": {
@@ -714,6 +714,13 @@
         "server_default": false
       },
       "classifier_model": {
+        "type": "TEXT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "classifier_api_key": {
         "type": "TEXT",
         "nullable": true,
         "primary_key": false,

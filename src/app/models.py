@@ -577,6 +577,7 @@ class LLMSettings(db.Model):  # type: ignore[name-defined, misc]
         default=DEFAULTS.CLASSIFIER_OUTPUT_FORMAT,
     )
     classifier_model = db.Column(db.Text, nullable=True)
+    classifier_api_key = db.Column(db.Text, nullable=True)
 
     created_at = db.Column(db.DateTime, nullable=False, default=_utc_now_naive)
     updated_at = db.Column(db.DateTime, nullable=False, default=_utc_now_naive)
