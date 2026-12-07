@@ -255,7 +255,7 @@ export default function JobsPage() {
 
   const retryAllFailedJobs = useCallback(async () => {
     const count = Math.max(failedQueueTotal, failedQueue.length);
-    if (count <= 0 || failedQueue.length === 0) {
+    if (failedQueue.length === 0) {
       return;
     }
     const newest = failedQueue[0];
@@ -277,9 +277,10 @@ export default function JobsPage() {
     try {
       const result = await jobsApi.retryAllFailedJobs(cutoff);
       const failed = result.could_not_start ?? [];
+      const omitted = Math.max(0, result.could_not_start_count - failed.length);
       const details = failed.map(item => `${item.post_guid}: ${item.reason}`).join('; ');
       setFailedQueueNotice(
-        `${result.retried_count} retried, ${failed.length} couldn't be started.${details ? ` ${details}` : ''}${result.remaining_count > 0 ? ` ${result.remaining_count} still in the queue.` : ''}`
+        `${result.retried_count} retried, ${result.could_not_start_count} couldn't be started.${details ? ` ${details}` : ''}${omitted > 0 ? ` Plus ${omitted} more.` : ''}${result.remaining_count > 0 ? ` ${result.remaining_count} still in the queue.` : ''}`
       );
       await refresh();
     } catch (e) {
@@ -296,7 +297,7 @@ export default function JobsPage() {
 
   const dismissAllFailedJobs = useCallback(async () => {
     const count = Math.max(failedQueueTotal, failedQueue.length);
-    if (count <= 0 || failedQueue.length === 0) {
+    if (failedQueue.length === 0) {
       return;
     }
     const newest = failedQueue[0];

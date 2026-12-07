@@ -794,11 +794,14 @@ class JobsManager:
         job_ids: list[str] = []
         could_not_start: list[dict[str, str]] = []
         attempted: set[str] = set()
-        while retried_count < clamped_limit:
+        max_attempts = 2 * clamped_limit
+        while retried_count < clamped_limit and len(attempted) < max_attempts:
             with _scheduler_app_context():
                 post_guids, _ = select_failed_queue_post_guids_for_retry(
                     _db.session,
-                    limit=clamped_limit - retried_count,
+                    limit=min(
+                        clamped_limit - retried_count, max_attempts - len(attempted)
+                    ),
                     before_at=before_at,
                     before_job_id=before_job_id,
                     exclude_post_guids=attempted,
@@ -825,22 +828,26 @@ class JobsManager:
                             skipped_count += 1
                         else:
                             failed_count += 1
-                        could_not_start.append(
-                            {
-                                "post_guid": post_guid,
-                                "reason": str(
-                                    start_result.get("message")
-                                    or status
-                                    or "Unknown status"
-                                ),
-                            }
-                        )
+                        if len(could_not_start) < 20:
+                            could_not_start.append(
+                                {
+                                    "post_guid": post_guid,
+                                    "reason": str(
+                                        start_result.get("message")
+                                        or status
+                                        or "Unknown status"
+                                    ),
+                                }
+                            )
                 except Exception as exc:  # noqa: BLE001
                     logger.error(
                         "Failed to retry queued failed post %s: %s", post_guid, exc
                     )
                     failed_count += 1
-                    could_not_start.append({"post_guid": post_guid, "reason": str(exc)})
+                    if len(could_not_start) < 20:
+                        could_not_start.append(
+                            {"post_guid": post_guid, "reason": str(exc)}
+                        )
         with _scheduler_app_context():
             _, remaining_count = select_failed_queue_post_guids_for_retry(
                 _db.session,
@@ -860,6 +867,7 @@ class JobsManager:
             "skipped_count": skipped_count,
             "failed_count": failed_count,
             "could_not_start": could_not_start,
+            "could_not_start_count": skipped_count + failed_count,
             "remaining_count": remaining_count,
             "job_ids": job_ids,
             "message": message,

@@ -358,7 +358,7 @@ def _sql_datetime_to_iso(value: Any) -> str | None:
     return str(value)
 
 
-def _normalize_cutoff_timestamp(raw: str) -> str:
+def normalize_cutoff_timestamp(raw: str) -> str:
     if not isinstance(raw, str) or not re.fullmatch(
         r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z?",
         raw.strip(),
@@ -402,7 +402,7 @@ def select_failed_queue_post_guids_for_retry(
 
     cutoff_ts: str | None = None
     if before_at is not None:
-        cutoff_ts = _normalize_cutoff_timestamp(before_at)
+        cutoff_ts = normalize_cutoff_timestamp(before_at)
     elif cutoff_job_id is not None:
         row = session.execute(
             text(
@@ -414,7 +414,7 @@ def select_failed_queue_post_guids_for_retry(
         if row is None or row[0] is None:
             return [], 0
         stored_at = str(row[0])
-        cutoff_ts = _normalize_cutoff_timestamp(
+        cutoff_ts = normalize_cutoff_timestamp(
             f"{stored_at} 00:00:00" if len(stored_at) == 10 else stored_at
         )
 

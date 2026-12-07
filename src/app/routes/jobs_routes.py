@@ -8,10 +8,10 @@ from app.auth.guards import require_admin
 from app.extensions import db
 from app.jobs_manager import get_jobs_manager
 from app.jobs_manager_run_service import (
-    _normalize_cutoff_timestamp,
     build_run_status_snapshot,
     count_failed_jobs_queue,
     list_failed_jobs_queue,
+    normalize_cutoff_timestamp,
 )
 from app.post_cleanup import cleanup_processed_posts, count_cleanup_candidates
 from app.runtime_config import config as runtime_config
@@ -40,7 +40,7 @@ def _bulk_cutoff(payload: object) -> tuple[str | None, str | None]:
             raise ValueError("before_job_id must be a string")
         before_job_id = before_job_id.strip() or None
     if before_at is not None:
-        before_at = _normalize_cutoff_timestamp(before_at)
+        before_at = normalize_cutoff_timestamp(before_at)
     if before_at is None and before_job_id is None:
         raise ValueError("before_at or before_job_id is required")
     return before_at, before_job_id

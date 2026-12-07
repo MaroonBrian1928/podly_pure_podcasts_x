@@ -739,6 +739,59 @@ def test_dismiss_error_cases_and_bulk_dismiss_and_retry(
         assert count_failed_jobs_queue(db.session) == 0
 
 
+def test_retry_all_stops_after_twice_limit_when_every_start_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _create_app(tmp_path)
+    monkeypatch.setenv(RUST_JOBS_ENABLED_ENV, "0")
+    base = datetime(2026, 6, 1, 12, 0, 0)
+    with app.app_context():
+        feed, _ = _seed_feed_and_post(post_guid="ep-0")
+        _seed_job(
+            job_id="job-0",
+            post_guid="ep-0",
+            status="failed",
+            created_at=base,
+            completed_at=base,
+        )
+        for index in range(1, 45):
+            post_guid = f"ep-{index}"
+            _seed_feed_and_post(feed=feed, post_guid=post_guid)
+            _seed_job(
+                job_id=f"job-{index}",
+                post_guid=post_guid,
+                status="failed",
+                created_at=base + timedelta(seconds=index),
+                completed_at=base + timedelta(seconds=index),
+            )
+        db.session.commit()
+
+        attempted: list[str] = []
+
+        def fail_start(post_guid: str, **_kwargs: object) -> dict[str, str]:
+            attempted.append(post_guid)
+            raise RuntimeError("worker unavailable")
+
+        manager = object.__new__(JobsManager)
+        manager.start_post_processing = fail_start  # type: ignore[method-assign]
+        with mock.patch(
+            "app.jobs_manager._scheduler_app_context",
+            return_value=app.app_context(),
+        ):
+            result = manager.retry_all_failed_jobs(limit=12)
+
+        assert len(attempted) == 24
+        assert len(set(attempted)) == 24
+        assert result["retried_count"] == 0
+        assert result["failed_count"] == 24
+        assert result["could_not_start_count"] == 24
+        assert len(result["could_not_start"]) == 20
+        assert [item["post_guid"] for item in result["could_not_start"]] == attempted[
+            :20
+        ]
+        assert result["remaining_count"] == 45
+
+
 def test_failed_queue_endpoints_require_admin_auth(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

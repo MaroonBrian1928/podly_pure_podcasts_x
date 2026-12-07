@@ -42,6 +42,9 @@ _JOBS = (
     ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs"),
     ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_cutoff"),
     ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_date_cutoff"),
+    ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_invalid_blank"),
+    ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_invalid_garbage"),
+    ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_invalid_date_only"),
     ("dismiss_all_failed_jobs", "dismiss_all_failed_jobs_empty_noop"),
 )
 
@@ -289,6 +292,30 @@ WRITER_DIFFERENTIAL_CASES = (
     },
     {
         "case_id": "action_dismiss_all_failed_jobs_date_cutoff",
+        "operation": "action",
+        "action": "dismiss_all_failed_jobs",
+        "owner_group": "job",
+        "owner": "dismiss_all_failed_jobs",
+        "source": "src/app/writer/actions/jobs.py:dismiss_all_failed_jobs_action",
+    },
+    {
+        "case_id": "action_dismiss_all_failed_jobs_invalid_blank",
+        "operation": "action",
+        "action": "dismiss_all_failed_jobs",
+        "owner_group": "job",
+        "owner": "dismiss_all_failed_jobs",
+        "source": "src/app/writer/actions/jobs.py:dismiss_all_failed_jobs_action",
+    },
+    {
+        "case_id": "action_dismiss_all_failed_jobs_invalid_garbage",
+        "operation": "action",
+        "action": "dismiss_all_failed_jobs",
+        "owner_group": "job",
+        "owner": "dismiss_all_failed_jobs",
+        "source": "src/app/writer/actions/jobs.py:dismiss_all_failed_jobs_action",
+    },
+    {
+        "case_id": "action_dismiss_all_failed_jobs_invalid_date_only",
         "operation": "action",
         "action": "dismiss_all_failed_jobs",
         "owner_group": "job",
@@ -710,6 +737,17 @@ def _transition_params(  # noqa: PLR0912 - action-specific parameter matrix
         return {"job_id": manifest.job_ids[0]}
     if case_id in {"dismiss_all_failed_jobs", "dismiss_all_failed_jobs_empty_noop"}:
         return {"before_at": "2026-01-04T03:05:05"}
+    if case_id.startswith("dismiss_all_failed_jobs_invalid_"):
+        invalid_values = {
+            "blank": "  ",
+            "garbage": "garbage",
+            "date_only": "2026-01-04",
+        }
+        return {
+            "before_at": invalid_values[
+                case_id.removeprefix("dismiss_all_failed_jobs_invalid_")
+            ]
+        }
     if case_id in {
         "dismiss_all_failed_jobs_cutoff",
         "dismiss_all_failed_jobs_date_cutoff",
@@ -717,7 +755,7 @@ def _transition_params(  # noqa: PLR0912 - action-specific parameter matrix
         return {
             "before_at": "2026-01-04T00:00:00"
             if case_id == "dismiss_all_failed_jobs_date_cutoff"
-            else "2026-01-04T03:05:05.5",
+            else " 2026-01-04T03:05:05.5 ",
             "before_job_id": ids["dismiss_target"],
         }
     if case_id == "dismiss_failed_job_missing_noop":
@@ -987,11 +1025,21 @@ def _assert_field_effects(case_id: str, jobs: dict[str, dict[str, Any]]) -> None
 def assert_writer_job_parity(observation: dict[str, Any]) -> None:
     """Compare action results and full DB state, normalizing only wall-clock fields."""
     case_id = observation["case"]["case_id"].removeprefix("action_")
-    if case_id == "update_job_status_invalid_total_steps_rollback":
+    if (
+        case_id == "update_job_status_invalid_total_steps_rollback"
+        or case_id.startswith("dismiss_all_failed_jobs_invalid_")
+    ):
         assert observation["python_success"] is False
         assert observation["rust_success"] is False
         assert observation["python_error"]
         assert observation["rust_error"]
+        if case_id.startswith("dismiss_all_failed_jobs_invalid_"):
+            assert "before_at must be a full timestamp" in str(
+                observation["python_error"]
+            )
+            assert "before_at must be a full timestamp" in str(
+                observation["rust_error"]
+            )
         assert observation["python_rows"] == observation["python_before"]
         assert observation["rust_rows"] == observation["rust_before"]
         assert observation["python_rows"] == observation["rust_rows"]

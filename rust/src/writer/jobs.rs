@@ -524,7 +524,7 @@ fn normalize_cutoff_timestamp(value: &Value) -> Result<String, RpcError> {
     let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(error(
             "invalid_params",
-            "before_at must be an ISO timestamp string",
+            "before_at must be a full timestamp (YYYY-MM-DD HH:MM:SS[.ffffff])",
         ));
     };
     let timestamp = raw.strip_suffix('Z').unwrap_or(raw);
@@ -545,7 +545,7 @@ fn normalize_cutoff_timestamp(value: &Value) -> Result<String, RpcError> {
     }
     let parsed = NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f"))
-        .map_err(|_| error("invalid_params", "Invalid isoformat string"))?;
+        .map_err(|_| error("invalid_params", "before_at must be a valid timestamp"))?;
     Ok(format_database_time(parsed))
 }
 

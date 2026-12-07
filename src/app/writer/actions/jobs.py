@@ -7,7 +7,7 @@ from app.extensions import db
 from app.job_stage_history import initial_stage_history
 from app.jobs_manager_run_service import (
     _NORM_FAILED_AT_SQL,
-    _normalize_cutoff_timestamp,
+    normalize_cutoff_timestamp,
     recalculate_run_counts,
 )
 from app.models import ModelCall, Post, ProcessingJob
@@ -364,7 +364,7 @@ def _resolve_bulk_cutoff(
     if cutoff_job_id == "":
         cutoff_job_id = None
     if raw_before_at is not None:
-        return _normalize_cutoff_timestamp(raw_before_at), cutoff_job_id, False
+        return normalize_cutoff_timestamp(raw_before_at), cutoff_job_id, False
     if cutoff_job_id is not None:
         row = db.session.execute(
             text(
@@ -377,7 +377,7 @@ def _resolve_bulk_cutoff(
             return None, cutoff_job_id, True
         stored_at = str(row[0])
         return (
-            _normalize_cutoff_timestamp(
+            normalize_cutoff_timestamp(
                 f"{stored_at} 00:00:00" if len(stored_at) == 10 else stored_at
             ),
             cutoff_job_id,
