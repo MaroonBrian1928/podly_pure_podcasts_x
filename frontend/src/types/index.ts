@@ -101,6 +101,17 @@ export interface Job {
       max_retries?: number;
     };
   };
+  estimated_total_seconds?: number | null;
+  estimated_remaining_seconds?: number | null;
+  eta_at?: string | null;
+  estimate_basis?: 'history' | 'fallback' | null;
+}
+
+export interface QueueEtaSummary {
+  total_remaining_seconds: number;
+  eta_at: string | null;
+  estimate_basis: 'history' | 'fallback' | null;
+  active_jobs: number;
 }
 
 export interface JobManagerRun {
@@ -123,6 +134,7 @@ export interface JobManagerRun {
 
 export interface JobManagerStatus {
   run: JobManagerRun | null;
+  queue_eta?: QueueEtaSummary | null;
 }
 
 export interface CleanupPreview {

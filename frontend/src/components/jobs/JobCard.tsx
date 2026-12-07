@@ -10,6 +10,8 @@ import {
   backendDateMs,
   formatBackendDateTime,
   formatDuration,
+  formatEstimatedDuration,
+  formatEtaTime,
 } from '../../utils/datetime';
 import { computeStageDurationMs } from '../../utils/jobStageDurations';
 import { buildProcessingProgressModel } from '../../utils/processingProgress';
@@ -72,6 +74,21 @@ function JobCardBase({ job, isCancelling, onCancel }: JobCardProps) {
     onCancel(job.job_id);
   }, [onCancel, job.job_id]);
 
+  const isActive = job.status === 'pending' || job.status === 'running';
+  const estDurationText = isActive
+    ? formatEstimatedDuration(
+        job.status === 'running'
+          ? job.estimated_remaining_seconds
+          : job.estimated_total_seconds ?? job.estimated_remaining_seconds,
+      )
+    : '';
+  const etaTimeText = isActive ? formatEtaTime(job.eta_at, now) : '';
+  const isRoughEstimate = isActive && job.estimate_basis === 'fallback';
+  const totalEstTooltip =
+    job.status === 'running' && job.estimated_total_seconds != null
+      ? `Estimated total: ${formatEstimatedDuration(job.estimated_total_seconds)}`
+      : undefined;
+
   return (
     <div className="bg-surface border border-gray-200 rounded-lg p-4 space-y-3 shadow-sm">
       <div className="flex items-center justify-between gap-2">
@@ -128,6 +145,32 @@ function JobCardBase({ job, isCancelling, onCancel }: JobCardProps) {
           tier={job.service_tier}
           hideChip
         />
+        {(estDurationText || etaTimeText) && (
+          <div
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-gray-700"
+            title={totalEstTooltip}
+          >
+            {estDurationText ? (
+              <span className="font-mono tabular-nums">
+                {job.status === 'running' ? `${estDurationText} left` : estDurationText}
+              </span>
+            ) : null}
+            {estDurationText && etaTimeText ? (
+              <span className="text-gray-400" aria-hidden="true">·</span>
+            ) : null}
+            {etaTimeText ? (
+              <span className="font-mono tabular-nums">ETA {etaTimeText}</span>
+            ) : null}
+            {isRoughEstimate ? (
+              <span
+                className="inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
+                title="Rough estimate — not enough completed history or missing episode duration"
+              >
+                rough
+              </span>
+            ) : null}
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-2 gap-2 text-xs text-gray-600">

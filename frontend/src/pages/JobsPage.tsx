@@ -5,9 +5,14 @@ import type {
   Job,
   JobManagerRun,
   JobManagerStatus,
+  QueueEtaSummary,
 } from '../types';
 import { JobProgressBar } from '../components/JobProgress';
-import { formatBackendDateTime } from '../utils/datetime';
+import {
+  formatBackendDateTime,
+  formatEstimatedDuration,
+  formatEtaTime,
+} from '../utils/datetime';
 import { useCascade } from '../hooks/useCascade';
 import { JobCard } from '../components/jobs/JobCard';
 import {
@@ -258,12 +263,24 @@ export default function JobsPage() {
   }, [managerStatus?.run?.queued_jobs, managerStatus?.run?.running_jobs, refresh]);
 
   const run: JobManagerRun | null = managerStatus?.run ?? null;
-  const hasActiveWork = run ? run.queued_jobs + run.running_jobs > 0 : false;
+  const queueEta: QueueEtaSummary | null = managerStatus?.queue_eta ?? null;
+  const hasActiveWork = run
+    ? run.queued_jobs + run.running_jobs > 0
+    : (queueEta?.active_jobs ?? 0) > 0;
   const queuedJobsCount =
     run?.queued_jobs ?? jobs.filter(job => job.status === 'pending').length;
   const retentionDays = cleanupPreview?.retention_days ?? null;
   const cleanupDisabled = retentionDays === null || retentionDays <= 0;
   const cleanupEligibleCount = cleanupPreview?.count ?? 0;
+
+  const queueRemainingText =
+    queueEta && queueEta.active_jobs > 0
+      ? formatEstimatedDuration(queueEta.total_remaining_seconds)
+      : '';
+  const queueEtaTimeText =
+    queueEta && queueEta.active_jobs > 0 && queueEta.eta_at
+      ? formatEtaTime(queueEta.eta_at)
+      : '';
 
   return (
     <div className="space-y-4">
@@ -280,6 +297,33 @@ export default function JobsPage() {
                 : 'Jobs Manager has not started yet.'}
             </p>
           </div>
+          {queueEta && queueEta.active_jobs > 0 && queueRemainingText ? (
+            <div
+              className="flex flex-wrap items-center gap-2 rounded-md border border-gray-200 bg-gray-50 px-3 py-1.5 text-xs text-gray-800"
+              data-testid="queue-eta-summary"
+            >
+              <span className="text-gray-600">Queue total:</span>
+              <span className="font-mono font-medium tabular-nums text-gray-900">
+                {queueRemainingText}
+              </span>
+              {queueEtaTimeText ? (
+                <>
+                  <span className="text-gray-400" aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-gray-900">
+                    ETA {queueEtaTimeText}
+                  </span>
+                </>
+              ) : null}
+              {queueEta.estimate_basis === 'fallback' ? (
+                <span
+                  className="inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
+                  title="Rough estimate — at least one queued job lacks history or episode duration"
+                >
+                  rough
+                </span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         {statusError && (

@@ -266,6 +266,97 @@ await scenario('jobs page (desktop)', { width: 1280, height: 600 }, async (page)
   await expectWheelScrolls(page, page.locator('main'), page.getByText('Episode 4', { exact: true }).first(), 'jobs page');
 });
 
+await scenario('jobs page estimates and queue ETA (desktop)', { width: 1280, height: 800 }, async (page) => {
+  const etaRun = new Date(Date.now() + 12 * 60 * 1000).toISOString();
+  const etaPending = new Date(Date.now() + 18 * 60 * 1000).toISOString();
+  const activeJobs = [
+    {
+      job_id: 'job-running-eta',
+      post_guid: 'guid-running',
+      post_title: 'Running Episode',
+      feed_title: 'Mock Feed',
+      status: 'running',
+      priority: 2,
+      step: 2,
+      step_name: 'Transcribing audio',
+      total_steps: 4,
+      progress_percentage: 50,
+      created_at: '2026-10-01T00:00:00',
+      started_at: '2026-10-01T00:00:10',
+      completed_at: null,
+      error_message: null,
+      stage_history: [],
+      estimated_total_seconds: 900,
+      estimated_remaining_seconds: 720,
+      eta_at: etaRun,
+      estimate_basis: 'history',
+    },
+    {
+      job_id: 'job-pending-rough',
+      post_guid: 'guid-pending',
+      post_title: 'Queued Episode',
+      feed_title: 'Mock Feed',
+      status: 'pending',
+      priority: 1,
+      step: 0,
+      step_name: 'Queued',
+      total_steps: 4,
+      progress_percentage: 0,
+      created_at: '2026-10-01T00:01:00',
+      started_at: null,
+      completed_at: null,
+      error_message: null,
+      stage_history: [],
+      estimated_total_seconds: 360,
+      estimated_remaining_seconds: 360,
+      eta_at: etaPending,
+      estimate_basis: 'fallback',
+    },
+  ];
+
+  await page.route('**/api/jobs/active*', (r) => r.fulfill({ json: activeJobs }));
+  await page.route('**/api/job-manager/status', (r) =>
+    r.fulfill({
+      json: {
+        run: {
+          id: 'run-1',
+          status: 'running',
+          trigger: 'interactive_start',
+          started_at: '2026-10-01T00:00:00',
+          completed_at: null,
+          updated_at: '2026-10-01T00:01:00',
+          total_jobs: 2,
+          queued_jobs: 1,
+          running_jobs: 1,
+          completed_jobs: 0,
+          failed_jobs: 0,
+          skipped_jobs: 0,
+          counters_reset_at: null,
+          progress_percentage: 0,
+        },
+        queue_eta: {
+          total_remaining_seconds: 1080,
+          eta_at: etaPending,
+          estimate_basis: 'fallback',
+          active_jobs: 2,
+        },
+      },
+    })
+  );
+
+  await page.goto(`${base}/`);
+  await page.getByRole('link', { name: 'Jobs' }).first().click();
+  await page.getByText('Running Episode', { exact: true }).waitFor({ timeout: 15000 });
+  await settle(page);
+
+  const queueBanner = page.getByTestId('queue-eta-summary');
+  check(await queueBanner.isVisible(), 'jobs page shows cumulative queue ETA banner');
+  check((await queueBanner.textContent())?.includes('~18 min') ?? false, 'queue ETA banner shows cumulative total');
+  check((await page.getByText('~12 min left').count()) > 0, 'running job card shows remaining time estimate');
+  check((await page.getByText('~6 min').count()) > 0, 'pending job card shows total time estimate');
+  check((await page.getByText('rough', { exact: true }).count()) >= 1, 'fallback estimate is marked as rough');
+});
+
 await scenario('config page (desktop)', { width: 1280, height: 400 }, async (page) => {
   await page.goto(`${base}/`);
   await page.getByRole('link', { name: 'Settings' }).first().click();
