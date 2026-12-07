@@ -824,11 +824,17 @@ def feed_item(post: Post, prepend_feed_title: bool = False) -> PyRSS2Gen.RSSItem
 
     duration_seconds = _feed_item_duration_seconds(post)
 
+    enclosure_type = (
+        "audio/mp4"
+        if post.processed_audio_path
+        and Path(post.processed_audio_path).suffix.lower() == ".m4a"
+        else "audio/mpeg"
+    )
     item = ItunesRSSItem(
         title=title,
         enclosure=PyRSS2Gen.Enclosure(
             url=audio_url,
-            type="audio/mpeg",
+            type=enclosure_type,
             length=post.audio_len_bytes(),
         ),
         description=description,

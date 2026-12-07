@@ -1,9 +1,82 @@
 from podcast_processor.chapter_reader import Chapter
 from podcast_processor.chapter_writer import (
+    ChapterWriteError,
     fill_chapter_gaps,
     recalculate_chapter_times,
     write_adjusted_chapters,
+    write_chapters,
 )
+
+
+def test_m4a_named_mp3_chapter_round_trip(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+    from shutil import copyfile
+
+    from podcast_processor.audio import get_audio_duration_ms
+    from podcast_processor.chapter_reader import read_chapters
+
+    monkeypatch.setattr(
+        "podcast_processor.chapter_reader.try_read_chapters", lambda _path: None
+    )
+    audio = tmp_path / "episode.mp3"
+    copyfile(Path(__file__).parent / "data" / "count_0_99_aac.mp3", audio)
+    duration_ms = get_audio_duration_ms(str(audio))
+    assert duration_ms is not None and duration_ms > 5_000
+
+    write_chapters(
+        str(audio),
+        [
+            Chapter("intro", "Intro", 2_000, 5_000),
+            Chapter("main", "Main", 5_000, 10_000),
+        ],
+    )
+    chapters = read_chapters(str(audio))
+    assert [chapter.title for chapter in chapters] == ["Intro", "Main"]
+    # MP4 chapters are gap-filled just like MP3 chapters.
+    assert chapters[0].start_time_ms == 0
+    assert abs(chapters[-1].end_time_ms - duration_ms) <= 50
+
+
+def test_m4a_named_mp3_round_trip_via_rust_sidecar(tmp_path) -> None:
+    from pathlib import Path
+    from shutil import copyfile
+
+    import pytest
+
+    from shared.rust_sidecar import (
+        rust_tools_bin,
+        try_read_chapters,
+        try_write_chapters,
+    )
+
+    if not rust_tools_bin().exists():
+        pytest.skip("podly_tools binary not built")
+
+    audio = tmp_path / "episode.mp3"
+    copyfile(Path(__file__).parent / "data" / "count_0_99_aac.mp3", audio)
+    wrote = try_write_chapters(
+        audio_path=audio,
+        chapters=[
+            {"title": "Intro", "start_time_ms": 1_000, "end_time_ms": 5_000},
+            {"title": "Main", "start_time_ms": 5_000, "end_time_ms": 10_000},
+        ],
+        removed_windows=[],
+    )
+    assert wrote is True
+
+    read_back = try_read_chapters(audio)
+    assert read_back is not None
+    assert [chapter["title"] for chapter in read_back] == ["Intro", "Main"]
+    assert read_back[0]["start_time_ms"] == 0
+
+
+def test_unknown_audio_rejects_chapter_write(tmp_path) -> None:
+    import pytest
+
+    audio = tmp_path / "unknown.mp3"
+    audio.write_bytes(b"not audio")
+    with pytest.raises(ChapterWriteError):
+        write_chapters(str(audio), [Chapter("intro", "Intro", 0, 1000)])
 
 
 def test_fill_chapter_gaps_extends_first_chapter_to_zero() -> None:

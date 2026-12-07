@@ -18,6 +18,12 @@ from shared.rust_sidecar import (
 
 logger = logging.getLogger("global_logger")
 
+
+def _audio_encoder_for_path(output_path: str) -> str:
+    """Keep a processed M4A in an MP4-compatible audio codec."""
+    return "aac" if Path(output_path).suffix.lower() == ".m4a" else "libmp3lame"
+
+
 DEFAULT_VBR_QUALITY = 2
 DEFAULT_CBR_BITRATE = "192k"
 
@@ -199,7 +205,7 @@ def _clip_segments_complex(
     )
     (
         ffmpeg.concat(*trimmed_list, v=0, a=1)
-        .output(out_path, acodec="libmp3lame", **encoding_args)
+        .output(out_path, acodec=_audio_encoder_for_path(out_path), **encoding_args)
         .overwrite_output()
         .run()
     )
@@ -306,7 +312,7 @@ def overlay_beeps_with_ducking(
                     beep_volume=beep_volume,
                     duck_volume=duck_volume,
                     fade_ms=fade_ms,
-                    output_codec="libmp3lame",
+                    output_codec=_audio_encoder_for_path(out_path),
                     encoding_args=encoding_args,
                 )
             else:
@@ -505,7 +511,7 @@ def _clip_segments_simple(
         # Concatenate all segments
         (
             ffmpeg.input(concat_list_path, format="concat", safe=0)
-            .output(out_path, acodec="libmp3lame", **encoding_args)
+            .output(out_path, acodec=_audio_encoder_for_path(out_path), **encoding_args)
             .overwrite_output()
             .run(quiet=True)
         )

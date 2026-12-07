@@ -766,6 +766,25 @@ def test_feed_item(mock_post, app):
     assert result.chapters_url is None
 
 
+def test_feed_item_uses_audio_mp4_enclosure_for_m4a_processed_audio(mock_post, app):
+    mock_post.processed_audio_path = "/app/src/instance/data/srv/Feed/Episode.m4a"
+    headers_dict = {"Host": "podly.com:5001"}
+    mock_headers = mock.MagicMock()
+    mock_headers.get.side_effect = headers_dict.get
+    mock_environ = mock.MagicMock()
+    mock_environ.get.return_value = None
+    mock_request = mock.MagicMock()
+    mock_request.headers = mock_headers
+    mock_request.environ = mock_environ
+    mock_request.is_secure = False
+
+    with app.app_context(), mock.patch("app.feeds.request", mock_request):
+        result = feed_item(mock_post)
+
+    assert result.enclosure is not None
+    assert result.enclosure.type == "audio/mp4"
+
+
 def test_feed_item_appends_podly_chapters(mock_post, app):
     mock_post.chapter_data = json.dumps(
         {

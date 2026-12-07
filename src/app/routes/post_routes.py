@@ -1724,6 +1724,14 @@ def api_post_status(p_guid: str) -> ResponseReturnValue:
     return flask.jsonify(result), status_code
 
 
+def _audio_mimetype_for_path(audio_path: str) -> str:
+    return "audio/mp4" if Path(audio_path).suffix.lower() == ".m4a" else "audio/mpeg"
+
+
+def _audio_suffix_for_path(audio_path: str) -> str:
+    return Path(audio_path).suffix or ".mp3"
+
+
 @post_bp.route("/api/posts/<path:p_guid>/audio", methods=["GET"])
 def api_get_post_audio(p_guid: str) -> ResponseReturnValue:
     """API endpoint to serve processed audio files with proper CORS headers."""
@@ -1750,7 +1758,7 @@ def api_get_post_audio(p_guid: str) -> ResponseReturnValue:
     try:
         response = send_file(
             path_or_file=Path(post.processed_audio_path).resolve(),
-            mimetype="audio/mpeg",
+            mimetype=_audio_mimetype_for_path(post.processed_audio_path),
             as_attachment=False,
             conditional=True,
         )
@@ -1822,9 +1830,9 @@ def api_download_post(p_guid: str) -> flask.Response:
     try:
         response = send_file(
             path_or_file=Path(post.processed_audio_path).resolve(),
-            mimetype="audio/mpeg",
+            mimetype=_audio_mimetype_for_path(post.processed_audio_path),
             as_attachment=True,
-            download_name=f"{post.title}.mp3",
+            download_name=f"{post.title}{_audio_suffix_for_path(post.processed_audio_path)}",
             conditional=True,
         )
         response.headers["Accept-Ranges"] = "bytes"
@@ -1860,9 +1868,9 @@ def api_download_original_post(p_guid: str) -> flask.Response:
     try:
         response = send_file(
             path_or_file=Path(post.unprocessed_audio_path).resolve(),
-            mimetype="audio/mpeg",
+            mimetype=_audio_mimetype_for_path(post.unprocessed_audio_path),
             as_attachment=True,
-            download_name=f"{post.title}_original.mp3",
+            download_name=f"{post.title}_original{_audio_suffix_for_path(post.unprocessed_audio_path)}",
         )
     except Exception as e:  # noqa: BLE001
         logger.error(f"Error serving original file for {p_guid}: {e}")

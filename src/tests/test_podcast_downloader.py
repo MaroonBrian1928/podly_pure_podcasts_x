@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -74,6 +75,42 @@ def test_get_and_make_download_path(downloader):
 
     # Check that the path is correct
     assert path.name == "Test Episode.mp3"
+
+
+def test_download_extension_matches_real_m4a(tmp_path, downloader) -> None:
+    from shutil import copyfile
+
+    source = Path(__file__).parent / "data" / "count_0_99_aac.mp3"
+    destination = tmp_path / "episode.mp3"
+    copyfile(source, destination)
+    corrected = downloader._correct_extension(str(destination))
+    assert corrected == str(tmp_path / "episode.m4a")
+    assert Path(corrected).read_bytes() == source.read_bytes()
+    assert not destination.exists()
+
+
+def test_correct_extension_keeps_matching_mp3(tmp_path, downloader) -> None:
+    real_mp3 = tmp_path / "episode.mp3"
+    real_mp3.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00audio")
+
+    corrected = downloader._correct_extension(str(real_mp3))
+
+    assert corrected == str(real_mp3)
+    assert real_mp3.exists()
+
+
+def test_correct_extension_falls_back_on_rename_error(tmp_path, downloader) -> None:
+    mislabeled = tmp_path / "episode.mp3"
+    mislabeled.write_bytes(b"\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00rest")
+
+    with mock.patch(
+        "podcast_processor.podcast_downloader.os.replace",
+        side_effect=OSError("disk error"),
+    ):
+        corrected = downloader._correct_extension(str(mislabeled))
+
+    assert corrected == str(mislabeled)
+    assert mislabeled.exists()
 
 
 def test_find_audio_link_with_audio_link(mock_entry):

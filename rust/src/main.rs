@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -5206,6 +5206,18 @@ fn chunk_extension_for_codec(codec: Option<&str>) -> &'static str {
     }
 }
 
+fn audio_encoder_for_path(output: &Path) -> &'static str {
+    if output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"))
+    {
+        "aac"
+    } else {
+        "libmp3lame"
+    }
+}
+
 fn cut_audio(args: AudioCutArgs) -> Result<OkResponse> {
     let duration_ms = probe_audio_path(&args.input)?.duration_ms;
     let windows = read_windows_ms(&args.windows_json)?;
@@ -5601,7 +5613,7 @@ fn cut_audio_simple(
         .arg("-i")
         .arg(concat_list_path)
         .arg("-codec:a")
-        .arg("libmp3lame");
+        .arg(audio_encoder_for_path(output));
     add_encoding_args(&mut command, encoding);
     command.arg(output);
     run_command(command, "ffmpeg concat")
@@ -5676,7 +5688,7 @@ fn run_filtered_output(
         .arg("-map")
         .arg("[out]")
         .arg("-codec:a")
-        .arg("libmp3lame");
+        .arg(audio_encoder_for_path(output));
     add_encoding_args(&mut command, encoding);
     command.arg(output);
     run_command(command, "ffmpeg filter")
@@ -6629,6 +6641,13 @@ fn write_chapters(args: ChaptersWriteArgs) -> Result<OkResponse> {
         return Ok(OkResponse { ok: true });
     }
     chapters.sort_by_key(|chapter| chapter.start_time_ms);
+    let container = chapter_audio_container(&args.audio)?;
+    if container != "mp3" && container != "mp4" {
+        return Err(anyhow!(
+            "unsupported audio container: {}",
+            args.audio.display()
+        ));
+    }
 
     // Clamp chapter end_times to the real audio duration. Some readers
     // (notably Pocket Casts) silently drop chapters whose end_time exceeds
@@ -6666,6 +6685,10 @@ fn write_chapters(args: ChaptersWriteArgs) -> Result<OkResponse> {
                 last.end_time_ms = duration_u32;
             }
         }
+    }
+
+    if container == "mp4" {
+        return write_mp4_chapters(&args.audio, &chapters);
     }
 
     let mut tag = Tag::read_from_path(&args.audio).unwrap_or_else(|_| Tag::new());
@@ -6750,6 +6773,9 @@ fn detect_chapter_ads(args: ChaptersDetectArgs) -> Result<ChaptersDetectResponse
 }
 
 fn read_chapters_from_audio(audio: &Path) -> Result<Vec<ChapterResponseItem>> {
+    if matches!(chapter_audio_container(audio), Ok("mp4")) {
+        return read_mp4_chapters(audio);
+    }
     let Ok(tag) = Tag::read_from_path(audio) else {
         return Ok(Vec::new());
     };
@@ -6776,6 +6802,128 @@ fn read_chapters_from_audio(audio: &Path) -> Result<Vec<ChapterResponseItem>> {
             }
         })
         .collect();
+    chapters.sort_by_key(|chapter| chapter.start_time_ms);
+    Ok(chapters)
+}
+
+fn chapter_audio_container(audio: &Path) -> Result<&'static str> {
+    let mut file =
+        fs::File::open(audio).with_context(|| format!("failed to open {}", audio.display()))?;
+    let mut bytes = [0u8; 16];
+    let count = file.read(&mut bytes)?;
+    if count >= 8 && &bytes[4..8] == b"ftyp" {
+        return Ok("mp4");
+    }
+    if (count >= 3 && &bytes[..3] == b"ID3")
+        || (count >= 2 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0)
+    {
+        return Ok("mp3");
+    }
+    Ok("unknown")
+}
+
+fn ffmetadata_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('=', "\\=")
+        .replace(';', "\\;")
+        .replace('#', "\\#")
+        .replace('\n', "\\\n")
+}
+
+fn write_mp4_chapters(audio: &Path, chapters: &[ChapterPayload]) -> Result<OkResponse> {
+    let parent = audio.parent().unwrap_or_else(|| Path::new("."));
+    let mut metadata = tempfile::Builder::new()
+        .suffix(".ffmeta")
+        .tempfile_in(parent)?;
+    writeln!(metadata, ";FFMETADATA1")?;
+    for chapter in chapters {
+        writeln!(metadata, "[CHAPTER]")?;
+        writeln!(metadata, "TIMEBASE=1/1000")?;
+        writeln!(metadata, "START={}", chapter.start_time_ms)?;
+        writeln!(metadata, "END={}", chapter.end_time_ms)?;
+        writeln!(metadata, "title={}", ffmetadata_escape(&chapter.title))?;
+    }
+    metadata.flush()?;
+    let output = tempfile::Builder::new()
+        .suffix(".m4a")
+        .tempfile_in(parent)?;
+    let result = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(audio)
+        .arg("-i")
+        .arg(metadata.path())
+        .args([
+            "-map",
+            "0",
+            "-map_metadata",
+            "0",
+            "-map_chapters",
+            "1",
+            "-c",
+            "copy",
+            "-f",
+            "mp4",
+        ])
+        .arg(output.path())
+        .output()
+        .context("failed to run ffmpeg")?;
+    if !result.status.success() {
+        return Err(anyhow!(
+            "ffmpeg failed to embed chapters: {}",
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    output
+        .persist(audio)
+        .map_err(|err| err.error)
+        .context("failed to replace MP4 after chapter write")?;
+    Ok(OkResponse { ok: true })
+}
+
+fn read_mp4_chapters(audio: &Path) -> Result<Vec<ChapterResponseItem>> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-print_format", "json", "-show_chapters"])
+        .arg(audio)
+        .output()
+        .context("failed to run ffprobe")?;
+    if !output.status.success() {
+        return Err(anyhow!("ffprobe failed to read chapters"));
+    }
+    let payload: Value = serde_json::from_slice(&output.stdout)?;
+    let mut chapters = Vec::new();
+    if let Some(entries) = payload.get("chapters").and_then(Value::as_array) {
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(start) = entry
+                .get("start_time")
+                .and_then(Value::as_str)
+                .and_then(|x| x.parse::<f64>().ok())
+            else {
+                continue;
+            };
+            let Some(end) = entry
+                .get("end_time")
+                .and_then(Value::as_str)
+                .and_then(|x| x.parse::<f64>().ok())
+            else {
+                continue;
+            };
+            let element_id = format!("chp{index}");
+            let title = entry
+                .get("tags")
+                .and_then(|tags| tags.get("title"))
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&element_id)
+                .to_string();
+            chapters.push(ChapterResponseItem {
+                element_id,
+                title,
+                start_time_ms: (start * 1000.0).round() as u32,
+                end_time_ms: (end * 1000.0).round() as u32,
+            });
+        }
+    }
     chapters.sort_by_key(|chapter| chapter.start_time_ms);
     Ok(chapters)
 }
@@ -7389,9 +7537,20 @@ fn push_item(
     let description = build_description(post);
     push_cdata_element(xml, "content:encoded", &description);
     push_cdata_element(xml, "description", &description);
+    let enclosure_type = if post.processed_audio_path.as_deref().is_some_and(|path| {
+        Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"))
+    }) {
+        "audio/mp4"
+    } else {
+        "audio/mpeg"
+    };
     xml.push_str(&format!(
-        "<enclosure url=\"{}\" type=\"audio/mpeg\" length=\"{}\"></enclosure>",
+        "<enclosure url=\"{}\" type=\"{}\" length=\"{}\"></enclosure>",
         xml_escape(&audio_url),
+        enclosure_type,
         enclosure_len(post)
     ));
     if !render_chapters(post.chapter_data.as_deref()).is_empty() {
@@ -8265,7 +8424,11 @@ mod tests {
         let audio = dir.path().join("audio.mp3");
         let chapters_json = dir.path().join("chapters.json");
         let removed_json = dir.path().join("removed.json");
-        fs::write(&audio, b"not-real-audio-but-id3-can-write-tags").unwrap();
+        fs::write(
+            &audio,
+            include_bytes!("../../src/tests/data/count_0_99.mp3"),
+        )
+        .unwrap();
         fs::write(
             &chapters_json,
             r#"[
@@ -8305,7 +8468,11 @@ mod tests {
         let audio = dir.path().join("audio.mp3");
         let chapters_json = dir.path().join("chapters.json");
         let removed_json = dir.path().join("removed.json");
-        fs::write(&audio, b"not-real-audio-but-id3-can-write-tags").unwrap();
+        fs::write(
+            &audio,
+            include_bytes!("../../src/tests/data/count_0_99.mp3"),
+        )
+        .unwrap();
         fs::write(
             &chapters_json,
             r#"[
@@ -8330,6 +8497,142 @@ mod tests {
         assert_eq!(response.chapters[0].title, "Intro");
         assert_eq!(response.chapters[0].start_time_ms, 0);
         assert_eq!(response.chapters[1].title, "Sponsor");
+    }
+
+    #[test]
+    fn chapters_round_trip_mp4_with_mp3_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("episode.mp3");
+        let chapters_json = dir.path().join("chapters.json");
+        let removed_json = dir.path().join("removed.json");
+        fs::write(
+            &audio,
+            include_bytes!("../../src/tests/data/count_0_99_aac.mp3"),
+        )
+        .unwrap();
+        let duration_ms = probe_audio_path(&audio).unwrap().duration_ms;
+        fs::write(
+            &chapters_json,
+            r#"[
+                {"title":"Intro","start_time_ms":1000,"end_time_ms":5000},
+                {"title":"Main","start_time_ms":5000,"end_time_ms":10000}
+            ]"#,
+        )
+        .unwrap();
+        fs::write(&removed_json, "[]").unwrap();
+        write_chapters(ChaptersWriteArgs {
+            audio: audio.clone(),
+            chapters_json,
+            removed_windows_json: removed_json,
+        })
+        .unwrap();
+        let result = read_chapters(ChaptersReadArgs { audio }).unwrap();
+        assert_eq!(result.chapters.len(), 2);
+        assert_eq!(result.chapters[0].title, "Intro");
+        assert_eq!(result.chapters[0].start_time_ms, 0);
+        assert_eq!(result.chapters[1].title, "Main");
+        assert!(u64::from(result.chapters[1].end_time_ms).abs_diff(duration_ms) <= 50);
+    }
+
+    #[test]
+    fn chapters_write_rejects_unknown_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("unknown.mp3");
+        let chapters_json = dir.path().join("chapters.json");
+        let removed_json = dir.path().join("removed.json");
+        fs::write(&audio, b"not audio").unwrap();
+        fs::write(
+            &chapters_json,
+            r#"[{"title":"Intro","start_time_ms":0,"end_time_ms":1000}]"#,
+        )
+        .unwrap();
+        fs::write(&removed_json, "[]").unwrap();
+        assert!(write_chapters(ChaptersWriteArgs {
+            audio,
+            chapters_json,
+            removed_windows_json: removed_json,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn chapters_read_missing_file_returns_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.mp3");
+        let result = read_chapters(ChaptersReadArgs { audio: missing }).unwrap();
+        assert!(result.chapters.is_empty());
+    }
+
+    #[test]
+    fn cut_audio_keeps_m4a_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("source.mp3");
+        let output = dir.path().join("cut.m4a");
+        let windows_json = dir.path().join("windows.json");
+        fs::write(
+            &input,
+            include_bytes!("../../src/tests/data/count_0_99_aac.mp3"),
+        )
+        .unwrap();
+        fs::write(&windows_json, "[[1000, 99000]]").unwrap();
+        cut_audio(AudioCutArgs {
+            input,
+            output: output.clone(),
+            windows_json,
+            mode: CutMode::Exact,
+            fade_ms: 0,
+            encoding: Encoding::Cbr,
+            cbr_bitrate_bps: Some(128000),
+            vbr_quality: None,
+        })
+        .unwrap();
+        assert_eq!(chapter_audio_container(&output).unwrap(), "mp4");
+    }
+
+    #[test]
+    fn bleep_audio_keeps_m4a_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("source.mp3");
+        let output = dir.path().join("bleeped.m4a");
+        let windows_json = dir.path().join("windows.json");
+        fs::write(
+            &input,
+            include_bytes!("../../src/tests/data/count_0_99_aac.mp3"),
+        )
+        .unwrap();
+        fs::write(&windows_json, "[[1000, 1500]]").unwrap();
+        bleep_audio(AudioBleepArgs {
+            input,
+            output: output.clone(),
+            windows_json,
+            beep_frequency_hz: 1000,
+            beep_volume: 0.65,
+            duck_volume: 0.0,
+            fade_ms: 5,
+            encoding: Encoding::Cbr,
+            cbr_bitrate_bps: Some(128000),
+            vbr_quality: None,
+        })
+        .unwrap();
+        assert_eq!(chapter_audio_container(&output).unwrap(), "mp4");
+    }
+
+    #[test]
+    fn rss_enclosure_uses_audio_mp4_for_m4a_processed_audio() {
+        let post = PostRow {
+            feed_title: Some("Feed".to_string()),
+            title: "Episode".to_string(),
+            guid: "guid-m4a".to_string(),
+            processed_audio_path: Some("/srv/Feed/Episode.m4a".to_string()),
+            description: None,
+            release_date: None,
+            duration: None,
+            image_url: None,
+            chapter_data: None,
+        };
+        let mut xml = String::new();
+        push_item(&mut xml, &post, "https://example.com", None, None, false);
+        assert!(xml.contains("type=\"audio/mp4\""));
     }
 
     #[test]
