@@ -75,15 +75,17 @@ function JobCardBase({ job, isCancelling, onCancel }: JobCardProps) {
   }, [onCancel, job.job_id]);
 
   const isActive = job.status === 'pending' || job.status === 'running';
-  const estDurationText = isActive
-    ? formatEstimatedDuration(
-        job.status === 'running'
-          ? job.estimated_remaining_seconds
-          : job.estimated_total_seconds ?? job.estimated_remaining_seconds,
-      )
-    : '';
-  const etaTimeText = isActive ? formatEtaTime(job.eta_at, now) : '';
-  const isRoughEstimate = isActive && job.estimate_basis === 'fallback';
+  const isOverrun = job.status === 'running' && Boolean(job.is_overrun);
+  const estDurationText =
+    isActive && !isOverrun
+      ? formatEstimatedDuration(
+          job.status === 'running'
+            ? job.estimated_remaining_seconds
+            : job.estimated_total_seconds ?? job.estimated_remaining_seconds,
+        )
+      : '';
+  const etaTimeText = isActive && !isOverrun ? formatEtaTime(job.eta_at, now) : '';
+  const isRoughEstimate = isActive && !isOverrun && job.estimate_basis === 'fallback';
   const totalEstTooltip =
     job.status === 'running' && job.estimated_total_seconds != null
       ? `Estimated total: ${formatEstimatedDuration(job.estimated_total_seconds)}`
@@ -145,30 +147,36 @@ function JobCardBase({ job, isCancelling, onCancel }: JobCardProps) {
           tier={job.service_tier}
           hideChip
         />
-        {(estDurationText || etaTimeText) && (
+        {(isOverrun || estDurationText || etaTimeText) && (
           <div
             className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-gray-700"
             title={totalEstTooltip}
           >
-            {estDurationText ? (
-              <span className="font-mono tabular-nums">
-                {job.status === 'running' ? `${estDurationText} left` : estDurationText}
-              </span>
-            ) : null}
-            {estDurationText && etaTimeText ? (
-              <span className="text-gray-400" aria-hidden="true">·</span>
-            ) : null}
-            {etaTimeText ? (
-              <span className="font-mono tabular-nums">ETA {etaTimeText}</span>
-            ) : null}
-            {isRoughEstimate ? (
-              <span
-                className="inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
-                title="Rough estimate — not enough completed history or missing episode duration"
-              >
-                rough
-              </span>
-            ) : null}
+            {isOverrun ? (
+              <span className="text-amber-700">Taking longer than usual</span>
+            ) : (
+              <>
+                {estDurationText ? (
+                  <span className="font-mono tabular-nums">
+                    {job.status === 'running' ? `${estDurationText} left` : estDurationText}
+                  </span>
+                ) : null}
+                {estDurationText && etaTimeText ? (
+                  <span className="text-gray-400" aria-hidden="true">·</span>
+                ) : null}
+                {etaTimeText ? (
+                  <span className="font-mono tabular-nums">ETA {etaTimeText}</span>
+                ) : null}
+                {isRoughEstimate ? (
+                  <span
+                    className="inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
+                    title="Rough estimate — not enough completed history or missing episode duration"
+                  >
+                    rough
+                  </span>
+                ) : null}
+              </>
+            )}
           </div>
         )}
       </div>

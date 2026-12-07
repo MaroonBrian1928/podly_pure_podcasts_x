@@ -105,13 +105,7 @@ export interface Job {
   estimated_remaining_seconds?: number | null;
   eta_at?: string | null;
   estimate_basis?: 'history' | 'fallback' | null;
-}
-
-export interface QueueEtaSummary {
-  total_remaining_seconds: number;
-  eta_at: string | null;
-  estimate_basis: 'history' | 'fallback' | null;
-  active_jobs: number;
+  is_overrun?: boolean | null;
 }
 
 export interface JobManagerRun {
@@ -134,7 +128,6 @@ export interface JobManagerRun {
 
 export interface JobManagerStatus {
   run: JobManagerRun | null;
-  queue_eta?: QueueEtaSummary | null;
 }
 
 export interface CleanupPreview {

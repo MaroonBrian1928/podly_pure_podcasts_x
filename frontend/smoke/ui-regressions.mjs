@@ -269,7 +269,7 @@ await scenario('jobs page (desktop)', { width: 1280, height: 600 }, async (page)
 await scenario('jobs page estimates and queue ETA (desktop)', { width: 1280, height: 800 }, async (page) => {
   const etaRun = new Date(Date.now() + 12 * 60 * 1000).toISOString();
   const etaPending = new Date(Date.now() + 18 * 60 * 1000).toISOString();
-  const activeJobs = [
+  let activeJobs = [
     {
       job_id: 'job-running-eta',
       post_guid: 'guid-running',
@@ -290,6 +290,7 @@ await scenario('jobs page estimates and queue ETA (desktop)', { width: 1280, hei
       estimated_remaining_seconds: 720,
       eta_at: etaRun,
       estimate_basis: 'history',
+      is_overrun: false,
     },
     {
       job_id: 'job-pending-rough',
@@ -311,6 +312,7 @@ await scenario('jobs page estimates and queue ETA (desktop)', { width: 1280, hei
       estimated_remaining_seconds: 360,
       eta_at: etaPending,
       estimate_basis: 'fallback',
+      is_overrun: false,
     },
   ];
 
@@ -334,12 +336,6 @@ await scenario('jobs page estimates and queue ETA (desktop)', { width: 1280, hei
           counters_reset_at: null,
           progress_percentage: 0,
         },
-        queue_eta: {
-          total_remaining_seconds: 1080,
-          eta_at: etaPending,
-          estimate_basis: 'fallback',
-          active_jobs: 2,
-        },
       },
     })
   );
@@ -355,6 +351,18 @@ await scenario('jobs page estimates and queue ETA (desktop)', { width: 1280, hei
   check((await page.getByText('~12 min left').count()) > 0, 'running job card shows remaining time estimate');
   check((await page.getByText('~6 min').count()) > 0, 'pending job card shows total time estimate');
   check((await page.getByText('rough', { exact: true }).count()) >= 1, 'fallback estimate is marked as rough');
+
+  // Verify overrun running stage displays "Taking longer than usual" instead of "~5s left".
+  activeJobs = [
+    {
+      ...activeJobs[0],
+      estimated_remaining_seconds: 5,
+      is_overrun: true,
+    },
+  ];
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await page.getByText('Taking longer than usual').first().waitFor({ timeout: 5000 });
+  check((await page.getByText('~5s left').count()) === 0, 'overrun running job hides misleading ~5s left');
 });
 
 await scenario('config page (desktop)', { width: 1280, height: 400 }, async (page) => {
