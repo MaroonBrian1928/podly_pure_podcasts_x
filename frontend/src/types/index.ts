@@ -159,6 +159,10 @@ export interface LLMConfig {
   enable_llm_chapter_fallback_tagging?: boolean;
   chapter_full_block_text?: boolean;
   llm_service_tier?: 'default' | 'flex' | 'priority' | 'auto';
+  classifier_max_chunk_seconds?: number | null;
+  classifier_chunk_overlap_seconds?: number;
+  classifier_output_format?: 'offsets' | 'spans';
+  classifier_model?: string | null;
 }
 
 export type WhisperConfig =
