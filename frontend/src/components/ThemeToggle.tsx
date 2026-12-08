@@ -16,7 +16,7 @@ export default function ThemeToggle({ className = '' }: ThemeToggleProps) {
 
   const current =
     preference === 'system'
-      ? `System (${resolvedTheme})`
+      ? `System (${PREFERENCE_LABELS[resolvedTheme]})`
       : PREFERENCE_LABELS[preference];
   const title = `Theme: ${current}. Switch to ${PREFERENCE_LABELS[nextPreference]}.`;
 
@@ -24,15 +24,20 @@ export default function ThemeToggle({ className = '' }: ThemeToggleProps) {
     preference === 'system' ? MonitorIcon : preference === 'dark' ? MoonIcon : SunIcon;
 
   return (
-    <button
-      type="button"
-      onClick={cycleTheme}
-      className={`btn btn-secondary btn-icon ${className}`.trim()}
-      aria-label={title}
-      title={title}
-      data-theme-preference={preference}
-    >
-      <Icon className="h-4 w-4" />
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={cycleTheme}
+        className={`btn btn-secondary btn-icon ${className}`.trim()}
+        aria-label={title}
+        title={title}
+        data-theme-preference={preference}
+      >
+        <Icon className="h-4 w-4" />
+      </button>
+      <span className="sr-only" aria-live="polite">
+        {`Theme: ${current}`}
+      </span>
+    </>
   );
 }
