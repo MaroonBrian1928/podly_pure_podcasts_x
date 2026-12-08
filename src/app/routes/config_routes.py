@@ -10,8 +10,8 @@ from flask import Blueprint, jsonify, request
 
 from app.auth.guards import require_admin
 from app.config_store import (
-    _parse_int,
     apply_app_scheduler_side_effects,
+    effective_classifier_chunk_settings,
     hydrate_runtime_config_inplace,
     read_combined,
     to_pydantic_config,
@@ -604,25 +604,14 @@ def _validate_llm_update_before_write(
         current_chunk_overlap_seconds=current_overlap,
     )
 
-    effective_max = saved_max
-    env_max = _parse_int(
-        os.environ.get("CLASSIFIER_MAX_CHUNK_SECONDS"),
-        env_name="CLASSIFIER_MAX_CHUNK_SECONDS",
-    )
-    if env_max is not None and env_max > 0:
-        effective_max = env_max
-
-    effective_overlap = saved_overlap
-    env_overlap = _parse_int(
-        os.environ.get("CLASSIFIER_CHUNK_OVERLAP_SECONDS"),
-        env_name="CLASSIFIER_CHUNK_OVERLAP_SECONDS",
-    )
-    if env_overlap is not None and env_overlap >= 0:
-        effective_overlap = env_overlap
-
-    if effective_max is not None and effective_overlap >= effective_max:
+    effective_max, _ = effective_classifier_chunk_settings(saved_max, saved_overlap)
+    if (
+        "classifier_chunk_overlap_seconds" in llm_update
+        and effective_max is not None
+        and saved_overlap >= effective_max
+    ):
         raise ValueError(
-            f"classifier_chunk_overlap_seconds ({effective_overlap}) "
+            f"classifier_chunk_overlap_seconds ({saved_overlap}) "
             f"must be less than classifier_max_chunk_seconds ({effective_max})"
         )
 

@@ -942,13 +942,39 @@ def _apply_top_level_env_overrides(cfg: PydanticConfig) -> None:
 
 def _apply_classifier_env_overrides(cfg: PydanticConfig) -> None:
     """Apply environment variable overlays for ad-classifier preset settings."""
+    (
+        cfg.classifier_max_chunk_seconds,
+        cfg.classifier_chunk_overlap_seconds,
+    ) = effective_classifier_chunk_settings(
+        cfg.classifier_max_chunk_seconds,
+        cfg.classifier_chunk_overlap_seconds,
+    )
+
+    env_output_format = os.environ.get("CLASSIFIER_OUTPUT_FORMAT")
+    if env_output_format:
+        normalized_format = env_output_format.strip().lower()
+        if normalized_format == "offsets":
+            cfg.classifier_output_format = "offsets"
+        elif normalized_format == "spans":
+            cfg.classifier_output_format = "spans"
+        else:
+            logger.warning(
+                "Ignoring invalid CLASSIFIER_OUTPUT_FORMAT=%r (expected offsets|spans)",
+                env_output_format,
+            )
+
+
+def effective_classifier_chunk_settings(
+    max_chunk_seconds: int | None, chunk_overlap_seconds: int
+) -> tuple[int | None, int]:
+    """Normalize classifier chunk settings using the runtime environment rules."""
     env_max_chunk_seconds = _parse_int(
         os.environ.get("CLASSIFIER_MAX_CHUNK_SECONDS"),
         env_name="CLASSIFIER_MAX_CHUNK_SECONDS",
     )
     if env_max_chunk_seconds is not None:
         if env_max_chunk_seconds > 0:
-            cfg.classifier_max_chunk_seconds = env_max_chunk_seconds
+            max_chunk_seconds = env_max_chunk_seconds
         else:
             logger.warning(
                 "Ignoring non-positive CLASSIFIER_MAX_CHUNK_SECONDS=%r (expected > 0)",
@@ -966,43 +992,29 @@ def _apply_classifier_env_overrides(cfg: PydanticConfig) -> None:
                 env_chunk_overlap_seconds,
             )
         elif (
-            cfg.classifier_max_chunk_seconds is not None
-            and env_chunk_overlap_seconds >= cfg.classifier_max_chunk_seconds
+            max_chunk_seconds is not None
+            and env_chunk_overlap_seconds >= max_chunk_seconds
         ):
             logger.warning(
                 "Ignoring CLASSIFIER_CHUNK_OVERLAP_SECONDS=%r because it is >= "
                 "classifier_max_chunk_seconds (%s)",
                 env_chunk_overlap_seconds,
-                cfg.classifier_max_chunk_seconds,
+                max_chunk_seconds,
             )
         else:
-            cfg.classifier_chunk_overlap_seconds = env_chunk_overlap_seconds
+            chunk_overlap_seconds = env_chunk_overlap_seconds
 
-    if (
-        cfg.classifier_max_chunk_seconds is not None
-        and cfg.classifier_chunk_overlap_seconds >= cfg.classifier_max_chunk_seconds
-    ):
+    if max_chunk_seconds is not None and chunk_overlap_seconds >= max_chunk_seconds:
         logger.warning(
             "Stored classifier_chunk_overlap_seconds (%s) is >= effective "
             "classifier_max_chunk_seconds (%s); disabling overlap (setting 0) "
             "for runtime config",
-            cfg.classifier_chunk_overlap_seconds,
-            cfg.classifier_max_chunk_seconds,
+            chunk_overlap_seconds,
+            max_chunk_seconds,
         )
-        cfg.classifier_chunk_overlap_seconds = 0
+        chunk_overlap_seconds = 0
 
-    env_output_format = os.environ.get("CLASSIFIER_OUTPUT_FORMAT")
-    if env_output_format:
-        normalized_format = env_output_format.strip().lower()
-        if normalized_format == "offsets":
-            cfg.classifier_output_format = "offsets"
-        elif normalized_format == "spans":
-            cfg.classifier_output_format = "spans"
-        else:
-            logger.warning(
-                "Ignoring invalid CLASSIFIER_OUTPUT_FORMAT=%r (expected offsets|spans)",
-                env_output_format,
-            )
+    return max_chunk_seconds, chunk_overlap_seconds
 
 
 def _apply_remote_whisper_runtime_overrides(whisper: RemoteWhisperConfig) -> None:

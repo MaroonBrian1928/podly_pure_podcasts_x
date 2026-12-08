@@ -344,6 +344,39 @@ def test_parse_spans_response_accepts_fenced_json_and_apostrophes() -> None:
     assert parsed[0].reason == "Host's mid-roll sponsor read"
 
 
+@pytest.mark.parametrize(
+    ("start", "end", "confidence"),
+    [
+        (10, 10, 0.9),
+        (20, 10, 0.9),
+        (float("nan"), 20, 0.9),
+        (10, float("inf"), 0.9),
+        (10, 20, float("nan")),
+    ],
+)
+def test_parse_spans_response_rejects_invalid_span_values(
+    start: float, end: float, confidence: float
+) -> None:
+    response = json.dumps(
+        {
+            "ad_segments": [
+                {"start_time": start, "end_time": end, "confidence": confidence}
+            ]
+        }
+    )
+    with pytest.raises(ValueError):
+        parse_spans_response(response)
+
+
+def test_parse_spans_response_rejects_prediction_after_fence() -> None:
+    response = (
+        '```json\n{"ad_segments": []}\n```\n'
+        '{"ad_segments": [{"start_time": 10, "end_time": 20, "confidence": 0.9}]}'
+    )
+    with pytest.raises(ValueError, match="more than one prediction object"):
+        parse_spans_response(response)
+
+
 def test_create_spans_identifications_midpoint_rule_and_candidate_labeling() -> None:
     config = create_standard_test_config()
     config.output.min_confidence = 0.7
@@ -1449,3 +1482,34 @@ def test_put_config_rejects_partial_overlap_ge_stored_or_env_max(
         after = read_combined()
         assert after["llm"]["classifier_max_chunk_seconds"] == 7200
         assert after["llm"]["classifier_chunk_overlap_seconds"] == 900
+
+
+def test_put_config_ignores_invalid_env_overlap_like_runtime(
+    app: Any, monkeypatch: Any
+) -> None:
+    if "config" not in app.blueprints:
+        app.register_blueprint(config_bp)
+    with app.app_context():
+        app.config["PODLY_APP_ROLE"] = "writer"
+        ensure_defaults()
+        update_combined(
+            {
+                "llm": {
+                    "classifier_max_chunk_seconds": 7200,
+                    "classifier_chunk_overlap_seconds": 900,
+                }
+            }
+        )
+        monkeypatch.setenv("CLASSIFIER_MAX_CHUNK_SECONDS", "600")
+        monkeypatch.setenv("CLASSIFIER_CHUNK_OVERLAP_SECONDS", "900")
+
+        with (
+            patch("app.routes.config_routes.require_admin", return_value=(None, None)),
+            patch("app.routes.config_routes.writer_client.action") as mock_action,
+        ):
+            resp = app.test_client().put(
+                "/api/config", json={"llm": {"llm_model": "test-model"}}
+            )
+
+        assert resp.status_code == 200
+        mock_action.assert_called_once()
