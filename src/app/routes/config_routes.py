@@ -11,9 +11,11 @@ from flask import Blueprint, jsonify, request
 from app.auth.guards import require_admin
 from app.config_store import (
     apply_app_scheduler_side_effects,
+    effective_classifier_chunk_settings,
     hydrate_runtime_config_inplace,
     read_combined,
     to_pydantic_config,
+    validate_llm_classifier_settings,
 )
 from app.pricing_client import helper_env
 from app.runtime_config import config as runtime_config
@@ -184,6 +186,21 @@ def _hydrate_llm_config(data: dict[str, Any]) -> None:
         "llm_service_tier",
         llm.get("llm_service_tier"),
     )
+    llm["classifier_max_chunk_seconds"] = getattr(
+        runtime_config,
+        "classifier_max_chunk_seconds",
+        llm.get("classifier_max_chunk_seconds"),
+    )
+    llm["classifier_chunk_overlap_seconds"] = getattr(
+        runtime_config,
+        "classifier_chunk_overlap_seconds",
+        llm.get("classifier_chunk_overlap_seconds"),
+    )
+    llm["classifier_output_format"] = getattr(
+        runtime_config,
+        "classifier_output_format",
+        llm.get("classifier_output_format"),
+    )
 
 
 def _hydrate_whisper_config(data: dict[str, Any]) -> None:
@@ -318,6 +335,9 @@ _SIMPLE_LLM_ENV_MAP: dict[str, str] = {
     "LLM_MAX_INPUT_TOKENS_PER_CALL": "llm.llm_max_input_tokens_per_call",
     "LLM_MAX_INPUT_TOKENS_PER_MINUTE": "llm.llm_max_input_tokens_per_minute",
     "LLM_SERVICE_TIER": "llm.llm_service_tier",
+    "CLASSIFIER_MAX_CHUNK_SECONDS": "llm.classifier_max_chunk_seconds",
+    "CLASSIFIER_CHUNK_OVERLAP_SECONDS": "llm.classifier_chunk_overlap_seconds",
+    "CLASSIFIER_OUTPUT_FORMAT": "llm.classifier_output_format",
 }
 
 
@@ -565,6 +585,37 @@ def _strip_env_overridden_fields(
     return cleaned, stripped
 
 
+def _validate_llm_update_before_write(
+    payload: dict[str, Any], current_combined: dict[str, Any]
+) -> None:
+    """Validate incoming LLM classifier settings against DB and env overrides."""
+    llm_update = payload.get("llm")
+    if not isinstance(llm_update, dict):
+        return
+
+    current_llm = current_combined.get("llm", {})
+    current_max = current_llm.get("classifier_max_chunk_seconds")
+    current_overlap_raw = current_llm.get("classifier_chunk_overlap_seconds")
+    current_overlap = 0 if current_overlap_raw is None else int(current_overlap_raw)
+
+    saved_max, saved_overlap = validate_llm_classifier_settings(
+        llm_update,
+        current_max_chunk_seconds=current_max,
+        current_chunk_overlap_seconds=current_overlap,
+    )
+
+    effective_max, _ = effective_classifier_chunk_settings(saved_max, saved_overlap)
+    if (
+        "classifier_chunk_overlap_seconds" in llm_update
+        and effective_max is not None
+        and saved_overlap >= effective_max
+    ):
+        raise ValueError(
+            f"classifier_chunk_overlap_seconds ({saved_overlap}) "
+            f"must be less than classifier_max_chunk_seconds ({effective_max})"
+        )
+
+
 @config_bp.route("/api/config", methods=["PUT"])
 def api_put_config() -> flask.Response:
     _, error_response = require_admin()
@@ -590,7 +641,21 @@ def api_put_config() -> flask.Response:
         )
 
     try:
-        previous_app_settings = dict(read_combined().get("app", {}))
+        current_combined = read_combined()
+        previous_app_settings = dict(current_combined.get("app", {}))
+        try:
+            _validate_llm_update_before_write(payload, current_combined)
+        except ValueError as validation_err:
+            logger.warning("Rejected invalid config update: %s", validation_err)
+            return flask.make_response(
+                jsonify(
+                    {
+                        "error": str(validation_err),
+                        "details": str(validation_err),
+                    }
+                ),
+                400,
+            )
         try:
             result = writer_client.action(
                 "update_combined_config",

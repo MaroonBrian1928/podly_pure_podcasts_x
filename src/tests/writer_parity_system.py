@@ -99,6 +99,46 @@ WRITER_DIFFERENTIAL_CASES = (
         "semantics": "combined_config_invalid",
         "expect_success": False,
     },
+    {
+        "case_id": "system_update_combined_config_invalid_classifier_max_chunk",
+        "operation": "action",
+        "action": "update_combined_config",
+        "owner_group": "system",
+        "owner": "update_combined_config",
+        "source": "src/app/writer/actions/system.py:update_combined_config_action",
+        "semantics": "combined_config_invalid",
+        "expect_success": False,
+    },
+    {
+        "case_id": "system_update_combined_config_invalid_classifier_negative_overlap",
+        "operation": "action",
+        "action": "update_combined_config",
+        "owner_group": "system",
+        "owner": "update_combined_config",
+        "source": "src/app/writer/actions/system.py:update_combined_config_action",
+        "semantics": "combined_config_invalid",
+        "expect_success": False,
+    },
+    {
+        "case_id": "system_update_combined_config_invalid_classifier_overlap_ge_max",
+        "operation": "action",
+        "action": "update_combined_config",
+        "owner_group": "system",
+        "owner": "update_combined_config",
+        "source": "src/app/writer/actions/system.py:update_combined_config_action",
+        "semantics": "combined_config_invalid",
+        "expect_success": False,
+    },
+    {
+        "case_id": "system_update_combined_config_invalid_classifier_output_format",
+        "operation": "action",
+        "action": "update_combined_config",
+        "owner_group": "system",
+        "owner": "update_combined_config",
+        "source": "src/app/writer/actions/system.py:update_combined_config_action",
+        "semantics": "combined_config_invalid",
+        "expect_success": False,
+    },
 )
 
 
@@ -211,7 +251,13 @@ def _params_for_case(case_id: str) -> dict[str, Any]:
         },
         "system_update_combined_config_multiple_sections": lambda: {
             "payload": {
-                "llm": {"llm_model": "synthetic-parity-model", "llm_api_key": ""},
+                "llm": {
+                    "llm_model": "synthetic-parity-model",
+                    "llm_api_key": "",
+                    "classifier_max_chunk_seconds": 7200,
+                    "classifier_chunk_overlap_seconds": 900,
+                    "classifier_output_format": "spans",
+                },
                 "whisper": {"whisper_type": "test"},
                 "processing": {
                     "num_segments_to_input_to_prompt": 73,
@@ -247,6 +293,39 @@ def _params_for_case(case_id: str) -> dict[str, Any]:
         },
         "system_update_combined_config_invalid_payload": lambda: {
             "payload": None,
+        },
+        "system_update_combined_config_invalid_classifier_max_chunk": lambda: {
+            "payload": {
+                "llm": {
+                    "llm_model": "should-not-be-committed",
+                    "classifier_max_chunk_seconds": 0,
+                }
+            },
+        },
+        "system_update_combined_config_invalid_classifier_negative_overlap": lambda: {
+            "payload": {
+                "llm": {
+                    "llm_model": "should-not-be-committed",
+                    "classifier_chunk_overlap_seconds": -5,
+                }
+            },
+        },
+        "system_update_combined_config_invalid_classifier_overlap_ge_max": lambda: {
+            "payload": {
+                "llm": {
+                    "llm_model": "should-not-be-committed",
+                    "classifier_max_chunk_seconds": 600,
+                    "classifier_chunk_overlap_seconds": 600,
+                }
+            },
+        },
+        "system_update_combined_config_invalid_classifier_output_format": lambda: {
+            "payload": {
+                "llm": {
+                    "llm_model": "should-not-be-committed",
+                    "classifier_output_format": "markdown",
+                }
+            },
         },
     }
     try:

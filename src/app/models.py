@@ -565,6 +565,17 @@ class LLMSettings(db.Model):  # type: ignore[name-defined, misc]
         nullable=False,
         default=DEFAULTS.LLM_SERVICE_TIER,
     )
+    classifier_max_chunk_seconds = db.Column(db.Integer, nullable=True)
+    classifier_chunk_overlap_seconds = db.Column(
+        db.Integer,
+        nullable=False,
+        default=DEFAULTS.CLASSIFIER_CHUNK_OVERLAP_SECONDS,
+    )
+    classifier_output_format = db.Column(
+        db.Text,
+        nullable=False,
+        default=DEFAULTS.CLASSIFIER_OUTPUT_FORMAT,
+    )
 
     created_at = db.Column(db.DateTime, nullable=False, default=_utc_now_naive)
     updated_at = db.Column(db.DateTime, nullable=False, default=_utc_now_naive)

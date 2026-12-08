@@ -29,6 +29,11 @@ CHAPTER_FULL_BLOCK_TEXT = False
 LLM_SERVICE_TIER = "default"
 LLM_SERVICE_TIER_MAX_RETRIES = 3
 LLM_SERVICE_TIER_BASE_DELAY_SEC = 5
+# Classifier chunking / output format defaults
+# (null max chunk seconds = segment-count chunking; 'offsets' = default prompt/parser).
+CLASSIFIER_MAX_CHUNK_SECONDS: int | None = None
+CLASSIFIER_CHUNK_OVERLAP_SECONDS = 0
+CLASSIFIER_OUTPUT_FORMAT = "offsets"
 
 # Whisper defaults
 WHISPER_DEFAULT_TYPE = "groq"

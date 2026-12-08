@@ -1,6 +1,7 @@
 import { toast } from 'react-hot-toast';
 import { configApi } from '../../../services/api';
 import { useConfigContext } from '../ConfigContext';
+import { getClassifierChunkValidationErrors } from '../../../hooks/useConfigState';
 import { Section, Field, ToggleField, SaveButton, TestButton } from '../shared';
 import type { LLMConfig } from '../../../types';
 
@@ -19,7 +20,8 @@ const LLM_MODEL_ALIASES: string[] = [
 const numberOrNull = (value: string) => (value === '' ? null : Number(value));
 
 export default function LLMSection() {
-  const { pending, setField, getEnvHint, isFieldReadOnly, handleSave, isSaving } = useConfigContext();
+  const { pending, setField, updatePending, getEnvHint, isFieldReadOnly, handleSave, isSaving } =
+    useConfigContext();
 
   if (!pending) return null;
 
@@ -34,6 +36,46 @@ export default function LLMSection() {
   const maxInputPerCallReadOnly = isFieldReadOnly('llm.llm_max_input_tokens_per_call');
   const maxInputPerMinReadOnly = isFieldReadOnly('llm.llm_max_input_tokens_per_minute');
   const serviceTierReadOnly = isFieldReadOnly('llm.llm_service_tier');
+  const classifierOutputFormatReadOnly = isFieldReadOnly('llm.classifier_output_format');
+  const classifierMaxChunkReadOnly = isFieldReadOnly('llm.classifier_max_chunk_seconds');
+  const classifierChunkOverlapReadOnly = isFieldReadOnly('llm.classifier_chunk_overlap_seconds');
+  const { maxChunkError, overlapError, firstError: classifierValidationError } =
+    getClassifierChunkValidationErrors(pending.llm);
+  const maxChunkSeconds = pending.llm?.classifier_max_chunk_seconds ?? null;
+
+  const isWholeEpisodePresetActive =
+    pending.llm?.classifier_max_chunk_seconds === 7200 &&
+    (pending.llm?.classifier_chunk_overlap_seconds ?? 0) === 900 &&
+    (pending.llm?.classifier_output_format ?? 'offsets') === 'spans';
+
+  const isChunkedDefaultActive =
+    (pending.llm?.classifier_max_chunk_seconds ?? null) === null &&
+    (pending.llm?.classifier_chunk_overlap_seconds ?? 0) === 0 &&
+    (pending.llm?.classifier_output_format ?? 'offsets') === 'offsets';
+
+  const applyWholeEpisodePreset = () => {
+    updatePending((prev) => ({
+      ...prev,
+      llm: {
+        ...prev.llm,
+        ...(!classifierMaxChunkReadOnly ? { classifier_max_chunk_seconds: 7200 } : {}),
+        ...(!classifierChunkOverlapReadOnly ? { classifier_chunk_overlap_seconds: 900 } : {}),
+        ...(!classifierOutputFormatReadOnly ? { classifier_output_format: 'spans' } : {}),
+      },
+    }));
+  };
+
+  const applyChunkedDefaultPreset = () => {
+    updatePending((prev) => ({
+      ...prev,
+      llm: {
+        ...prev.llm,
+        ...(!classifierMaxChunkReadOnly ? { classifier_max_chunk_seconds: null } : {}),
+        ...(!classifierChunkOverlapReadOnly ? { classifier_chunk_overlap_seconds: 0 } : {}),
+        ...(!classifierOutputFormatReadOnly ? { classifier_output_format: 'offsets' } : {}),
+      },
+    }));
+  };
 
   const handleTestLLM = () => {
     toast.promise(configApi.testLLM({ llm: pending.llm as LLMConfig }), {
@@ -96,25 +138,147 @@ export default function LLMSection() {
       </Section>
 
       <Section title="Ad detection">
-        <div className="space-y-4">
-          <ToggleField
-            label="Refine ad boundaries"
-            hint="Uses extra LLM calls to tighten where each ad starts and ends."
-            checked={pending?.llm?.enable_boundary_refinement ?? true}
-            onChange={(checked) => setField(['llm', 'enable_boundary_refinement'], checked)}
-          />
-          <ToggleField
-            label="Refine boundaries at word level"
-            hint="Uses saved WhisperX word timestamps for exact ad cuts and chapter start times; falls back to estimated timing when word timestamps are unavailable."
-            checked={!!pending?.llm?.enable_word_level_boundary_refinder}
-            onChange={(checked) => setField(['llm', 'enable_word_level_boundary_refinder'], checked)}
-          />
-          <ToggleField
-            label="Retry once when no ads are found after parse errors"
-            hint="Re-queues the episode once if the model found zero ads and at least one of its replies was malformed JSON."
-            checked={!!pending?.output?.auto_retry_zero_ads_on_parse_error}
-            onChange={(checked) => setField(['output', 'auto_retry_zero_ads_on_parse_error'], checked)}
-          />
+        <div className="space-y-5">
+          <div className="rounded-lg border border-gray-200 bg-gray-50/70 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-sm font-medium text-gray-800">Classifier preset</p>
+                <p className="text-xs text-gray-600">
+                  Switch between default segment-chunked classification and whole-episode (one-shot)
+                  spans mode without changing your LLM model.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={applyWholeEpisodePreset}
+                  disabled={
+                    classifierMaxChunkReadOnly &&
+                    classifierChunkOverlapReadOnly &&
+                    classifierOutputFormatReadOnly
+                  }
+                  className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isWholeEpisodePresetActive
+                      ? 'border-blue-600 bg-blue-600 text-white'
+                      : 'border-gray-300 bg-white text-gray-800 hover:bg-gray-100'
+                  }`}
+                >
+                  Whole-episode (one-shot) preset
+                </button>
+                <button
+                  type="button"
+                  onClick={applyChunkedDefaultPreset}
+                  disabled={
+                    classifierMaxChunkReadOnly &&
+                    classifierChunkOverlapReadOnly &&
+                    classifierOutputFormatReadOnly
+                  }
+                  className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isChunkedDefaultActive
+                      ? 'border-blue-600 bg-blue-600 text-white'
+                      : 'border-gray-300 bg-white text-gray-800 hover:bg-gray-100'
+                  }`}
+                >
+                  Chunked (default)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid gap-5 sm:grid-cols-2">
+            <Field
+              label="Output format"
+              hint="'offsets' returns per-segment timestamps; 'spans' returns whole-episode start/end ad windows."
+              envMeta={getEnvHint('llm.classifier_output_format')}
+            >
+              <select
+                className="input"
+                value={pending?.llm?.classifier_output_format ?? 'offsets'}
+                onChange={(e) => setField(['llm', 'classifier_output_format'], e.target.value)}
+                disabled={classifierOutputFormatReadOnly}
+              >
+                <option value="offsets">Offsets (default)</option>
+                <option value="spans">Spans (whole-episode / one-shot)</option>
+              </select>
+            </Field>
+            <Field
+              label="Max chunk duration (seconds, optional)"
+              hint="Leave blank for segment-count chunking. Set e.g. 7200 for 2-hour whole-episode chunks."
+              envMeta={getEnvHint('llm.classifier_max_chunk_seconds')}
+            >
+              <input
+                className={`input ${maxChunkError ? 'border-red-500 focus:border-red-500' : ''}`}
+                type="number"
+                min={1}
+                placeholder="Segment-count chunking"
+                value={pending?.llm?.classifier_max_chunk_seconds ?? ''}
+                onChange={(e) =>
+                  setField(
+                    ['llm', 'classifier_max_chunk_seconds'],
+                    numberOrNull(e.target.value)
+                  )
+                }
+                aria-invalid={Boolean(maxChunkError)}
+                disabled={classifierMaxChunkReadOnly}
+              />
+              {maxChunkError ? (
+                <p className="mt-1 text-xs text-red-600">{maxChunkError}</p>
+              ) : null}
+            </Field>
+            <Field
+              label="Chunk overlap (seconds)"
+              hint="Overlap between adjacent duration-based chunks (e.g. 900 for 15 minutes). Must be less than max chunk duration."
+              envMeta={getEnvHint('llm.classifier_chunk_overlap_seconds')}
+            >
+              <input
+                className={`input ${overlapError ? 'border-red-500 focus:border-red-500' : ''}`}
+                type="number"
+                min={0}
+                max={
+                  maxChunkSeconds !== null && maxChunkSeconds > 1
+                    ? maxChunkSeconds - 1
+                    : undefined
+                }
+                value={pending?.llm?.classifier_chunk_overlap_seconds ?? 0}
+                onChange={(e) =>
+                  setField(
+                    ['llm', 'classifier_chunk_overlap_seconds'],
+                    e.target.value === '' ? 0 : Number(e.target.value)
+                  )
+                }
+                aria-invalid={Boolean(overlapError)}
+                disabled={classifierChunkOverlapReadOnly}
+              />
+              {overlapError ? (
+                <p className="mt-1 text-xs text-red-600">{overlapError}</p>
+              ) : null}
+            </Field>
+          </div>
+
+          <div className="space-y-4">
+            <ToggleField
+              label="Refine ad boundaries"
+              hint="Uses extra LLM calls to tighten where each ad starts and ends."
+              checked={pending?.llm?.enable_boundary_refinement ?? true}
+              onChange={(checked) => setField(['llm', 'enable_boundary_refinement'], checked)}
+            />
+            <ToggleField
+              label="Refine boundaries at word level"
+              hint="Uses saved WhisperX word timestamps for exact ad cuts and chapter start times; falls back to estimated timing when word timestamps are unavailable."
+              checked={!!pending?.llm?.enable_word_level_boundary_refinder}
+              onChange={(checked) =>
+                setField(['llm', 'enable_word_level_boundary_refinder'], checked)
+              }
+            />
+            <ToggleField
+              label="Retry once when no ads are found after parse errors"
+              hint="Re-queues the episode once if the model found zero ads and at least one of its replies was malformed JSON."
+              checked={!!pending?.output?.auto_retry_zero_ads_on_parse_error}
+              onChange={(checked) =>
+                setField(['output', 'auto_retry_zero_ads_on_parse_error'], checked)
+              }
+            />
+          </div>
         </div>
       </Section>
 
@@ -233,7 +397,11 @@ export default function LLMSection() {
         </div>
       </Section>
 
-      <SaveButton onSave={handleSave} isPending={isSaving} />
+      <SaveButton
+        onSave={handleSave}
+        isPending={isSaving}
+        disabled={Boolean(classifierValidationError)}
+      />
 
       <datalist id="llm-model-datalist">
         {LLM_MODEL_ALIASES.map((m) => (

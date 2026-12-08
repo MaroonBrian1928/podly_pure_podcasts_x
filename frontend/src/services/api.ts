@@ -73,6 +73,8 @@ const buildAbsoluteUrl = (path: string): string => {
 const postApiPath = (guid: string, suffix: string): string =>
   `/api/posts/${encodeURIComponent(guid)}${suffix}`;
 
+export type IdentificationLabel = 'ad' | 'content' | 'ad_candidate' | (string & {});
+
 export const feedsApi = {
   getFeeds: async (): Promise<Feed[]> => {
     const response = await api.get('/feeds');
@@ -392,7 +394,7 @@ export const feedsApi = {
       mixed: boolean;
       identifications: Array<{
         id: number;
-        label: string;
+        label: IdentificationLabel;
         confidence: number | null;
         model_call_id: number;
       }>;
@@ -407,7 +409,7 @@ export const feedsApi = {
     identifications: Array<{
       id: number;
       transcript_segment_id: number;
-      label: string;
+      label: IdentificationLabel;
       confidence: number | null;
       model_call_id: number;
       segment_sequence_num: number;
@@ -622,7 +624,7 @@ export const feedsApi = {
       mixed: boolean;
       identifications: Array<{
         id: number;
-        label: string;
+        label: IdentificationLabel;
         confidence: number | null;
         model_call_id: number;
       }>;
@@ -637,7 +639,7 @@ export const feedsApi = {
     identifications: Array<{
       id: number;
       transcript_segment_id: number;
-      label: string;
+      label: IdentificationLabel;
       confidence: number | null;
       model_call_id: number;
       segment_sequence_num: number;

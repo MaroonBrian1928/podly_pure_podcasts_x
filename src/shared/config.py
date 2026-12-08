@@ -185,6 +185,28 @@ class Config(BaseModel):
             "pricier), 'auto'. Ignored for providers without service tiers."
         ),
     )
+    classifier_max_chunk_seconds: int | None = Field(
+        default=DEFAULTS.CLASSIFIER_MAX_CHUNK_SECONDS,
+        gt=0,
+        description=(
+            "Maximum duration in seconds per ad-classification chunk. "
+            "When null, chunks are sized by segment count instead."
+        ),
+    )
+    classifier_chunk_overlap_seconds: int = Field(
+        default=DEFAULTS.CLASSIFIER_CHUNK_OVERLAP_SECONDS,
+        ge=0,
+        description=(
+            "Overlap in seconds between adjacent duration-based classifier chunks."
+        ),
+    )
+    classifier_output_format: Literal["offsets", "spans"] = Field(
+        default=DEFAULTS.CLASSIFIER_OUTPUT_FORMAT,
+        description=(
+            "Classifier output format: 'offsets' (segment-offset JSON, default) "
+            "or 'spans' (whole-episode start/end timestamp spans)."
+        ),
+    )
     enable_llm_chapter_fallback_tagging: bool = Field(
         default=DEFAULTS.ENABLE_LLM_CHAPTER_FALLBACK_TAGGING,
         description=(
@@ -268,6 +290,20 @@ class Config(BaseModel):
             },
             deep=True,
         )
+
+    @model_validator(mode="after")
+    def validate_classifier_chunking(self) -> Config:
+        if (
+            self.classifier_max_chunk_seconds is not None
+            and self.classifier_chunk_overlap_seconds
+            >= self.classifier_max_chunk_seconds
+        ):
+            raise ValueError(
+                f"classifier_chunk_overlap_seconds "
+                f"({self.classifier_chunk_overlap_seconds}) must be less than "
+                f"classifier_max_chunk_seconds ({self.classifier_max_chunk_seconds})"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_whisper_config(self) -> Config:
