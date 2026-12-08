@@ -18,6 +18,14 @@ type ThemeContextValue = {
   resolvedTheme: ResolvedTheme;
   setPreference: (preference: ThemePreference) => void;
   toggleTheme: () => void;
+  cycleTheme: () => void;
+  nextPreference: ThemePreference;
+};
+
+const THEME_CYCLE: Record<ThemePreference, ThemePreference> = {
+  system: 'light',
+  light: 'dark',
+  dark: 'system',
 };
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
@@ -107,6 +115,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     });
   };
 
+  const cycleTheme = () => {
+    setPreference((current) => THEME_CYCLE[current]);
+  };
+
   return (
     <ThemeContext.Provider
       value={{
@@ -115,6 +127,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         resolvedTheme,
         setPreference,
         toggleTheme,
+        cycleTheme,
+        nextPreference: THEME_CYCLE[preference],
       }}
     >
       {children}

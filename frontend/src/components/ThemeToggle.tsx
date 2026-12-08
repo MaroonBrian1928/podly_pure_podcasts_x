@@ -1,29 +1,38 @@
-import { useTheme } from '../contexts/ThemeContext';
-import { MoonIcon, SunIcon } from './icons';
+import { useTheme, type ThemePreference } from '../contexts/ThemeContext';
+import { MonitorIcon, MoonIcon, SunIcon } from './icons';
 
 type ThemeToggleProps = {
   className?: string;
 };
 
-export default function ThemeToggle({ className = '' }: ThemeToggleProps) {
-  const { isDark, preference, toggleTheme } = useTheme();
+const PREFERENCE_LABELS: Record<ThemePreference, string> = {
+  system: 'System',
+  light: 'Light',
+  dark: 'Dark',
+};
 
-  const nextThemeLabel = isDark ? 'light' : 'dark';
-  const title =
+export default function ThemeToggle({ className = '' }: ThemeToggleProps) {
+  const { preference, resolvedTheme, cycleTheme, nextPreference } = useTheme();
+
+  const current =
     preference === 'system'
-      ? `Following your OS theme. Switch to ${nextThemeLabel} mode.`
-      : `Switch to ${nextThemeLabel} mode`;
+      ? `System (${resolvedTheme})`
+      : PREFERENCE_LABELS[preference];
+  const title = `Theme: ${current}. Switch to ${PREFERENCE_LABELS[nextPreference]}.`;
+
+  const Icon =
+    preference === 'system' ? MonitorIcon : preference === 'dark' ? MoonIcon : SunIcon;
 
   return (
     <button
       type="button"
-      onClick={toggleTheme}
+      onClick={cycleTheme}
       className={`btn btn-secondary btn-icon ${className}`.trim()}
       aria-label={title}
-      aria-pressed={isDark}
       title={title}
+      data-theme-preference={preference}
     >
-      {isDark ? <SunIcon className="h-4 w-4" /> : <MoonIcon className="h-4 w-4" />}
+      <Icon className="h-4 w-4" />
     </button>
   );
 }

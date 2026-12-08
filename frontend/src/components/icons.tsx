@@ -106,6 +106,10 @@ export const MoonIcon = (p: IconProps) => (
   <Outline {...p}><path d="M21 12.79A9 9 0 1 1 11.21 3c0 .24-.01.48-.01.72A7 7 0 0 0 20.28 12c.24 0 .48-.01.72-.01Z" /></Outline>
 );
 
+export const MonitorIcon = (p: IconProps) => (
+  <Outline {...p}><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" /></Outline>
+);
+
 export const PlayIcon = (p: IconProps) => <Solid {...p}><path d="M8 5v14l11-7z" /></Solid>;
 export const PauseIcon = (p: IconProps) => <Solid {...p}><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" /></Solid>;
 export const SpeakerWaveIcon = (p: IconProps) => (
