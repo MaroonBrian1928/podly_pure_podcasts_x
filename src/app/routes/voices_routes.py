@@ -8,7 +8,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 import flask
@@ -747,7 +747,7 @@ def api_voices_backfill() -> flask.Response:
 
     # The thread outlives this request, so hand it the real app object, not the
     # request-bound current_app proxy.
-    app = flask.current_app._get_current_object()  # type: ignore[attr-defined]
+    app = cast(Any, flask.current_app)._get_current_object()
     lock = acquire_lock(app)
     if lock is None:
         return flask.make_response(
