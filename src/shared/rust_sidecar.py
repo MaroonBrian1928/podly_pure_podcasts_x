@@ -390,15 +390,14 @@ def try_render_feed_xml(
         str(db_path),
         "--feed-id",
         str(feed_id),
-        "--base-url",
-        base_url,
+        f"--base-url={base_url}",
     ]
     if include_unprocessed:
         args.append("--include-unprocessed")
     if feed_token:
-        args.extend(["--feed-token", feed_token])
+        args.append(f"--feed-token={feed_token}")
     if feed_secret:
-        args.extend(["--feed-secret", feed_secret])
+        args.append(f"--feed-secret={feed_secret}")
     return _try_feed_xml_command(args, "feed render")
 
 
@@ -422,17 +421,16 @@ def try_render_aggregate_feed_xml(
         str(db_path),
         "--user-id",
         str(user_id),
-        "--base-url",
-        base_url,
+        f"--base-url={base_url}",
         "--limit-per-feed",
         str(limit_per_feed),
     ]
     if require_auth:
         args.append("--require-auth")
     if feed_token:
-        args.extend(["--feed-token", feed_token])
+        args.append(f"--feed-token={feed_token}")
     if feed_secret:
-        args.extend(["--feed-secret", feed_secret])
+        args.append(f"--feed-secret={feed_secret}")
     return _try_feed_xml_command(args, "feed render-aggregate")
 
 
@@ -459,8 +457,7 @@ def try_render_post_stats(
                 "render",
                 "--db",
                 str(db_path),
-                "--post-guid",
-                post_guid,
+                f"--post-guid={post_guid}",
                 "--min-confidence",
                 str(min_confidence),
                 "--min-ad-segment-separation-seconds",
@@ -675,8 +672,7 @@ def try_detect_chapter_ads(
                 "detect",
                 "--audio",
                 str(audio_path),
-                "--filter-strings-csv",
-                filter_strings_csv,
+                f"--filter-strings-csv={filter_strings_csv}",
             ]
         )
     except RustSidecarError:
@@ -885,8 +881,7 @@ def try_merge_ad_segments(
                 "ad-merge",
                 "--db",
                 str(db_path),
-                "--post-guid",
-                post_guid,
+                f"--post-guid={post_guid}",
                 "--min-confidence",
                 str(min_confidence),
                 "--max-gap",
@@ -941,8 +936,7 @@ def try_wb_context(
         "wb-context",
         "--db",
         str(db_path),
-        "--post-guid",
-        post_guid,
+        f"--post-guid={post_guid}",
         "--ad-start",
         repr(float(ad_start)),
         "--ad-end",
@@ -1007,8 +1001,7 @@ def try_wb_resolve(  # noqa: PLR0912 — branches mirror the Python `_refine_*` 
         "wb-resolve",
         "--db",
         str(db_path),
-        "--post-guid",
-        post_guid,
+        f"--post-guid={post_guid}",
         "--orig-ad-start",
         repr(float(orig_ad_start)),
         "--orig-ad-end",
@@ -1087,8 +1080,7 @@ def try_wb_refine_from_llm(
             "wb-refine-from-llm",
             "--db",
             str(db_path),
-            "--post-guid",
-            post_guid,
+            f"--post-guid={post_guid}",
             "--orig-ad-start",
             repr(float(orig_ad_start)),
             "--orig-ad-end",
@@ -1163,8 +1155,7 @@ def try_repeat_ad_candidates(
             "repeat-ad-candidates",
             "--db",
             str(db_path),
-            "--post-guid",
-            post_guid,
+            f"--post-guid={post_guid}",
             "--target-first-seq",
             str(int(target_first_seq)),
             "--target-last-seq",
@@ -1226,8 +1217,7 @@ def try_chapter_topic_blocks(
         "topic-blocks",
         "--db",
         str(db_path),
-        "--post-guid",
-        post_guid,
+        f"--post-guid={post_guid}",
         "--target-block-count",
         str(int(target_block_count)),
         "--min-block-seconds",
