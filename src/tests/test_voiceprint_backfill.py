@@ -343,7 +343,15 @@ def test_api_backfill_starts_once_and_reports_status(tmp_path, monkeypatch):
     release = __import__("threading").Event()
     started = __import__("threading").Event()
 
+    seen: dict[str, object] = {}
+
     def fake_run(app_, lock, **_kwargs):
+        # Runs in a thread outside any request or app context, as in
+        # production: a current_app proxy would raise here.
+        try:
+            seen["instance_path"] = app_.instance_path
+        except RuntimeError as exc:
+            seen["error"] = str(exc)
         started.set()
         release.wait(5)
         lock.close()
@@ -354,6 +362,7 @@ def test_api_backfill_starts_once_and_reports_status(tmp_path, monkeypatch):
     first = client.post("/api/voices/backfill")
     assert first.status_code == 202
     assert started.wait(5)
+    assert seen == {"instance_path": app.instance_path}
     assert client.post("/api/voices/backfill").status_code == 409
     release.set()
 

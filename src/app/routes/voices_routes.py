@@ -745,7 +745,9 @@ def api_voices_backfill() -> flask.Response:
         return auth_error
     from podcast_processor.voiceprint_backfill import acquire_lock, run_backfill
 
-    app = flask.current_app
+    # The thread outlives this request, so hand it the real app object, not the
+    # request-bound current_app proxy.
+    app = flask.current_app._get_current_object()  # type: ignore[attr-defined]
     lock = acquire_lock(app)
     if lock is None:
         return flask.make_response(
