@@ -674,6 +674,12 @@ export default function VoicesPage() {
     queryFn: () => voicesApi.getReviewQueue(),
   });
 
+  const { data: backfillStatus } = useQuery({
+    queryKey: ['voices', 'backfill'],
+    queryFn: voicesApi.getBackfillStatus,
+    refetchInterval: 5000,
+  });
+
   const invalidateAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ['voices'] });
   }, [queryClient]);
@@ -712,6 +718,15 @@ export default function VoicesPage() {
     onError: () => toast.error('Failed to run voiceprint matching'),
   });
 
+  const backfillMutation = useMutation({
+    mutationFn: voicesApi.startBackfill,
+    onSuccess: () => {
+      toast.success('Voiceprint backfill queued');
+      void queryClient.invalidateQueries({ queryKey: ['voices', 'backfill'] });
+    },
+    onError: () => toast.error('Could not start voiceprint backfill'),
+  });
+
   const renameMutation = useMutation({
     mutationFn: ({ identityId, name }: { identityId: number; name: string }) =>
       voicesApi.renameIdentity(identityId, name),
@@ -735,6 +750,7 @@ export default function VoicesPage() {
     assignMutation.isPending ||
     rejectMutation.isPending ||
     matchMutation.isPending ||
+    backfillMutation.isPending ||
     renameMutation.isPending ||
     mergeMutation.isPending;
 
@@ -808,6 +824,14 @@ export default function VoicesPage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={anyBusy || backfillStatus?.running}
+            onClick={() => backfillMutation.mutate()}
+            className="btn btn-secondary btn-sm"
+          >
+            {backfillStatus?.running ? 'Backfill running' : 'Backfill missing voices'}
+          </button>
+          <button
+            type="button"
             disabled={anyBusy}
             onClick={() => matchMutation.mutate(false)}
             className="btn btn-secondary btn-sm"
@@ -816,6 +840,15 @@ export default function VoicesPage() {
           </button>
         </div>
       </div>
+
+      {backfillStatus && (backfillStatus.running || backfillStatus.total !== undefined) && (
+        <p className="text-sm text-gray-600" role="status">
+          Backfill: {backfillStatus.done}/{backfillStatus.total ?? 0} done,{' '}
+          {Object.entries(backfillStatus.skipped).map(([reason, count]) => `${reason}: ${count}`).join(', ') || '0 skipped'}, {' '}
+          {backfillStatus.failed} failed
+          {backfillStatus.current_post ? ` · post ${backfillStatus.current_post}` : ''}
+        </p>
+      )}
 
       {catalogue?.summary && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">

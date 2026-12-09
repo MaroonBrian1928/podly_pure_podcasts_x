@@ -293,6 +293,36 @@ def register_cli(app: Any) -> None:
     def voiceprints_group() -> None:
         """Manage speaker voiceprints and identities."""
 
+    @voiceprints_group.command("backfill")
+    @click.option("--feed", "feed_id", type=int)
+    @click.option("--post", "post_id", type=int)
+    @click.option("--limit", type=click.IntRange(min=1))
+    @click.option("--dry-run", is_flag=True)
+    def backfill_command(
+        feed_id: int | None, post_id: int | None, limit: int | None, dry_run: bool
+    ) -> None:
+        """Generate missing voiceprints from retained episode audio."""
+        from podcast_processor.voiceprint_backfill import (
+            acquire_lock,
+            run_backfill,
+        )
+        from podcast_processor.voiceprint_backfill import (
+            dry_run as preview,
+        )
+
+        if dry_run:
+            click.echo(
+                json.dumps(
+                    preview(feed_id=feed_id, post_id=post_id, limit=limit), indent=2
+                )
+            )
+            return
+        lock = acquire_lock(app)
+        if lock is None:
+            raise click.ClickException("A voiceprint backfill is already running")
+        summary = run_backfill(app, lock, feed_id=feed_id, post_id=post_id, limit=limit)
+        click.echo(json.dumps(summary, indent=2))
+
     @voiceprints_group.command("import")
     @click.argument(
         "jsonl_file", type=click.Path(exists=True, dir_okay=False, path_type=Path)

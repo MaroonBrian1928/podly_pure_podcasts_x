@@ -1062,6 +1062,21 @@ export interface VoicesReviewQueueResponse {
 }
 
 export const voicesApi = {
+  getBackfillStatus: async (): Promise<{
+    running: boolean;
+    total?: number;
+    done: number;
+    skipped: Record<string, number>;
+    failed: number;
+    current_post?: number | null;
+  }> => {
+    const response = await api.get('/api/voices/backfill');
+    return response.data;
+  },
+  startBackfill: async (): Promise<{ started: boolean }> => {
+    const response = await api.post('/api/voices/backfill');
+    return response.data;
+  },
   getCatalogue: async (params?: {
     feed_id?: number;
     identity_id?: number;

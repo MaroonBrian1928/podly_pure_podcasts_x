@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
@@ -734,6 +735,41 @@ def api_voices_match() -> flask.Response:
     rematch_all = bool(payload.get("all", False))
     summary = run_matching_all(rematch_all=rematch_all, logger=logger)
     return flask.jsonify(summary)
+
+
+@voices_bp.route("/api/voices/backfill", methods=["POST"])
+def api_voices_backfill() -> flask.Response:
+    """Start one cross-process background backfill."""
+    _, auth_error = require_admin("backfill speaker voiceprints")
+    if auth_error is not None:
+        return auth_error
+    from podcast_processor.voiceprint_backfill import acquire_lock, run_backfill
+
+    app = flask.current_app
+    lock = acquire_lock(app)
+    if lock is None:
+        return flask.make_response(
+            flask.jsonify({"error": "Voiceprint backfill already running"}), 409
+        )
+    thread = threading.Thread(
+        target=run_backfill, args=(app, lock), daemon=True, name="voiceprint-backfill"
+    )
+    try:
+        thread.start()
+    except Exception:
+        lock.close()
+        raise
+    return flask.make_response(flask.jsonify({"started": True}), 202)
+
+
+@voices_bp.route("/api/voices/backfill", methods=["GET"])
+def api_voices_backfill_status() -> flask.Response:
+    _, auth_error = require_admin("view voiceprint backfill")
+    if auth_error is not None:
+        return auth_error
+    from podcast_processor.voiceprint_backfill import read_status
+
+    return flask.jsonify(read_status(flask.current_app))
 
 
 @voices_bp.route("/api/voices/identities/<int:identity_id>", methods=["PATCH"])
