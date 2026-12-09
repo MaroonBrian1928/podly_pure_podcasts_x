@@ -17,7 +17,6 @@ from app.job_eta import (
     estimate_job,
     estimate_queue,
     extract_stage_durations,
-    load_stage_rates,
 )
 from app.models import Feed, Post, ProcessingJob
 
@@ -466,8 +465,16 @@ def test_ttl_rate_cache_job_meta_cache_and_shared_guid_dedup(app) -> None:
             assert post_spy.call_count == 2
             assert second[0]["eta_at"] == "2026-06-01T12:02:30Z"
 
-            # After 60s TTL expires, rate cache refreshes (but active job meta stays cached!)
+            # Backfilled duration must refresh with the metadata TTL.
+            post = db.session.query(Post).filter(Post.guid == "p2-guid").one()
+            post.duration = 2400
+            db.session.commit()
             fake_clock[0] = 1065.0
-            load_stage_rates(db.session)
+            refreshed = enrich_jobs_with_estimates(
+                [{"job_id": "job-p2", "status": "pending", "feed_title": "Feed A"}],
+                db.session,
+                now=T0,
+            )
+            assert refreshed[0]["estimated_total_seconds"] == 200.0
             assert fetch_spy.call_count == 2
-            assert post_spy.call_count == 3  # only from _fetch_completed_samples
+            assert post_spy.call_count == 4

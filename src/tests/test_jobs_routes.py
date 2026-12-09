@@ -54,12 +54,25 @@ def test_active_jobs_uses_rust_when_available(app):
         )
         db.session.commit()
 
-    rust_jobs = [{"job_id": "job-1", "status": "running"}]
+    rust_jobs = [
+        {
+            "job_id": "job-1",
+            "status": "running",
+            "estimated_total_seconds": 195.0,
+            "estimated_remaining_seconds": 195.0,
+            "eta_at": "2026-06-01T12:03:15Z",
+            "estimate_basis": "fallback",
+            "is_overrun": False,
+        }
+    ]
     with (
         mock.patch(
             "app.routes.jobs_routes.try_list_active_jobs", return_value=rust_jobs
         ) as rust_mock,
         mock.patch("app.routes.jobs_routes.get_jobs_manager") as manager_mock,
+        mock.patch(
+            "app.routes.jobs_routes.enrich_jobs_with_estimates"
+        ) as estimate_mock,
     ):
         response = app.test_client().get("/api/jobs/active?limit=7")
 
@@ -68,20 +81,31 @@ def test_active_jobs_uses_rust_when_available(app):
     assert len(payload) == 1
     assert payload[0]["job_id"] == "job-1"
     assert payload[0]["status"] == "running"
-    assert payload[0]["estimated_total_seconds"] > 0
-    assert payload[0]["estimated_remaining_seconds"] > 0
-    assert payload[0]["eta_at"] is not None
+    assert payload[0]["estimated_total_seconds"] == 195.0
+    assert payload[0]["estimated_remaining_seconds"] == 195.0
+    assert payload[0]["eta_at"] == "2026-06-01T12:03:15Z"
     assert payload[0]["estimate_basis"] == "fallback"
     assert payload[0]["is_overrun"] is False
     assert rust_mock.call_args.kwargs["limit"] == 7
     manager_mock.assert_not_called()
+    estimate_mock.assert_not_called()
 
 
 def test_all_jobs_uses_rust_when_available(app):
     app.testing = True
     app.register_blueprint(jobs_bp)
 
-    rust_jobs = [{"job_id": "job-2", "status": "completed"}]
+    rust_jobs = [
+        {
+            "job_id": "job-2",
+            "status": "completed",
+            "estimated_total_seconds": None,
+            "estimated_remaining_seconds": None,
+            "eta_at": None,
+            "estimate_basis": None,
+            "is_overrun": None,
+        }
+    ]
     with (
         mock.patch(
             "app.routes.jobs_routes.try_list_all_jobs", return_value=rust_jobs

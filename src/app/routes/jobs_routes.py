@@ -39,7 +39,11 @@ def api_list_active_jobs() -> ResponseReturnValue:
         if rust_result is not None
         else get_jobs_manager().list_active_jobs(limit=limit)
     )
-    return flask.jsonify(enrich_jobs_with_estimates(jobs, db.session))
+    return flask.jsonify(
+        jobs
+        if rust_result is not None
+        else enrich_jobs_with_estimates(jobs, db.session)
+    )
 
 
 @jobs_bp.route("/api/jobs/all", methods=["GET"])
@@ -57,7 +61,11 @@ def api_list_all_jobs() -> ResponseReturnValue:
         if rust_result is not None
         else get_jobs_manager().list_all_jobs_detailed(limit=limit)
     )
-    return flask.jsonify(enrich_jobs_with_estimates(jobs, db.session))
+    return flask.jsonify(
+        jobs
+        if rust_result is not None
+        else enrich_jobs_with_estimates(jobs, db.session)
+    )
 
 
 @jobs_bp.route("/api/job-manager/status", methods=["GET"])

@@ -348,6 +348,9 @@ await scenario('jobs page estimates and queue ETA (desktop)', { width: 1280, hei
   const queueBanner = page.getByTestId('queue-eta-summary');
   check(await queueBanner.isVisible(), 'jobs page shows cumulative queue ETA banner');
   check((await queueBanner.textContent())?.includes('~18 min') ?? false, 'queue ETA banner shows cumulative total');
+  activeJobs = [...activeJobs, { ...activeJobs[0], feed_title: 'Second Feed' }];
+  await page.waitForTimeout(1200);
+  check((await queueBanner.textContent())?.includes('~18 min') ?? false, 'duplicate shared-guid job does not double queue total');
   check((await page.getByText('~12 min left').count()) > 0, 'running job card shows remaining time estimate');
   check((await page.getByText('~6 min').count()) > 0, 'pending job card shows total time estimate');
   check((await page.getByText('rough', { exact: true }).count()) >= 1, 'fallback estimate is marked as rough');

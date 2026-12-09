@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
+mod job_eta;
+
 #[derive(Parser)]
 #[command(name = "podly_tools")]
 #[command(about = "Short-lived Podly helper process for file-heavy work")]
@@ -208,6 +210,8 @@ struct JobsListArgs {
     db: PathBuf,
     #[arg(long, default_value_t = 100)]
     limit: i64,
+    #[arg(long, hide = true)]
+    now: Option<String>,
 }
 
 #[derive(Args)]
@@ -3648,7 +3652,7 @@ fn render_jobs(args: JobsListArgs, active_only: bool) -> Result<Value> {
     let post_ids: Vec<i64> = entries.iter().filter_map(|(id, _)| *id).collect();
     let tier_by_post = load_service_tier_summary(&conn, &post_ids)?;
 
-    let jobs: Vec<Value> = entries
+    let mut jobs: Vec<Value> = entries
         .into_iter()
         .map(|(post_id, mut entry)| {
             if let Some(pid) = post_id {
@@ -3661,6 +3665,8 @@ fn render_jobs(args: JobsListArgs, active_only: bool) -> Result<Value> {
             entry
         })
         .collect();
+
+    job_eta::enrich(&conn, &mut jobs, args.now.as_deref())?;
 
     Ok(json!({ "jobs": jobs }))
 }
@@ -8728,9 +8734,10 @@ mod tests {
         let db_path = dir.path().join("podly.sqlite");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "CREATE TABLE feed (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+            "CREATE TABLE feed (id INTEGER PRIMARY KEY, title TEXT NOT NULL, ad_detection_strategy TEXT);
             CREATE TABLE post (
-                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL
+                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL,
+                whitelisted INTEGER DEFAULT 0, original_duration_seconds REAL, duration REAL
             );
             CREATE TABLE processing_job (
                 id TEXT PRIMARY KEY, post_guid TEXT NOT NULL, status TEXT NOT NULL,
@@ -8749,8 +8756,8 @@ mod tests {
                 error_message TEXT, retry_attempts INTEGER NOT NULL DEFAULT 0,
                 next_retry_at TEXT, service_tier TEXT
             );
-            INSERT INTO feed VALUES (1, 'Feed');
-            INSERT INTO post VALUES (1, 1, 'guid-1', 'Episode 1');
+            INSERT INTO feed VALUES (1, 'Feed', 'llm');
+            INSERT INTO post (id, feed_id, guid, title) VALUES (1, 1, 'guid-1', 'Episode 1');
             INSERT INTO processing_job VALUES
                 ('job-complete', 'guid-1', 'completed', 4, 'Done', 4, 100.0, NULL,
                     '2026-05-08 12:02:00', NULL, '2026-05-08 12:02:00',
@@ -8777,6 +8784,7 @@ mod tests {
             JobsListArgs {
                 db: db_path.clone(),
                 limit: 10,
+                now: None,
             },
             true,
         )
@@ -8805,6 +8813,7 @@ mod tests {
             JobsListArgs {
                 db: db_path,
                 limit: 10,
+                now: None,
             },
             false,
         )

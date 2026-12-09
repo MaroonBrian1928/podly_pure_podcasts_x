@@ -236,9 +236,8 @@ export default function JobsPage() {
     }
 
     // `/api/job-manager/status` stays purely on the read-only Rust sidecar;
-    // `/api/jobs/active` and `/api/jobs/all` read jobs via the Rust sidecar
-    // and attach estimates in Python using cached per-stage rates plus one
-    // lightweight active-jobs query.
+    // `/api/jobs/active` and `/api/jobs/all` include estimates from the
+    // selected Rust or Python job listing path.
     const interval = setInterval(() => {
       void silentLoadJobs();
       void loadStatus();
@@ -266,11 +265,11 @@ export default function JobsPage() {
   // newest-first and the worker runs FIFO, the newest pending job carries the
   // full-queue finish ETA even when pagination truncates older pending rows.
   const queueSummary = useMemo(() => {
-    const active = jobs.filter(
+    const active = Array.from(new Map(jobs.filter(
       job =>
         (job.status === 'running' || job.status === 'pending') &&
         (job.estimated_remaining_seconds != null || job.eta_at != null || job.is_overrun),
-    );
+    ).map(job => [job.job_id, job] as const)).values());
     if (active.length === 0) {
       return null;
     }

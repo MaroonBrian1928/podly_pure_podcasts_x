@@ -48,7 +48,7 @@ EMPTY_ESTIMATE_FIELDS: dict[str, None] = dict.fromkeys(
 # - _JOB_META_CACHE: engine_id -> {job_id: (duration_seconds, pipeline)}
 _CACHE_LOCK = Lock()
 _RATE_CACHE: dict[int, tuple[float, dict[str, dict[int, float]]]] = {}
-_JOB_META_CACHE: dict[int, dict[str, tuple[float | None, str]]] = {}
+_JOB_META_CACHE: dict[int, tuple[float, dict[str, tuple[float | None, str]]]] = {}
 
 
 @dataclass(frozen=True)
@@ -373,7 +373,14 @@ def enrich_jobs_with_estimates(
                 j["job_id"]: j.get("feed_title") for j in jobs if "job_id" in j
             }
             with _CACHE_LOCK:
-                job_meta = _JOB_META_CACHE.setdefault(cache_key, {})
+                cached_meta = _JOB_META_CACHE.get(cache_key)
+                if (
+                    cached_meta is None
+                    or time.monotonic() - cached_meta[0] >= RATE_CACHE_TTL_SECONDS
+                ):
+                    cached_meta = (time.monotonic(), {})
+                    _JOB_META_CACHE[cache_key] = cached_meta
+                job_meta = cached_meta[1]
                 unseen = [j for j in active_rows if j.id not in job_meta]
             if unseen:
                 posts_by_guid = _resolve_posts_by_guid(
@@ -386,7 +393,7 @@ def enrich_jobs_with_estimates(
                     for j in unseen
                 }
                 with _CACHE_LOCK:
-                    job_meta = _JOB_META_CACHE.setdefault(cache_key, {})
+                    job_meta = _JOB_META_CACHE[cache_key][1]
                     job_meta.update(new_meta)
                     if len(job_meta) > 500:
                         active_ids = {j.id for j in active_rows}
@@ -395,7 +402,7 @@ def enrich_jobs_with_estimates(
                                 del job_meta[stale]
             with _CACHE_LOCK:
                 meta_snapshot = {
-                    j.id: _JOB_META_CACHE.get(cache_key, {}).get(j.id, (None, "llm"))
+                    j.id: _JOB_META_CACHE[cache_key][1].get(j.id, (None, "llm"))
                     for j in active_rows
                 }
             active_inputs = [
