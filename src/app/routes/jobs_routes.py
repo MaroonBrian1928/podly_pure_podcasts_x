@@ -6,6 +6,7 @@ from flask.typing import ResponseReturnValue
 
 from app.auth.guards import require_admin
 from app.extensions import db
+from app.job_eta import enrich_jobs_with_estimates
 from app.jobs_manager import get_jobs_manager
 from app.jobs_manager_run_service import build_run_status_snapshot
 from app.post_cleanup import cleanup_processed_posts, count_cleanup_candidates
@@ -33,10 +34,16 @@ def api_list_active_jobs() -> ResponseReturnValue:
         db_path=get_instance_dir() / "sqlite3.db",
         limit=limit,
     )
-    if rust_result is not None:
-        return flask.jsonify(rust_result)
-    result = get_jobs_manager().list_active_jobs(limit=limit)
-    return flask.jsonify(result)
+    jobs = (
+        rust_result
+        if rust_result is not None
+        else get_jobs_manager().list_active_jobs(limit=limit)
+    )
+    return flask.jsonify(
+        jobs
+        if rust_result is not None
+        else enrich_jobs_with_estimates(jobs, db.session)
+    )
 
 
 @jobs_bp.route("/api/jobs/all", methods=["GET"])
@@ -49,10 +56,16 @@ def api_list_all_jobs() -> ResponseReturnValue:
         db_path=get_instance_dir() / "sqlite3.db",
         limit=limit,
     )
-    if rust_result is not None:
-        return flask.jsonify(rust_result)
-    result = get_jobs_manager().list_all_jobs_detailed(limit=limit)
-    return flask.jsonify(result)
+    jobs = (
+        rust_result
+        if rust_result is not None
+        else get_jobs_manager().list_all_jobs_detailed(limit=limit)
+    )
+    return flask.jsonify(
+        jobs
+        if rust_result is not None
+        else enrich_jobs_with_estimates(jobs, db.session)
+    )
 
 
 @jobs_bp.route("/api/job-manager/status", methods=["GET"])

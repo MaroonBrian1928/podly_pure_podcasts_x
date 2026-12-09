@@ -101,6 +101,11 @@ export interface Job {
       max_retries?: number;
     };
   };
+  estimated_total_seconds?: number | null;
+  estimated_remaining_seconds?: number | null;
+  eta_at?: string | null;
+  estimate_basis?: 'history' | 'fallback' | null;
+  is_overrun?: boolean | null;
 }
 
 export interface JobManagerRun {

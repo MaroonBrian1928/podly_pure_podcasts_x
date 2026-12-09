@@ -653,3 +653,149 @@ def test_split_uses_the_probed_track_when_the_source_has_several(
         for path, _offset in chunks:
             assert path.suffix == ".flac"
             assert audio._probe_audio_codec(path) == "flac"
+
+
+def test_rust_job_estimates_match_python_on_same_database(
+    tmp_path: Path, rust_bin: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    from flask import Flask
+
+    from app.extensions import db
+    from app.job_eta import clear_stage_rate_cache, enrich_jobs_with_estimates
+    from app.models import Feed, Post, ProcessingJob
+
+    db_path = tmp_path / "estimate-parity.sqlite"
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_path}"
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0)
+    with app.app_context():
+        db.init_app(app)
+        db.create_all()
+        feed = Feed(
+            title="Parity Feed",
+            rss_url="https://example.com/parity.xml",
+            ad_detection_strategy="llm",
+        )
+        db.session.add(feed)
+        db.session.flush()
+        db.session.add(
+            Post(
+                feed_id=feed.id,
+                guid="shared-guid",
+                title="Episode",
+                download_url="https://example.com/episode.mp3",
+                duration=3600,
+                whitelisted=True,
+            )
+        )
+        completed_start = fixed_now - timedelta(hours=1)
+        db.session.add_all(
+            [
+                ProcessingJob(
+                    id="completed-sample",
+                    post_guid="shared-guid",
+                    status="completed",
+                    created_at=completed_start,
+                    completed_at=completed_start + timedelta(seconds=300),
+                    stage_history=[
+                        {
+                            "step": 1,
+                            "step_name": "Downloading episode",
+                            "started_at": completed_start.isoformat(),
+                        },
+                        {
+                            "step": 2,
+                            "step_name": "Transcribing audio",
+                            "started_at": (
+                                completed_start + timedelta(seconds=30)
+                            ).isoformat(),
+                        },
+                        {
+                            "step": 3,
+                            "step_name": "Identifying ads",
+                            "started_at": (
+                                completed_start + timedelta(seconds=210)
+                            ).isoformat(),
+                        },
+                        {
+                            "step": 4,
+                            "step_name": "Processing audio",
+                            "started_at": (
+                                completed_start + timedelta(seconds=270)
+                            ).isoformat(),
+                        },
+                    ],
+                ),
+                ProcessingJob(
+                    id="running-parity",
+                    post_guid="shared-guid",
+                    status="running",
+                    current_step=2,
+                    total_steps=4,
+                    created_at=fixed_now - timedelta(minutes=3),
+                    started_at=fixed_now - timedelta(seconds=90),
+                    stage_history=[
+                        {
+                            "step": 2,
+                            "step_name": "Transcribing audio",
+                            "started_at": (
+                                fixed_now - timedelta(seconds=90)
+                            ).isoformat(),
+                        }
+                    ],
+                ),
+                ProcessingJob(
+                    id="pending-parity",
+                    post_guid="shared-guid",
+                    status="pending",
+                    current_step=0,
+                    total_steps=4,
+                    created_at=fixed_now - timedelta(minutes=1),
+                ),
+            ]
+        )
+        db.session.commit()
+        clear_stage_rate_cache()
+        rust_jobs = _run_rust(
+            rust_bin,
+            [
+                "jobs",
+                "all",
+                "--db",
+                str(db_path),
+                "--limit",
+                "10",
+                "--now",
+                fixed_now.isoformat(),
+            ],
+        )["jobs"]
+        python_jobs = enrich_jobs_with_estimates(
+            [
+                {
+                    "job_id": row["job_id"],
+                    "status": row["status"],
+                    "feed_title": row["feed_title"],
+                }
+                for row in rust_jobs
+            ],
+            db.session,
+            now=fixed_now,
+        )
+        fields = (
+            "estimated_total_seconds",
+            "estimated_remaining_seconds",
+            "eta_at",
+            "estimate_basis",
+            "is_overrun",
+        )
+        assert {
+            row["job_id"]: {field: row[field] for field in fields} for row in rust_jobs
+        } == {
+            row["job_id"]: {field: row[field] for field in fields}
+            for row in python_jobs
+        }
+        db.session.remove()
+        db.drop_all()

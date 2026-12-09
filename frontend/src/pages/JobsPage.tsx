@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { jobsApi } from '../services/api';
 import type {
   CleanupPreview,
@@ -7,7 +7,12 @@ import type {
   JobManagerStatus,
 } from '../types';
 import { JobProgressBar } from '../components/JobProgress';
-import { formatBackendDateTime } from '../utils/datetime';
+import {
+  backendDateMs,
+  formatBackendDateTime,
+  formatEstimatedDuration,
+  formatEtaTime,
+} from '../utils/datetime';
 import { useCascade } from '../hooks/useCascade';
 import { JobCard } from '../components/jobs/JobCard';
 import {
@@ -216,6 +221,9 @@ export default function JobsPage() {
     }
   }, [refresh]);
 
+  const run: JobManagerRun | null = managerStatus?.run ?? null;
+  const hasActiveWork = run ? run.queued_jobs + run.running_jobs > 0 : false;
+
   useEffect(() => {
     void loadStatus();
     void loadActive();
@@ -223,47 +231,78 @@ export default function JobsPage() {
   }, [loadActive, loadStatus, loadCleanupPreview]);
 
   useEffect(() => {
-    const queued = managerStatus?.run?.queued_jobs ?? 0;
-    const running = managerStatus?.run?.running_jobs ?? 0;
-    const hasActiveWork = queued + running > 0;
     if (!hasActiveWork) {
       return undefined;
     }
 
-    // Both endpoints prefer the Rust sidecar (read-only sqlite from a
-    // separate process), so polling doesn't pressure the Flask writer's
-    // connection pool. Keep them on the same brisk cadence so stage
-    // transitions and the manager counters stay in sync visually.
+    // `/api/job-manager/status` stays purely on the read-only Rust sidecar;
+    // `/api/jobs/active` and `/api/jobs/all` include estimates from the
+    // selected Rust or Python job listing path.
     const interval = setInterval(() => {
       void silentLoadJobs();
       void loadStatus();
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [
-    managerStatus?.run?.queued_jobs,
-    managerStatus?.run?.running_jobs,
-    loadStatus,
-    silentLoadJobs,
-  ]);
+  }, [hasActiveWork, loadStatus, silentLoadJobs]);
 
   useEffect(() => {
-    const queued = managerStatus?.run?.queued_jobs ?? 0;
-    const running = managerStatus?.run?.running_jobs ?? 0;
-    const hasActiveWork = queued + running > 0;
     if (!hasActiveWork && previousHasActiveWork.current) {
       void refresh();
     }
     previousHasActiveWork.current = hasActiveWork;
-  }, [managerStatus?.run?.queued_jobs, managerStatus?.run?.running_jobs, refresh]);
+  }, [hasActiveWork, refresh]);
 
-  const run: JobManagerRun | null = managerStatus?.run ?? null;
-  const hasActiveWork = run ? run.queued_jobs + run.running_jobs > 0 : false;
   const queuedJobsCount =
     run?.queued_jobs ?? jobs.filter(job => job.status === 'pending').length;
   const retentionDays = cleanupPreview?.retention_days ?? null;
   const cleanupDisabled = retentionDays === null || retentionDays <= 0;
   const cleanupEligibleCount = cleanupPreview?.count ?? 0;
+
+  // Derive the cumulative queue summary directly from the active jobs'
+  // server-computed estimates so `/api/job-manager/status` never runs a
+  // duplicate estimator pass on the same 1s tick. Because pending jobs arrive
+  // newest-first and the worker runs FIFO, the newest pending job carries the
+  // full-queue finish ETA even when pagination truncates older pending rows.
+  const queueSummary = useMemo(() => {
+    const active = Array.from(new Map(jobs.filter(
+      job =>
+        (job.status === 'running' || job.status === 'pending') &&
+        (job.estimated_remaining_seconds != null || job.eta_at != null || job.is_overrun),
+    ).map(job => [job.job_id, job] as const)).values());
+    if (active.length === 0) {
+      return null;
+    }
+    if (active.length === 1 && active[0].status === 'running' && active[0].is_overrun) {
+      return { overrunOnly: true as const, remainingText: '', etaTimeText: '', isRough: true };
+    }
+    let sumRemaining = 0;
+    let latestEtaIso: string | null = null;
+    let latestEtaMs = -Infinity;
+    let isRough = false;
+    for (const job of active) {
+      if (typeof job.estimated_remaining_seconds === 'number') {
+        sumRemaining += job.estimated_remaining_seconds;
+      }
+      const etaMs = backendDateMs(job.eta_at);
+      if (Number.isFinite(etaMs) && etaMs > latestEtaMs) {
+        latestEtaMs = etaMs;
+        latestEtaIso = job.eta_at ?? null;
+      }
+      if (job.estimate_basis === 'fallback' || job.is_overrun) {
+        isRough = true;
+      }
+    }
+    const wallRemaining = Number.isFinite(latestEtaMs)
+      ? Math.max(sumRemaining, Math.max(0, (latestEtaMs - Date.now()) / 1000))
+      : sumRemaining;
+    return {
+      overrunOnly: false as const,
+      remainingText: formatEstimatedDuration(wallRemaining),
+      etaTimeText: latestEtaIso ? formatEtaTime(latestEtaIso) : '',
+      isRough,
+    };
+  }, [jobs]);
 
   return (
     <div className="space-y-4">
@@ -280,6 +319,39 @@ export default function JobsPage() {
                 : 'Jobs Manager has not started yet.'}
             </p>
           </div>
+          {queueSummary ? (
+            <div
+              className="flex flex-wrap items-center gap-2 rounded-md border border-gray-200 bg-gray-50 px-3 py-1.5 text-xs text-gray-800"
+              data-testid="queue-eta-summary"
+            >
+              {queueSummary.overrunOnly ? (
+                <span className="text-amber-700">Taking longer than usual</span>
+              ) : (
+                <>
+                  <span className="text-gray-600">Queue total:</span>
+                  <span className="font-mono font-medium tabular-nums text-gray-900">
+                    {queueSummary.remainingText}
+                  </span>
+                  {queueSummary.etaTimeText ? (
+                    <>
+                      <span className="text-gray-400" aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums text-gray-900">
+                        ETA {queueSummary.etaTimeText}
+                      </span>
+                    </>
+                  ) : null}
+                  {queueSummary.isRough ? (
+                    <span
+                      className="inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
+                      title="Rough estimate — at least one queued job lacks history or episode duration"
+                    >
+                      rough
+                    </span>
+                  ) : null}
+                </>
+              )}
+            </div>
+          ) : null}
         </div>
 
         {statusError && (
