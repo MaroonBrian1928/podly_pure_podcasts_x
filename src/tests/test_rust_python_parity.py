@@ -653,3 +653,62 @@ def test_split_uses_the_probed_track_when_the_source_has_several(
         for path, _offset in chunks:
             assert path.suffix == ".flac"
             assert audio._probe_audio_codec(path) == "flac"
+
+
+def test_feed_render_accepts_token_and_guid_values_starting_with_dash(
+    tmp_path: Path, rust_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """URL-safe feed tokens can start with "-"; clap must not read them as flags.
+
+    Passed as "--feed-token <value>", a token like "-U..." made podly_tools
+    exit 2 ("unexpected argument '-U' found") and every render of that feed
+    fell back to Python.
+    """
+    from flask import Flask
+
+    from app.extensions import db
+    from app.models import Feed, Post
+    from shared import rust_sidecar
+
+    db_path = tmp_path / "dash-token.sqlite"
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_path}"
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    with app.app_context():
+        db.init_app(app)
+        db.create_all()
+        feed = Feed(title="Dash Feed", rss_url="https://example.com/dash.xml")
+        db.session.add(feed)
+        db.session.flush()
+        db.session.add(
+            Post(
+                feed_id=feed.id,
+                guid="-guid-starting-with-dash",
+                title="Episode",
+                download_url="https://example.com/episode.mp3",
+                whitelisted=True,
+                processed_audio_path="/srv/processed.mp3",
+            )
+        )
+        db.session.commit()
+        feed_id = feed.id
+
+    fallbacks: list[tuple[str, str]] = []
+    monkeypatch.setattr(rust_sidecar, "rust_tools_bin", lambda: rust_bin)
+    monkeypatch.setattr(
+        rust_sidecar, "_notify_rust_fallback", lambda *a: fallbacks.append(a)
+    )
+    monkeypatch.setenv(rust_sidecar.RUST_FEED_XML_ENABLED_ENV, "true")
+
+    xml = rust_sidecar.try_render_feed_xml(
+        db_path=db_path,
+        feed_id=feed_id,
+        base_url="https://podly.example",
+        include_unprocessed=False,
+        feed_token="-Utoken",
+        feed_secret="-Ssecret",
+    )
+
+    assert fallbacks == []
+    assert xml is not None
+    assert b"-Utoken" in xml
