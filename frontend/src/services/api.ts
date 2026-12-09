@@ -354,6 +354,8 @@ export const feedsApi = {
       }>;
       speaker_breakdown?: Array<{
         speaker_label: string | null;
+        speaker_identity?: string | null;
+        speaker_identity_status?: string | null;
         speaking_time_seconds: number;
         speaking_percentage: number;
         segment_count: number;
@@ -387,6 +389,8 @@ export const feedsApi = {
       start_time: number;
       end_time: number;
       speaker_label?: string | null;
+      speaker_identity?: string | null;
+      speaker_identity_status?: string | null;
       text: string;
       primary_label: 'ad' | 'content';
       mixed: boolean;
@@ -584,6 +588,8 @@ export const feedsApi = {
       }>;
       speaker_breakdown?: Array<{
         speaker_label: string | null;
+        speaker_identity?: string | null;
+        speaker_identity_status?: string | null;
         speaking_time_seconds: number;
         speaking_percentage: number;
         segment_count: number;
@@ -617,6 +623,8 @@ export const feedsApi = {
       start_time: number;
       end_time: number;
       speaker_label?: string | null;
+      speaker_identity?: string | null;
+      speaker_identity_status?: string | null;
       text: string;
       primary_label: 'ad' | 'content';
       mixed: boolean;
@@ -957,4 +965,176 @@ export const jobsApi = {
     const response = await api.post('/api/jobs/cleanup/run');
     return response.data;
   }
+};
+
+export interface VoiceAppearance {
+  voiceprint_id: number;
+  post_id: number;
+  post_guid: string;
+  post_title: string;
+  release_date: string | null;
+  feed_id: number;
+  feed_title: string;
+  speaker_label: string;
+  talk_seconds: number;
+  match_score: number | null;
+  match_status: string | null;
+  source: string;
+  model: string;
+  space: string;
+}
+
+export interface VoiceIdentityEntry {
+  id: number;
+  name: string;
+  created_at: string | null;
+  appearance_count: number;
+  feed_count: number;
+  total_talk_seconds: number;
+  appearances: VoiceAppearance[];
+}
+
+export interface VoiceFeedSummary {
+  id: number;
+  title: string;
+  voice_count: number;
+  appearance_count: number;
+}
+
+export interface VoicesCatalogueResponse {
+  identities: VoiceIdentityEntry[];
+  feeds: VoiceFeedSummary[];
+  summary: {
+    identity_count: number;
+    review_count: number;
+    unknown_group_count: number;
+    unknown_voiceprint_count: number;
+  };
+}
+
+export interface VoiceClip {
+  post_id: number;
+  post_guid: string;
+  post_title: string;
+  feed_title: string;
+  speaker_label: string;
+  original_start: number;
+  original_end: number;
+  processed_start: number;
+  processed_end: number;
+  duration_seconds: number;
+  text: string;
+  audio_url: string;
+  audio_available: boolean;
+}
+
+export interface VoiceReviewCard {
+  card_id: string;
+  kind: 'review';
+  voiceprint_ids: number[];
+  suggested_identity_id: number | null;
+  suggested_identity_name: string | null;
+  match_score: number | null;
+  space: string;
+  episode_count: number;
+  feed_count: number;
+  appearances: VoiceAppearance[];
+  clips: VoiceClip[];
+}
+
+export interface VoiceUnknownGroupCard {
+  card_id: string;
+  group_number: number;
+  kind: 'unknown_group';
+  voiceprint_ids: number[];
+  space: string;
+  episode_count: number;
+  feed_count: number;
+  appearances: VoiceAppearance[];
+  clips: VoiceClip[];
+}
+
+export interface VoicesReviewQueueResponse {
+  review_cards: VoiceReviewCard[];
+  unknown_groups: VoiceUnknownGroupCard[];
+  identities: Array<{ id: number; name: string }>;
+  threshold: number;
+}
+
+export const voicesApi = {
+  getBackfillStatus: async (): Promise<{
+    running: boolean;
+    total?: number;
+    done: number;
+    skipped: Record<string, number>;
+    failed: number;
+    current_post?: number | null;
+  }> => {
+    const response = await api.get('/api/voices/backfill');
+    return response.data;
+  },
+  startBackfill: async (): Promise<{ started: boolean }> => {
+    const response = await api.post('/api/voices/backfill');
+    return response.data;
+  },
+  getCatalogue: async (params?: {
+    feed_id?: number;
+    identity_id?: number;
+  }): Promise<VoicesCatalogueResponse> => {
+    const response = await api.get('/api/voices', { params });
+    return response.data;
+  },
+  getReviewQueue: async (params?: {
+    threshold?: number;
+  }): Promise<VoicesReviewQueueResponse> => {
+    const response = await api.get('/api/voices/review-queue', { params });
+    return response.data;
+  },
+  assignIdentity: async (payload: {
+    voiceprint_ids: number[];
+    name: string;
+  }): Promise<{
+    identity_id: number;
+    identity_name: string;
+    updated: number;
+    match_summary: { matched: number; auto: number; review: number; unknown: number };
+  }> => {
+    const response = await api.post('/api/voices/assign', payload);
+    return response.data;
+  },
+  rejectSuggestion: async (payload: {
+    voiceprint_ids: number[];
+  }): Promise<{ updated: number }> => {
+    const response = await api.post('/api/voices/reject', payload);
+    return response.data;
+  },
+  runMatch: async (all: boolean = false): Promise<{
+    matched: number;
+    auto: number;
+    review: number;
+    unknown: number;
+    updated: number;
+  }> => {
+    const response = await api.post('/api/voices/match', { all });
+    return response.data;
+  },
+  renameIdentity: async (
+    identityId: number,
+    name: string
+  ): Promise<{ identity_id: number; name: string }> => {
+    const response = await api.patch(`/api/voices/identities/${identityId}`, { name });
+    return response.data;
+  },
+  mergeIdentities: async (payload: {
+    source_identity_id: number;
+    target_identity_id: number;
+  }): Promise<{
+    source_identity_id: number;
+    target_identity_id: number;
+    reassigned: number;
+    match_summary: { matched: number; auto: number; review: number; unknown: number };
+  }> => {
+    const response = await api.post('/api/voices/identities/merge', payload);
+    return response.data;
+  },
 };

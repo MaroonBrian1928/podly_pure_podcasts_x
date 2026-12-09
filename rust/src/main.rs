@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
+mod voiceprint_match;
+
 #[derive(Parser)]
 #[command(name = "podly_tools")]
 #[command(about = "Short-lived Podly helper process for file-heavy work")]
@@ -32,6 +34,18 @@ enum Commands {
     Stats(StatsCommand),
     Transcript(TranscriptCommand),
     Chapters(ChaptersCommand),
+    Voices(VoicesCommand),
+}
+
+#[derive(Args)]
+struct VoicesCommand {
+    #[command(subcommand)]
+    command: VoicesSubcommand,
+}
+
+#[derive(Subcommand)]
+enum VoicesSubcommand {
+    Match(voiceprint_match::MatchArgs),
 }
 
 #[derive(Args)]
@@ -805,6 +819,9 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Voices(voices) => match voices.command {
+            VoicesSubcommand::Match(args) => print_json(&voiceprint_match::run(args)?),
+        },
         Commands::Audio(audio) => match audio.command {
             AudioSubcommand::Probe(args) => print_json(&probe_audio_path(&args.input)?),
             AudioSubcommand::Cut(args) => print_json(&cut_audio(args)?),
@@ -3318,6 +3335,7 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
     let transcript_segments = query_stats_transcript_segments(&conn, post.id)?;
     let audio_segments = query_stats_audio_segments(&conn, post.id)?;
     let identifications = query_stats_identifications(&conn, post.id)?;
+    let speaker_identities = query_stats_speaker_identities(&conn, post.id)?;
 
     let ad_detection_strategy = feed
         .as_ref()
@@ -3345,7 +3363,7 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
             let mixed = has_ad_label
                 && is_mixed_segment(segment.start_time, segment.end_time, &refined_windows);
             segment_mixed_by_id.insert(segment.id, mixed);
-            json!({
+            let mut seg_val = json!({
                 "id": segment.id,
                 "sequence_num": segment.sequence_num,
                 "start_time": round_to(segment.start_time, 1),
@@ -3360,7 +3378,25 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
                     "confidence": ident.confidence.map(|value| round_to(value, 2)),
                     "model_call_id": ident.model_call_id,
                 })).collect::<Vec<_>>(),
-            })
+            });
+            if let Some(label) = segment
+                .speaker_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some((identity_name, match_status)) = speaker_identities.get(label) {
+                    if let Some(obj) = seg_val.as_object_mut() {
+                        if let Some(name) = identity_name {
+                            obj.insert("speaker_identity".to_string(), json!(name));
+                        }
+                        if let Some(status) = match_status {
+                            obj.insert("speaker_identity_status".to_string(), json!(status));
+                        }
+                    }
+                }
+            }
+            seg_val
         })
         .collect();
 
@@ -3484,7 +3520,7 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
                 "end_time": round_to(*end, 3),
             })).collect::<Vec<_>>(),
             "edited_bleep_windows": build_edited_timeline_bleep_windows(&bleep_windows, &ad_blocks),
-            "speaker_breakdown": build_stats_speaker_breakdown(&transcript_segments),
+            "speaker_breakdown": build_stats_speaker_breakdown(&transcript_segments, &speaker_identities),
             "model_call_statuses": model_call_statuses,
             "model_types": model_types,
         },
@@ -4301,7 +4337,88 @@ fn is_mixed_segment(seg_start: f64, seg_end: f64, refined_windows: &[(f64, f64)]
     })
 }
 
-fn build_stats_speaker_breakdown(segments: &[StatsTranscriptSegmentRow]) -> Vec<Value> {
+type SpeakerIdentityEntry = (Option<String>, Option<String>);
+type SpeakerIdentityRankKey = (u8, u8, i64, i64);
+type SpeakerIdentityMap = HashMap<String, SpeakerIdentityEntry>;
+
+fn voiceprint_status_rank(status: Option<&str>) -> u8 {
+    match status {
+        Some("verified") => 0,
+        Some("auto") => 1,
+        Some("review") => 2,
+        Some("unknown") => 3,
+        _ => 4,
+    }
+}
+
+fn query_stats_speaker_identities(conn: &Connection, post_id: i64) -> Result<SpeakerIdentityMap> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='speaker_voiceprint'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_table {
+        return Ok(HashMap::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT sv.id, sv.speaker_label, sv.match_status, sv.match_score, si.name
+         FROM speaker_voiceprint sv
+         LEFT JOIN speaker_identity si ON sv.identity_id = si.id
+         WHERE sv.post_id = ?1",
+    )?;
+    let rows = stmt.query_map([post_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<f64>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+
+    let mut best: HashMap<String, (SpeakerIdentityRankKey, SpeakerIdentityEntry)> = HashMap::new();
+    for row in rows {
+        let (vp_id, raw_label, raw_status, raw_score, raw_name) = row?;
+        let label = raw_label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let status = raw_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let identity_name = raw_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if identity_name.is_none() && status.is_none() {
+            continue;
+        }
+        let rank = voiceprint_status_rank(status.as_deref());
+        let score_missing = if raw_score.is_some() { 0 } else { 1 };
+        let neg_score_scaled = raw_score
+            .map(|s| -(s * 1_000_000.0).round() as i64)
+            .unwrap_or(0);
+        let sort_key = (rank, score_missing, neg_score_scaled, -vp_id);
+        let entry = best.get(label);
+        if entry.is_none_or(|(prev_key, _)| sort_key < *prev_key) {
+            best.insert(label.to_string(), (sort_key, (identity_name, status)));
+        }
+    }
+
+    Ok(best.into_iter().map(|(k, (_, v))| (k, v)).collect())
+}
+
+fn build_stats_speaker_breakdown(
+    segments: &[StatsTranscriptSegmentRow],
+    speaker_identities: &SpeakerIdentityMap,
+) -> Vec<Value> {
     let mut totals: HashMap<Option<String>, (f64, i64)> = HashMap::new();
     let mut total_time = 0.0;
     for segment in segments {
@@ -4329,12 +4446,25 @@ fn build_stats_speaker_breakdown(segments: &[StatsTranscriptSegmentRow]) -> Vec<
     entries
         .into_iter()
         .map(|(label, (time, count))| {
-            json!({
+            let mut item = json!({
                 "speaker_label": label,
                 "speaking_time_seconds": round_to(time, 1),
                 "speaking_percentage": round_to(if total_time > 0.0 { time / total_time * 100.0 } else { 0.0 }, 1),
                 "segment_count": count,
-            })
+            });
+            if let Some(ref raw_label) = label {
+                if let Some((identity_name, match_status)) = speaker_identities.get(raw_label) {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(name) = identity_name {
+                            obj.insert("speaker_identity".to_string(), json!(name));
+                        }
+                        if let Some(status) = match_status {
+                            obj.insert("speaker_identity_status".to_string(), json!(status));
+                        }
+                    }
+                }
+            }
+            item
         })
         .collect()
 }

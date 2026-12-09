@@ -246,8 +246,10 @@ def _create_configured_app(
     app.config["developer_mode"] = config.developer_mode
 
     from app.cut_stats import register_cli
+    from app.voiceprints_cli import register_cli as register_voiceprints_cli
 
     register_cli(app)
+    register_voiceprints_cli(app)
 
     with app.app_context():
         if run_startup:

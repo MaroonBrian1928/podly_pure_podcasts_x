@@ -41,6 +41,11 @@ class Segment(BaseModel):
     words: list[WordTimestamp] | None = None
 
 
+class SpeakerEmbeddingPayload(BaseModel):
+    model: str
+    embeddings: dict[str, list[float]]
+
+
 def serialize_segment_word_timestamps(
     segments: Sequence[Segment],
 ) -> list[dict[str, Any]] | None:
@@ -196,6 +201,8 @@ class OpenAIWhisperTranscriber(Transcriber):
 
         self.logger = logger
         self.config = config
+        self.last_speaker_embeddings: SpeakerEmbeddingPayload | None = None
+        self._last_chunk_speaker_embeddings: SpeakerEmbeddingPayload | None = None
 
         self.openai_client = OpenAI(
             base_url=config.base_url,
@@ -229,6 +236,11 @@ class OpenAIWhisperTranscriber(Transcriber):
         total_chunks = len(chunks)
         self.logger.info("[WHISPER_REMOTE] Processing %d chunks", total_chunks)
         all_segments: list[Segment] = []
+        self.last_speaker_embeddings = None
+        merged_embeddings: dict[str, list[float]] = {}
+        merged_speaker_durations: dict[str, float] = {}
+        embedding_model: str | None = None
+        next_speaker_number = 0
 
         for idx, chunk in enumerate(chunks):
             chunk_path, offset = chunk
@@ -238,9 +250,25 @@ class OpenAIWhisperTranscriber(Transcriber):
                 total_chunks,
                 chunk_path,
             )
+            self._last_chunk_speaker_embeddings = None
             segments = self.get_segments_for_chunk(
                 str(chunk_path),
                 include_word_timestamps=include_word_timestamps,
+            )
+            chunk_payload = self._last_chunk_speaker_embeddings
+            if chunk_payload is not None and embedding_model is None:
+                embedding_model = chunk_payload.model
+            chunk_embeddings = (
+                chunk_payload.embeddings
+                if chunk_payload is not None and chunk_payload.model == embedding_model
+                else {}
+            )
+            next_speaker_number = self._reconcile_chunk_speakers(
+                segments,
+                chunk_embeddings,
+                merged_embeddings,
+                merged_speaker_durations,
+                next_speaker_number,
             )
             self.logger.info(
                 "[WHISPER_REMOTE] Chunk %d/%d complete: %d segments",
@@ -260,11 +288,81 @@ class OpenAIWhisperTranscriber(Transcriber):
                     )
 
         shutil.rmtree(audio_chunk_path)
+        if embedding_model is not None and merged_embeddings:
+            self.last_speaker_embeddings = SpeakerEmbeddingPayload(
+                model=embedding_model,
+                embeddings=merged_embeddings,
+            )
         self.logger.info(
             "[WHISPER_REMOTE] Transcription complete: %d total segments",
             len(all_segments),
         )
         return all_segments
+
+    @staticmethod
+    def _match_chunk_speaker_labels(
+        chunk_labels: list[str],
+        chunk_embeddings: dict[str, list[float]],
+        merged_embeddings: dict[str, list[float]],
+    ) -> dict[str, str]:
+        """Assign chunk speaker labels to existing episode labels best-first."""
+        from podcast_processor.voiceprints import cosine_similarity
+
+        scored_pairs = sorted(
+            (
+                (score, label, global_label)
+                for label in chunk_labels
+                if (vec := chunk_embeddings.get(label)) is not None
+                for global_label, global_vec in merged_embeddings.items()
+                if len(vec) == len(global_vec)
+                and (score := cosine_similarity(vec, global_vec)) > 0.80
+            ),
+            key=lambda item: (-item[0], item[1], item[2]),
+        )
+        label_map: dict[str, str] = {}
+        used_global_labels: set[str] = set()
+        for _score, label, global_label in scored_pairs:
+            if label not in label_map and global_label not in used_global_labels:
+                label_map[label] = global_label
+                used_global_labels.add(global_label)
+        return label_map
+
+    @staticmethod
+    def _reconcile_chunk_speakers(
+        segments: list[Segment],
+        chunk_embeddings: dict[str, list[float]],
+        merged_embeddings: dict[str, list[float]],
+        merged_speaker_durations: dict[str, float],
+        next_speaker_number: int,
+    ) -> int:
+        """Map chunk-local diarization labels into episode-wide labels."""
+        chunk_durations: dict[str, float] = {}
+        for seg in segments:
+            if seg.speaker_label:
+                chunk_durations[seg.speaker_label] = chunk_durations.get(
+                    seg.speaker_label, 0.0
+                ) + max(0.0, float(seg.end) - float(seg.start))
+        chunk_labels = sorted(chunk_durations)
+        label_map = OpenAIWhisperTranscriber._match_chunk_speaker_labels(
+            chunk_labels,
+            chunk_embeddings,
+            merged_embeddings,
+        )
+        for label in chunk_labels:
+            if label not in label_map:
+                label_map[label] = f"SPEAKER_{next_speaker_number:02d}"
+                next_speaker_number += 1
+            vec = chunk_embeddings.get(label)
+            mapped_label = label_map[label]
+            if vec is not None and chunk_durations[
+                label
+            ] > merged_speaker_durations.get(mapped_label, -1.0):
+                merged_embeddings[mapped_label] = vec
+                merged_speaker_durations[mapped_label] = chunk_durations[label]
+        for seg in segments:
+            if seg.speaker_label in label_map:
+                seg.speaker_label = label_map[seg.speaker_label]
+        return next_speaker_number
 
     @staticmethod
     def add_offset_to_segments(
@@ -422,12 +520,120 @@ class OpenAIWhisperTranscriber(Transcriber):
 
         return [cls._parse_segment(segment) for segment in segment_payloads]
 
+    @staticmethod
+    def _extract_top_level_field(transcription: Any, field_name: str) -> Any | None:
+        if isinstance(transcription, dict):
+            return transcription.get(field_name)
+        value = getattr(transcription, field_name, None)
+        if value is not None:
+            return value
+        model_extra = getattr(transcription, "model_extra", None)
+        if isinstance(model_extra, dict) and field_name in model_extra:
+            return model_extra.get(field_name)
+        for serializer_name in ("to_dict", "model_dump"):
+            serializer = getattr(transcription, serializer_name, None)
+            if callable(serializer):
+                try:
+                    serialized = serializer()
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(serialized, dict) and field_name in serialized:
+                    return serialized.get(field_name)
+        return None
+
+    @staticmethod
+    def _parse_embedding_vector(raw_vec: Any) -> list[float] | None:
+        if not isinstance(raw_vec, (list, tuple)) or not raw_vec:
+            return None
+        floats: list[float] = []
+        sum_sq = 0.0
+        for element in raw_vec:
+            if isinstance(element, bool) or not isinstance(element, (int, float)):
+                return None
+            val = float(element)
+            if not math.isfinite(val):
+                return None
+            floats.append(val)
+            sum_sq += val * val
+        if not math.isfinite(sum_sq) or sum_sq <= 0.0:
+            return None
+        return floats
+
+    @staticmethod
+    def _debug(logger: logging.Logger | None, msg: str, *args: Any) -> None:
+        if logger is not None:
+            logger.debug(msg, *args)
+
+    @classmethod
+    def extract_speaker_embeddings_from_transcription(
+        cls,
+        transcription: Any,
+        logger: logging.Logger | None = None,
+    ) -> SpeakerEmbeddingPayload | None:
+        raw_embeddings = cls._extract_top_level_field(
+            transcription, "speaker_embeddings"
+        )
+        raw_model = cls._extract_top_level_field(
+            transcription, "speaker_embedding_model"
+        )
+        if raw_embeddings is None:
+            if raw_model is not None:
+                cls._debug(
+                    logger,
+                    "[WHISPER_REMOTE] speaker_embedding_model present without speaker_embeddings; ignoring",
+                )
+            return None
+
+        if not isinstance(raw_embeddings, dict):
+            cls._debug(
+                logger,
+                "[WHISPER_REMOTE] Ignoring malformed speaker_embeddings (expected dict, got %s)",
+                type(raw_embeddings).__name__,
+            )
+            return None
+
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            cls._debug(
+                logger,
+                "[WHISPER_REMOTE] Ignoring speaker_embeddings because speaker_embedding_model is missing or invalid",
+            )
+            return None
+
+        parsed: dict[str, list[float]] = {}
+        for raw_label, raw_vec in raw_embeddings.items():
+            if not isinstance(raw_label, str) or not raw_label.strip():
+                cls._debug(
+                    logger,
+                    "[WHISPER_REMOTE] Ignoring speaker embedding with invalid label %r",
+                    raw_label,
+                )
+                continue
+            vec = cls._parse_embedding_vector(raw_vec)
+            if vec is None:
+                cls._debug(
+                    logger,
+                    "[WHISPER_REMOTE] Ignoring malformed, non-finite, or zero-norm embedding for %r",
+                    raw_label,
+                )
+                continue
+            parsed[raw_label.strip()] = vec
+
+        if not parsed:
+            cls._debug(
+                logger,
+                "[WHISPER_REMOTE] No valid speaker embeddings remained after parsing",
+            )
+            return None
+
+        return SpeakerEmbeddingPayload(model=raw_model.strip(), embeddings=parsed)
+
     def get_segments_for_chunk(
         self,
         chunk_path: str,
         *,
         include_word_timestamps: bool = False,
     ) -> list[Segment]:
+        self._last_chunk_speaker_embeddings = None
         with open(chunk_path, "rb") as f:
             self.logger.info(
                 "[WHISPER_API_CALL] Sending chunk to API: %s (timeout=%ds diarize=%s speaker_embeddings=%s include_word_timestamps=%s)",
@@ -451,6 +657,12 @@ class OpenAIWhisperTranscriber(Transcriber):
             )
 
             segments = self.extract_segments_from_transcription(transcription)
+            self._last_chunk_speaker_embeddings = (
+                self.extract_speaker_embeddings_from_transcription(
+                    transcription,
+                    logger=self.logger,
+                )
+            )
 
             self.logger.debug("Got %d segments", len(segments))
 

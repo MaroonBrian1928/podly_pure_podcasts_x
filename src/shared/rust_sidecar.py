@@ -27,6 +27,7 @@ RUST_WORD_BOUNDARY_ENABLED_ENV = "PODLY_RUST_WORD_BOUNDARY_ENABLED"
 RUST_CHAPTER_FALLBACK_ENABLED_ENV = "PODLY_RUST_CHAPTER_FALLBACK_ENABLED"
 RUST_COSTS_ENABLED_ENV = "PODLY_RUST_COSTS_ENABLED"
 RUST_REPEAT_AD_ENABLED_ENV = "PODLY_RUST_REPEAT_AD_ENABLED"
+RUST_VOICEPRINT_MATCH_ENABLED_ENV = "PODLY_RUST_VOICEPRINT_MATCH_ENABLED"
 
 # Audio operations (cut/bleep/split) re-encode the full episode and, for
 # profanity bleeping, run one ffmpeg pass per 96-window chunk serially -- an
@@ -136,6 +137,62 @@ def rust_costs_enabled() -> bool:
 
 def rust_repeat_ad_enabled() -> bool:
     return env_flag_enabled(RUST_REPEAT_AD_ENABLED_ENV, RUST_DEFAULT_ENABLED)
+
+
+def try_match_voiceprints(
+    *,
+    db_path: Path,
+    post_id: int | None,
+    rematch_all: bool,
+    only_unassigned: bool,
+    auto_threshold: float,
+    review_threshold: float,
+    min_margin: float,
+    same_post_duplicate_threshold: float,
+) -> dict[str, Any] | None:
+    """Return Rust-computed decisions; the caller writes them through the writer."""
+    if not env_flag_enabled(RUST_VOICEPRINT_MATCH_ENABLED_ENV, RUST_DEFAULT_ENABLED):
+        return None
+    args = [
+        "voices",
+        "match",
+        "--db",
+        str(db_path),
+        "--auto-threshold",
+        str(auto_threshold),
+        "--review-threshold",
+        str(review_threshold),
+        "--min-margin",
+        str(min_margin),
+        "--same-post-duplicate-threshold",
+        str(same_post_duplicate_threshold),
+    ]
+    if post_id is not None:
+        args.extend(["--post-id", str(post_id)])
+    if rematch_all:
+        args.append("--rematch-all")
+    if only_unassigned:
+        args.append("--only-unassigned")
+    try:
+        payload = run_podly_tools(args)
+        decisions = payload.get("decisions")
+        counts = payload.get("counts")
+        if (
+            payload.get("engine") != "rust"
+            or not isinstance(decisions, list)
+            or not isinstance(counts, dict)
+        ):
+            raise RustSidecarError("voiceprint matcher returned an invalid payload")
+        if any(
+            not isinstance(item, dict)
+            or not {"id", "identity_id", "match_score", "match_status"} <= item.keys()
+            for item in decisions
+        ):
+            raise RustSidecarError("voiceprint matcher returned invalid decisions")
+        return payload
+    except RustSidecarError:
+        LOGGER.exception("Rust voiceprint matching failed; falling back to Python")
+        return None
 
 
 def _notify_rust_fallback(operation: str, error: str) -> None:

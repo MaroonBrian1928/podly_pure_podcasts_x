@@ -1,0 +1,379 @@
+"""Focused regression tests for in-app voiceprint backfill."""
+
+from types import SimpleNamespace
+
+from flask import Flask
+
+from app.extensions import db
+from podcast_processor.voiceprint_backfill import (
+    acquire_lock,
+    align_speakers,
+    map_stored_segments,
+    read_status,
+    run_backfill,
+)
+
+
+def _seg(start, end, label):
+    return SimpleNamespace(
+        start_time=float(start), end_time=float(end), speaker_label=label
+    )
+
+
+def _remote(start, end, label):
+    return SimpleNamespace(start=float(start), end=float(end), speaker_label=label)
+
+
+def test_processed_audio_mapping_uses_merged_cutter_windows():
+    stored = [
+        _seg(2, 8, "HOST"),
+        _seg(18, 22, "HOST"),
+        _seg(25, 30, "GUEST"),
+        _seg(38, 43, "GUEST"),
+        _seg(48, 52, "HOST"),
+    ]
+    # The first two cuts overlap and represent one removed interval.
+    mapped = map_stored_segments(
+        stored, [(10.0, 15.0), (14.0, 20.0), (32.0, 36.0)], original=False
+    )
+    assert mapped == [
+        (2, 8, "HOST"),
+        (15, 20, "GUEST"),
+        (24, 29, "GUEST"),
+        (34, 38, "HOST"),
+    ]
+
+
+def test_overlap_assignment_uses_times_not_server_label_names():
+    stored = [(0.0, 12.0, "SPEAKER_01"), (12.0, 24.0, "SPEAKER_00")]
+    remote = [_remote(0, 12, "SPEAKER_00"), _remote(12, 24, "SPEAKER_01")]
+    assert align_speakers(stored, remote, {"SPEAKER_00", "SPEAKER_01"}) == {
+        "SPEAKER_00": ("SPEAKER_01", 12.0),
+        "SPEAKER_01": ("SPEAKER_00", 12.0),
+    }
+
+
+def test_ambiguous_overlap_is_not_assigned():
+    stored = [(0.0, 10.0, "A"), (10.0, 20.0, "B")]
+    remote = [_remote(0, 20, "SPEAKER_00")]
+    assert align_speakers(stored, remote, {"SPEAKER_00"}) == {}
+
+
+def test_backfill_lock_is_exclusive_and_released(tmp_path):
+    app = Flask(__name__, instance_path=str(tmp_path))
+    first = acquire_lock(app)
+    assert first is not None
+    assert acquire_lock(app) is None
+    first.close()
+    second = acquire_lock(app)
+    assert second is not None
+    second.close()
+
+
+def test_backfill_status_counts_done_skip_and_failure(tmp_path, monkeypatch):
+    import podcast_processor.voiceprint_backfill as backfill
+
+    app = Flask(__name__, instance_path=str(tmp_path))
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{tmp_path / 'status.db'}"
+    db.init_app(app)
+    monkeypatch.setattr(backfill, "eligible_posts", lambda **_kwargs: [1, 2, 3])
+
+    def process(pid):
+        if pid == 3:
+            raise RuntimeError("remote failed")
+        return "done" if pid == 1 else "missing_audio"
+
+    monkeypatch.setattr(backfill, "backfill_post", process)
+    lock = acquire_lock(app)
+    assert lock is not None
+    result = run_backfill(app, lock)
+    assert result == {
+        "running": False,
+        "done": 1,
+        "skipped": {"missing_audio": 1},
+        "failed": 1,
+        "current_post": None,
+        "total": 3,
+    }
+    assert read_status(app) == result
+    next_lock = acquire_lock(app)
+    assert next_lock is not None
+    next_lock.close()
+
+
+# ---------------------------------------------------------------------------
+# Database-backed behaviour: eligibility, resume, priority, end-to-end, CLI, API
+# ---------------------------------------------------------------------------
+
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from app.models import (  # noqa: E402
+    Feed,
+    Post,
+    ProcessingJob,
+    SpeakerVoiceprint,
+    TranscriptSegment,
+)
+from app.voiceprints_cli import register_cli  # noqa: E402
+from podcast_processor import voiceprint_backfill as backfill  # noqa: E402
+from shared.config import RemoteWhisperConfig  # noqa: E402
+
+
+def _make_app(tmp_path: Path) -> Flask:
+    from app.auth import AuthSettings
+    from app.routes.voices_routes import voices_bp
+
+    app = Flask(__name__, instance_path=str(tmp_path / "instance"))
+    app.config["TESTING"] = True
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{tmp_path / 'bf.db'}"
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    app.config["AUTH_SETTINGS"] = AuthSettings(
+        require_auth=False, admin_username="admin", admin_password=None
+    )
+    db.init_app(app)
+    app.register_blueprint(voices_bp)
+    register_cli(app)
+    return app
+
+
+def _seed_post(
+    feed: Feed, n: int, *, labels=("HOST", "GUEST"), audio: Path | None = None, **kw
+) -> Post:
+    post = Post(
+        feed_id=feed.id,
+        guid=f"bf-{n}",
+        download_url=f"https://example.com/{n}.mp3",
+        title=f"Ep {n}",
+        whitelisted=True,
+        processed_audio_path=str(audio) if audio else "/nonexistent.mp3",
+        **kw,
+    )
+    db.session.add(post)
+    db.session.flush()
+    for idx, label in enumerate(labels):
+        db.session.add(
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=idx,
+                start_time=idx * 20.0,
+                end_time=idx * 20.0 + 18.0,
+                text="x",
+                speaker_label=label,
+            )
+        )
+    return post
+
+
+def test_eligible_posts_skip_done_resume_and_filters(tmp_path):
+    app = _make_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        other = Feed(title="G", rss_url="https://example.com/g.xml")
+        db.session.add_all([feed, other])
+        db.session.flush()
+        p1 = _seed_post(feed, 1)
+        p2 = _seed_post(feed, 2)
+        p3 = _seed_post(other, 3)
+        db.session.add(
+            SpeakerVoiceprint(
+                post_id=p1.id,
+                speaker_label="HOST",
+                model="m",
+                space="s",
+                dim=1,
+                embedding=b"\x00\x00\x00\x00",
+                source="live",
+            )
+        )
+        db.session.commit()
+        assert backfill.eligible_posts() == [p2.id, p3.id]
+        assert backfill.eligible_posts(feed_id=feed.id) == [p2.id]
+        assert backfill.eligible_posts(post_id=p3.id) == [p3.id]
+        assert backfill.eligible_posts(limit=1) == [p2.id]
+        assert backfill.backfill_post(p1.id) == "already_done"
+
+
+def test_priority_yield_waits_while_jobs_pending(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        db.session.add(ProcessingJob(post_guid="g", status="running"))
+        db.session.commit()
+        real = backfill._live_jobs_waiting
+        assert real() is True
+        ProcessingJob.query.delete()
+        db.session.commit()
+        assert real() is False
+        states = iter([True, True, False])
+        sleeps: list[float] = []
+        monkeypatch.setattr(backfill, "_live_jobs_waiting", lambda: next(states))
+        monkeypatch.setattr(backfill.time, "sleep", sleeps.append)
+        backfill._wait_for_idle()
+        assert len(sleeps) == 2
+
+
+def test_backfill_post_processed_audio_end_to_end(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    audio = tmp_path / "processed.mp3"
+    audio.write_bytes(b"x")
+    calls: dict = {}
+
+    class FakeTranscriber:
+        def __init__(self, _logger, config):
+            calls["config"] = config
+            self.last_speaker_embeddings = None
+
+        def transcribe(self, path, progress_callback=None):
+            calls["path"] = path
+            self.last_speaker_embeddings = SimpleNamespace(
+                model="pyannote/wespeaker-voxceleb-resnet34-LM",
+                embeddings={"SPEAKER_00": [3.0, 4.0], "SPEAKER_01": [0.0, 2.0]},
+            )
+            # Processed timeline: HOST 0-18 kept; GUEST 20-38 -> 18.4-36.4 after a 1.6s cut.
+            return [
+                _remote(0, 18, "SPEAKER_01"),
+                _remote(18.4, 36.4, "SPEAKER_00"),
+            ]
+
+    writes: list = []
+
+    class Result:
+        success = True
+        data = {"upserted": 1}
+
+    monkeypatch.setattr(backfill, "OpenAIWhisperTranscriber", FakeTranscriber)
+    monkeypatch.setattr(
+        backfill.writer_client,
+        "action",
+        lambda name, params, wait=True: writes.append((name, params)) or Result(),
+    )
+    matched: list[int] = []
+    monkeypatch.setattr(
+        backfill,
+        "run_matching_for_post",
+        lambda post_id, logger: matched.append(post_id),
+    )
+    monkeypatch.setattr(backfill, "_wait_for_idle", lambda: None)
+    monkeypatch.setattr(
+        backfill.runtime_config,
+        "whisper",
+        RemoteWhisperConfig(api_key="k", base_url="http://remote.invalid"),
+        raising=False,
+    )
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = _seed_post(
+            feed, 1, audio=audio, removed_ad_windows=[[18.2, 19.8]], duration=100
+        )
+        db.session.commit()
+        assert backfill.backfill_post(post.id) == "done"
+    assert calls["path"] == str(audio)
+    assert calls["config"].diarize and calls["config"].speaker_embeddings
+    ((name, params),) = writes
+    assert name == "upsert_voiceprints_backfill"
+    by_label = {i["speaker_label"]: i for i in params["items"]}
+    assert set(by_label) == {"HOST", "GUEST"}
+    assert by_label["HOST"]["dim"] == 2
+    assert by_label["HOST"]["space"] == "wespeaker-resnet34-lm"
+    assert matched == [post.id]
+
+
+def test_backfill_post_skips_missing_audio(tmp_path):
+    app = _make_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = _seed_post(feed, 1)
+        db.session.commit()
+        assert backfill.backfill_post(post.id) == "missing_audio"
+
+
+def test_cli_dry_run_makes_no_remote_calls_or_writes(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    monkeypatch.setattr(backfill, "OpenAIWhisperTranscriber", lambda *a, **k: 1 / 0)
+    monkeypatch.setattr(backfill.writer_client, "action", lambda *a, **k: 1 / 0)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = _seed_post(feed, 1)
+        db.session.commit()
+        pid = post.id
+    res = app.test_cli_runner().invoke(
+        args=["voiceprints", "backfill", "--dry-run", "--post", str(pid)]
+    )
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.output)
+    assert out["total"] == 1 and out["posts"][0]["post_id"] == pid
+    assert not (Path(app.instance_path) / "voiceprint_backfill.json").exists()
+
+
+def test_cli_runs_backfill_and_refuses_when_locked(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    seen: dict[str, object] = {}
+
+    def fake_run(app_, lock, **kwargs):
+        seen.update(kwargs)
+        lock.close()
+        return {"done": 0}
+
+    monkeypatch.setattr(backfill, "run_backfill", fake_run)
+    runner = app.test_cli_runner()
+    res = runner.invoke(args=["voiceprints", "backfill", "--feed", "3", "--limit", "5"])
+    assert res.exit_code == 0, res.output
+    assert seen == {"feed_id": 3, "post_id": None, "limit": 5}
+    held = acquire_lock(app)
+    assert held is not None
+    res = runner.invoke(args=["voiceprints", "backfill"])
+    assert res.exit_code != 0
+    assert "already running" in res.output
+    held.close()
+
+
+def test_api_backfill_starts_once_and_reports_status(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    release = __import__("threading").Event()
+    started = __import__("threading").Event()
+
+    seen: dict[str, object] = {}
+
+    def fake_run(app_, lock, **_kwargs):
+        # Runs in a thread outside any request or app context, as in
+        # production: a current_app proxy would raise here.
+        try:
+            seen["instance_path"] = app_.instance_path
+        except RuntimeError as exc:
+            seen["error"] = str(exc)
+        started.set()
+        release.wait(5)
+        lock.close()
+
+    monkeypatch.setattr(backfill, "run_backfill", fake_run)
+    client = app.test_client()
+    assert client.get("/api/voices/backfill").get_json()["running"] is False
+    first = client.post("/api/voices/backfill")
+    assert first.status_code == 202
+    assert started.wait(5)
+    assert seen == {"instance_path": app.instance_path}
+    assert client.post("/api/voices/backfill").status_code == 409
+    release.set()
+
+
+def test_api_backfill_requires_admin(tmp_path):
+    from app.auth import AuthSettings
+
+    app = _make_app(tmp_path)
+    app.config["AUTH_SETTINGS"] = AuthSettings(
+        require_auth=True, admin_username="admin", admin_password="secret"
+    )
+    client = app.test_client()
+    assert client.post("/api/voices/backfill").status_code == 401
+    assert client.get("/api/voices/backfill").status_code == 401

@@ -18,8 +18,10 @@ gives you back an ad-free RSS feed. This fork moves database writes and the busy
 read paths to Rust, so it idles on about a fifth of upstream's memory and serves
 feeds hundreds of times faster.
 
-It also adds optional tools upstream doesn't have. Speaker diarization and
-[INA](https://github.com/ina-foss/inaSpeechSegmenter) music and silence
+It also adds optional tools upstream doesn't have. Speaker diarization,
+cross-episode speaker voiceprint matching (with
+[ParakeetX](https://github.com/MaroonBrian1928/parakeetX) speaker embeddings),
+and [INA](https://github.com/ina-foss/inaSpeechSegmenter) music and silence
 detection give the LLM more cues for finding ads (see the
 [configuration guide](docs/configuration.md#transcription)). With
 intra-segment boundary refinement on, Podly uses word-level timestamps to cut

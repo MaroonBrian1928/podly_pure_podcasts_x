@@ -210,6 +210,38 @@ class CommandExecutor:
             "replace_audio_segments", writer_actions.replace_audio_segments_action
         )
         self.register_action(
+            "replace_server_voiceprints",
+            writer_actions.replace_server_voiceprints_action,
+        )
+        self.register_action(
+            "upsert_voiceprints_backfill",
+            writer_actions.upsert_voiceprints_backfill_action,
+        )
+        self.register_action(
+            "name_speaker_voiceprint",
+            writer_actions.name_speaker_voiceprint_action,
+        )
+        self.register_action(
+            "update_voiceprint_matches",
+            writer_actions.update_voiceprint_matches_action,
+        )
+        self.register_action(
+            "assign_voiceprints_identity",
+            writer_actions.assign_voiceprints_identity_action,
+        )
+        self.register_action(
+            "reject_voiceprint_suggestion",
+            writer_actions.reject_voiceprint_suggestion_action,
+        )
+        self.register_action(
+            "rename_speaker_identity",
+            writer_actions.rename_speaker_identity_action,
+        )
+        self.register_action(
+            "merge_speaker_identities",
+            writer_actions.merge_speaker_identities_action,
+        )
+        self.register_action(
             "update_user_last_active", writer_actions.update_user_last_active_action
         )
 

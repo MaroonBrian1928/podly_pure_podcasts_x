@@ -191,6 +191,19 @@ fn clear_post_processing_data_inner(
         .execute("DELETE FROM audio_segment WHERE post_id=?1", [post_id])
         .map_err(database_error)?;
     transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN
+             (SELECT id FROM speaker_voiceprint WHERE post_id=?1 AND source='server')",
+            [post_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint WHERE post_id=?1 AND source='server'",
+            [post_id],
+        )
+        .map_err(database_error)?;
+    transaction
         .execute("DELETE FROM model_call WHERE post_id=?1", [post_id])
         .map_err(database_error)?;
     transaction
@@ -551,6 +564,14 @@ mod tests {
                     id INTEGER PRIMARY KEY AUTOINCREMENT,transcript_segment_id INTEGER NOT NULL
                  );
                  CREATE TABLE audio_segment(id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL);
+                 CREATE TABLE speaker_voiceprint(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL,
+                    source VARCHAR(16) NOT NULL
+                 );
+                 CREATE TABLE speaker_voiceprint_rejection(
+                    voiceprint_id INTEGER NOT NULL,identity_id INTEGER NOT NULL,
+                    PRIMARY KEY(voiceprint_id,identity_id)
+                 );
                  CREATE TABLE model_call(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL,
                     model_name TEXT NOT NULL,prompt TEXT NOT NULL
@@ -713,6 +734,12 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         schema(&connection);
         seed_graph(&connection, 501);
+        connection
+            .execute_batch(
+                "INSERT INTO speaker_voiceprint(post_id,source) VALUES (1,'server');
+             INSERT INTO speaker_voiceprint_rejection VALUES (1,7);",
+            )
+            .unwrap();
         let transaction = connection.transaction().unwrap();
         assert_eq!(
             clear_post_processing_data(
@@ -723,6 +750,16 @@ mod tests {
             json!({"post_id":1})
         );
         transaction.commit().unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM speaker_voiceprint_rejection",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
         for table in [
             "transcript_segment",
             "identification",
@@ -767,6 +804,15 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         schema(&connection);
         seed_graph(&connection, 3);
+        connection
+            .execute(
+                "INSERT INTO speaker_voiceprint(post_id,source) VALUES (1,'server')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute("INSERT INTO speaker_voiceprint_rejection VALUES (1,7)", [])
+            .unwrap();
         let transaction = connection.transaction().unwrap();
         clear_post_processing_data_keep_transcript(
             &transaction,
@@ -774,6 +820,23 @@ mod tests {
         )
         .unwrap();
         transaction.commit().unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM speaker_voiceprint_rejection",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM speaker_voiceprint", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
         assert_eq!(
             connection
                 .query_row("SELECT COUNT(*) FROM transcript_segment", [], |row| row

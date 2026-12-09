@@ -1,0 +1,1335 @@
+"""Tests for speaker voiceprint extraction, persistence, matching, CLI, and stats API."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import sqlite3
+import struct
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+from flask import Flask
+from flask_migrate import downgrade as alembic_downgrade
+from flask_migrate import upgrade as alembic_upgrade
+
+from app.extensions import db, migrate
+from app.models import (
+    Feed,
+    Post,
+    SpeakerIdentity,
+    SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
+    TranscriptSegment,
+)
+from app.routes.post_routes import post_bp
+from app.voiceprints_cli import register_cli as register_voiceprints_cli
+from podcast_processor import voiceprints as voiceprints_module
+from podcast_processor.transcribe import (
+    OpenAIWhisperTranscriber,
+    Segment,
+    SpeakerEmbeddingPayload,
+    Transcriber,
+)
+from podcast_processor.transcription_manager import TranscriptionManager
+from podcast_processor.voiceprints import (
+    CANONICAL_WESPEAKER_SPACE,
+    GalleryVector,
+    MatchCandidate,
+    VoiceprintMatchConfig,
+    canonical_space,
+    cosine_similarity,
+    match_post_voiceprints,
+    match_single_voiceprint,
+    pack_embedding,
+    score_against_identity,
+    unpack_embedding,
+)
+from shared.config import Config, OutputConfig, ProcessingConfig, RemoteWhisperConfig
+
+
+def _unit_2d(angle_rad: float) -> tuple[float, float]:
+    return (math.cos(angle_rad), math.sin(angle_rad))
+
+
+def _vec_with_cos(target_cos: float, dim: int = 4) -> tuple[float, ...]:
+    """Return a unit vector whose cosine with (1, 0, ...) is target_cos."""
+    sin_val = math.sqrt(max(0.0, 1.0 - target_cos * target_cos))
+    return (target_cos, sin_val) + (0.0,) * (dim - 2)
+
+
+def _make_test_app(tmp_path: Path) -> Flask:
+    db_file = tmp_path / "voiceprints_test.db"
+    app = Flask(__name__)
+    app.config["TESTING"] = True
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_file}"
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    db.init_app(app)
+    migrations_dir = str(Path(__file__).resolve().parents[1] / "migrations")
+    migrate.init_app(app, db, directory=migrations_dir)
+    app.register_blueprint(post_bp)
+    register_voiceprints_cli(app)
+    return app
+
+
+def _seed_feed_and_posts(count: int = 2) -> list[Post]:
+    feed = Feed(title="Voiceprint Feed", rss_url="https://example.com/vp.xml")
+    db.session.add(feed)
+    db.session.flush()
+    posts: list[Post] = []
+    for idx in range(count):
+        post = Post(
+            feed_id=feed.id,
+            guid=f"vp-guid-{idx + 1}",
+            download_url=f"https://example.com/ep{idx + 1}.mp3",
+            title=f"Episode {idx + 1}",
+            whitelisted=True,
+        )
+        db.session.add(post)
+        posts.append(post)
+    db.session.commit()
+    return posts
+
+
+# ---------------------------------------------------------------------------
+# 1. Transcriber parsing (present / absent / malformed)
+# ---------------------------------------------------------------------------
+
+
+def test_extract_speaker_embeddings_present_dict() -> None:
+    payload = OpenAIWhisperTranscriber.extract_speaker_embeddings_from_transcription(
+        {
+            "segments": [],
+            "speaker_embeddings": {
+                "SPEAKER_00": [3.0, 4.0],
+                "SPEAKER_01": [0.0, 5.0],
+            },
+            "speaker_embedding_model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+        },
+        logger=logging.getLogger("test_voiceprints"),
+    )
+    assert payload is not None
+    assert payload.model == "pyannote/speaker-diarization-3.1:speaker-embeddings"
+    assert payload.embeddings == {
+        "SPEAKER_00": [3.0, 4.0],
+        "SPEAKER_01": [0.0, 5.0],
+    }
+
+
+def test_extract_speaker_embeddings_present_model_extra_object() -> None:
+    response_obj = SimpleNamespace(
+        segments=[],
+        model_extra={
+            "speaker_embeddings": {"SPEAKER_00": [1.0, 2.0, 3.0]},
+            "speaker_embedding_model": "speakrs/avencera-speakrs-models@a785ebd:wespeaker-resnet34-LM:chunk-cluster-mean",
+        },
+    )
+    payload = OpenAIWhisperTranscriber.extract_speaker_embeddings_from_transcription(
+        response_obj,
+        logger=logging.getLogger("test_voiceprints"),
+    )
+    assert payload is not None
+    assert (
+        payload.model
+        == "speakrs/avencera-speakrs-models@a785ebd:wespeaker-resnet34-LM:chunk-cluster-mean"
+    )
+    assert payload.embeddings == {"SPEAKER_00": [1.0, 2.0, 3.0]}
+
+
+def test_extract_speaker_embeddings_absent() -> None:
+    payload = OpenAIWhisperTranscriber.extract_speaker_embeddings_from_transcription(
+        {"segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]},
+        logger=logging.getLogger("test_voiceprints"),
+    )
+    assert payload is None
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"speaker_embeddings": "not-a-dict", "speaker_embedding_model": "m"},
+        {"speaker_embeddings": {"SPEAKER_00": [1.0, 2.0]}},
+        {
+            "speaker_embeddings": {"SPEAKER_00": [1.0, 2.0]},
+            "speaker_embedding_model": "   ",
+        },
+        {
+            "speaker_embeddings": {"SPEAKER_00": [0.0, 0.0]},
+            "speaker_embedding_model": "m",
+        },
+        {
+            "speaker_embeddings": {"SPEAKER_00": [float("nan"), 1.0]},
+            "speaker_embedding_model": "m",
+        },
+        {
+            "speaker_embeddings": {"SPEAKER_00": [True, False]},
+            "speaker_embedding_model": "m",
+        },
+        {
+            "speaker_embeddings": {"SPEAKER_00": []},
+            "speaker_embedding_model": "m",
+        },
+    ],
+)
+def test_extract_speaker_embeddings_malformed_ignored_with_debug_log(
+    response: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    test_logger = logging.getLogger("test_voiceprints_malformed")
+    with caplog.at_level(logging.DEBUG, logger="test_voiceprints_malformed"):
+        payload = (
+            OpenAIWhisperTranscriber.extract_speaker_embeddings_from_transcription(
+                response, logger=test_logger
+            )
+        )
+    assert payload is None
+    assert any(record.levelno == logging.DEBUG for record in caplog.records)
+
+
+def test_extract_speaker_embeddings_partial_malformed_keeps_valid_entries() -> None:
+    payload = OpenAIWhisperTranscriber.extract_speaker_embeddings_from_transcription(
+        {
+            "speaker_embeddings": {
+                "SPEAKER_00": [1.0, 0.0],
+                "SPEAKER_BAD": ["not-a-float"],
+                "SPEAKER_ZERO": [0.0, 0.0],
+            },
+            "speaker_embedding_model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+        },
+        logger=logging.getLogger("test_voiceprints"),
+    )
+    assert payload is not None
+    assert payload.embeddings == {"SPEAKER_00": [1.0, 0.0]}
+
+
+def test_openai_transcriber_carries_embeddings_out_of_transcribe(
+    tmp_path: Path,
+) -> None:
+    audio_file = tmp_path / "ep.mp3"
+    chunk_dir = tmp_path / "ep.mp3_parts"
+    chunk_dir.mkdir()
+    chunk_file = chunk_dir / "chunk0.mp3"
+    audio_file.write_bytes(b"audio")
+    chunk_file.write_bytes(b"chunk")
+
+    transcriber = OpenAIWhisperTranscriber(
+        logging.getLogger("test_voiceprints"),
+        RemoteWhisperConfig(
+            api_key="test-key",
+            diarize=True,
+            speaker_embeddings=True,
+        ),
+    )
+    transcriber.openai_client = MagicMock()
+    transcriber.openai_client.audio.transcriptions.create.return_value = {
+        "segments": [
+            {"start": 0.0, "end": 5.0, "text": "Hi", "speaker": "SPEAKER_00"},
+        ],
+        "speaker_embeddings": {"SPEAKER_00": [3.0, 4.0]},
+        "speaker_embedding_model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+    }
+
+    with patch(
+        "podcast_processor.transcribe.split_audio",
+        return_value=[(chunk_file, 0)],
+    ):
+        segments = transcriber.transcribe(str(audio_file))
+
+    assert len(segments) == 1
+    assert segments[0].speaker_label == "SPEAKER_00"
+    assert transcriber.last_speaker_embeddings == SpeakerEmbeddingPayload(
+        model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+        embeddings={"SPEAKER_00": [3.0, 4.0]},
+    )
+
+
+def test_openai_transcriber_reconciles_chunk_local_speaker_labels(
+    tmp_path: Path,
+) -> None:
+    audio_file = tmp_path / "ep.mp3"
+    chunk_dir = tmp_path / "ep.mp3_parts"
+    chunk_dir.mkdir()
+    chunks = [chunk_dir / f"chunk{i}.mp3" for i in range(2)]
+    audio_file.write_bytes(b"audio")
+    for chunk in chunks:
+        chunk.write_bytes(b"chunk")
+    transcriber = OpenAIWhisperTranscriber(
+        logging.getLogger("test_voiceprints"),
+        RemoteWhisperConfig(api_key="test-key", diarize=True, speaker_embeddings=True),
+    )
+    transcriber.openai_client = MagicMock()
+    transcriber.openai_client.audio.transcriptions.create.side_effect = [
+        {
+            "segments": [
+                {"start": 0.0, "end": 5.0, "text": "Alice", "speaker": "SPEAKER_00"},
+            ],
+            "speaker_embeddings": {"SPEAKER_00": [1.0, 0.0]},
+            "speaker_embedding_model": "model",
+        },
+        {
+            "segments": [
+                {"start": 0.0, "end": 5.0, "text": "Bob", "speaker": "SPEAKER_00"},
+                {"start": 5.0, "end": 10.0, "text": "Alice", "speaker": "SPEAKER_01"},
+            ],
+            "speaker_embeddings": {
+                "SPEAKER_00": [0.0, 1.0],
+                "SPEAKER_01": [1.0, 0.0],
+            },
+            "speaker_embedding_model": "model",
+        },
+    ]
+    with patch(
+        "podcast_processor.transcribe.split_audio",
+        return_value=[(chunks[0], 0), (chunks[1], 5000)],
+    ):
+        segments = transcriber.transcribe(str(audio_file))
+    assert [seg.speaker_label for seg in segments] == [
+        "SPEAKER_00",
+        "SPEAKER_01",
+        "SPEAKER_00",
+    ]
+    assert transcriber.last_speaker_embeddings == SpeakerEmbeddingPayload(
+        model="model",
+        embeddings={"SPEAKER_00": [1.0, 0.0], "SPEAKER_01": [0.0, 1.0]},
+    )
+
+
+def test_reconcile_chunk_speakers_assigns_best_cosine_first() -> None:
+    vec_a = [0.82, math.sqrt(1.0 - 0.82**2), 0.0]
+    vec_b = [0.99, math.sqrt(1.0 - 0.99**2), 0.0]
+    segments = [
+        Segment(start=0.0, end=5.0, text="a", speaker_label="A"),
+        Segment(start=5.0, end=10.0, text="b", speaker_label="B"),
+    ]
+    merged_embeddings = {
+        "SPEAKER_00": [1.0, 0.0, 0.0],
+        "SPEAKER_01": [0.0, 1.0, 0.0],
+    }
+    merged_durations = {"SPEAKER_00": 10.0, "SPEAKER_01": 10.0}
+
+    assert cosine_similarity(vec_a, merged_embeddings["SPEAKER_00"]) == pytest.approx(
+        0.82
+    )
+    assert cosine_similarity(vec_b, merged_embeddings["SPEAKER_00"]) == pytest.approx(
+        0.99
+    )
+
+    next_num = OpenAIWhisperTranscriber._reconcile_chunk_speakers(
+        segments,
+        {"A": vec_a, "B": vec_b},
+        merged_embeddings,
+        merged_durations,
+        2,
+    )
+
+    assert [seg.speaker_label for seg in segments] == ["SPEAKER_02", "SPEAKER_00"]
+    assert next_num == 3
+    assert merged_embeddings["SPEAKER_02"] == vec_a
+
+
+# ---------------------------------------------------------------------------
+# 2. Canonical space & L2-normalised float32 storage
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_space"),
+    [
+        (
+            "pyannote/speaker-diarization-3.1:speaker-embeddings",
+            CANONICAL_WESPEAKER_SPACE,
+        ),
+        ("pyannote/speaker-diarization-3.1", CANONICAL_WESPEAKER_SPACE),
+        (
+            "pyannote/speaker-diarization-community-1:speaker-embeddings",
+            CANONICAL_WESPEAKER_SPACE,
+        ),
+        (
+            "speakrs/avencera-speakrs-models@a785ebd:wespeaker-resnet34-LM:chunk-cluster-mean",
+            CANONICAL_WESPEAKER_SPACE,
+        ),
+        ("pyannote/wespeaker-voxceleb-resnet34-LM", CANONICAL_WESPEAKER_SPACE),
+        (
+            "pyannote/wespeaker-voxceleb-resnet34-LM:mean",
+            CANONICAL_WESPEAKER_SPACE,
+        ),
+        ("speechbrain/spkrec-ecapa-voxceleb", "speechbrain/spkrec-ecapa-voxceleb"),
+        ("custom-embedder-v2", "custom-embedder-v2"),
+    ],
+)
+def test_canonical_space_mapping(model: str, expected_space: str) -> None:
+    assert canonical_space(model) == expected_space
+
+
+def test_pack_and_unpack_embedding_is_float32_le_l2_normalised() -> None:
+    blob, dim = pack_embedding([3.0, 4.0, 0.0])
+    assert dim == 3
+    assert len(blob) == 12
+    assert blob == struct.pack("<3f", 0.6, 0.8, 0.0)
+    unpacked = unpack_embedding(blob, dim)
+    assert math.isclose(unpacked[0], 0.6, rel_tol=1e-6)
+    assert math.isclose(unpacked[1], 0.8, rel_tol=1e-6)
+    assert math.isclose(sum(v * v for v in unpacked), 1.0, rel_tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 3. Migration upgrade on a fresh DB (including ON DELETE CASCADE)
+# ---------------------------------------------------------------------------
+
+
+def test_alembic_migration_upgrade_fresh_db_and_cascade(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    db_file = tmp_path / "voiceprints_test.db"
+
+    with app.app_context():
+        alembic_upgrade()
+
+    with sqlite3.connect(db_file) as conn:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "speaker_identity" in tables
+        assert "speaker_voiceprint" in tables
+
+        vp_cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(speaker_voiceprint)").fetchall()
+        }
+        assert {
+            "id",
+            "post_id",
+            "speaker_label",
+            "model",
+            "space",
+            "dim",
+            "embedding",
+            "clean_seconds",
+            "source",
+            "identity_id",
+            "match_score",
+            "match_status",
+            "created_at",
+        }.issubset(vp_cols)
+
+        # Verify ON DELETE CASCADE from post -> speaker_voiceprint when FK enforcement is enabled.
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "INSERT INTO feed(id, title, rss_url, ad_detection_strategy, enable_profanity_bleeping, confirm_whisperx_endpoint, last_changed_at) "
+            "VALUES (1, 'F', 'https://example.com/r.xml', 'llm', 0, 0, '2026-01-01 00:00:00')"
+        )
+        conn.execute(
+            "INSERT INTO post(id, feed_id, guid, download_url, title, whitelisted) "
+            "VALUES (10, 1, 'g1', 'https://example.com/a.mp3', 'Ep', 1)"
+        )
+        blob, dim = pack_embedding([1.0, 0.0, 0.0, 0.0])
+        conn.execute(
+            "INSERT INTO speaker_voiceprint(post_id, speaker_label, model, space, dim, embedding, source, created_at) "
+            "VALUES (10, 'SPEAKER_00', 'm', 'wespeaker-resnet34-lm', ?, ?, 'server', '2026-01-01 00:00:00')",
+            (dim, blob),
+        )
+        conn.execute("DELETE FROM post WHERE id = 10")
+        remaining = conn.execute("SELECT COUNT(*) FROM speaker_voiceprint").fetchone()[
+            0
+        ]
+        assert remaining == 0
+
+    # Also verify downgrade cleanly removes the tables.
+    with app.app_context():
+        alembic_downgrade(revision="e034b58ee2bd")
+
+    with sqlite3.connect(db_file) as conn:
+        tables_after = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "speaker_identity" not in tables_after
+        assert "speaker_voiceprint" not in tables_after
+
+
+# ---------------------------------------------------------------------------
+# 4. Pure matching logic (scoring, thresholds, margin, same-post, space)
+# ---------------------------------------------------------------------------
+
+
+def test_score_against_identity_uses_max_of_centroid_and_top3_mean() -> None:
+    # Identity has 3 vectors aligned with query and 3 orthogonal outliers:
+    # top-3 mean is 1.0, centroid cosine is lower -> max picks top-3 mean.
+    query = (1.0, 0.0, 0.0, 0.0)
+    vecs = [
+        (1.0, 0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+    ]
+    assert math.isclose(score_against_identity(query, vecs), 1.0, abs_tol=1e-6)
+
+    # Symmetric pair around query: centroid is exact query (cos=1.0),
+    # while individual cosines are cos(30deg) ~= 0.866 -> max picks centroid.
+    v1 = _unit_2d(math.radians(30))
+    v2 = _unit_2d(math.radians(-30))
+    assert math.isclose(score_against_identity((1.0, 0.0), [v1, v2]), 1.0, abs_tol=1e-6)
+    assert cosine_similarity((1.0, 0.0), v1) < 0.9
+
+
+def test_rejected_identity_is_excluded_before_candidate_scoring() -> None:
+    candidate = MatchCandidate(3, 2, "SPEAKER_00", "model", 2, (1.0, 0.0))
+    gallery = [
+        GalleryVector(1, 10, "model", 2, (1.0, 0.0)),
+        GalleryVector(2, 20, "model", 2, (0.0, 1.0)),
+    ]
+    assert match_single_voiceprint(candidate, gallery).identity_id == 10
+    decision = match_single_voiceprint(candidate, gallery, rejected_identity_ids={10})
+    assert decision.identity_id is None
+    assert decision.match_status == "unknown"
+
+
+def test_rejected_suggestion_stays_excluded_on_rematch(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        source, target = _seed_feed_and_posts(2)
+        alice = SpeakerIdentity(name="Alice")
+        db.session.add(alice)
+        db.session.flush()
+        blob, dim = pack_embedding((1.0, 0.0))
+        reference = SpeakerVoiceprint(
+            post_id=source.id,
+            speaker_label="SPEAKER_00",
+            model="model",
+            space="model",
+            dim=dim,
+            embedding=blob,
+            source="server",
+            identity_id=alice.id,
+            match_status="verified",
+        )
+        suggestion = SpeakerVoiceprint(
+            post_id=target.id,
+            speaker_label="SPEAKER_00",
+            model="model",
+            space="model",
+            dim=dim,
+            embedding=blob,
+            source="server",
+            identity_id=alice.id,
+            match_score=1.0,
+            match_status="review",
+        )
+        db.session.add_all([reference, suggestion])
+        db.session.commit()
+        from app.writer.actions.voiceprints import reject_voiceprint_suggestion_action
+
+        reject_voiceprint_suggestion_action({"voiceprint_ids": [suggestion.id]})
+        db.session.commit()
+        assert (
+            SpeakerVoiceprintRejection.query.filter_by(
+                voiceprint_id=suggestion.id, identity_id=alice.id
+            ).count()
+            == 1
+        )
+        with (
+            patch.dict("os.environ", {"PODLY_RUST_VOICEPRINT_MATCH_ENABLED": "false"}),
+            patch.object(
+                voiceprints_module, "_persist_match_decisions", return_value=1
+            ) as persist,
+        ):
+            counts = voiceprints_module.run_matching_for_post(
+                target.id, rematch_all=True
+            )
+        assert counts["unknown"] == 1
+        assert persist.call_args.args[0][0].identity_id is None
+
+
+def _rust_tools_bin() -> Path | None:
+    env = os.environ.get("PODLY_RUST_TOOLS_BIN")
+    if env and Path(env).exists():
+        return Path(env)
+    repo_root = Path(__file__).resolve().parents[2]
+    for candidate in (
+        repo_root / "rust" / "target" / "release" / "podly_tools",
+        repo_root / "rust" / "target" / "debug" / "podly_tools",
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def test_rust_matcher_decisions_match_python_on_same_database(tmp_path: Path) -> None:
+    from shared.rust_sidecar import try_match_voiceprints
+
+    binary = _rust_tools_bin()
+    if binary is None:
+        pytest.skip("podly_tools binary not built; skipping Rust matcher parity check")
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        posts = _seed_feed_and_posts(4)
+        alice = SpeakerIdentity(name="Alice")
+        bob = SpeakerIdentity(name="Bob")
+        charlie = SpeakerIdentity(name="X")
+        db.session.add_all([alice, bob, charlie])
+        db.session.flush()
+        fixtures: list[
+            tuple[
+                Post,
+                str,
+                str,
+                str,
+                tuple[float, ...],
+                int | None,
+                str,
+                float | None,
+            ]
+        ] = [
+            (posts[0], "A", "model", "model", (1.0, 0.0), alice.id, "verified", None),
+            (posts[0], "B", "model", "model", (0.0, 1.0), bob.id, "verified", None),
+            (posts[1], "A", "model", "model", (1.0, 0.0), None, "unknown", None),
+            (posts[1], "B", "model", "model", (0.79, 0.61), None, "unknown", None),
+            (posts[2], "A", "model", "model", (1.0, 0.0), alice.id, "auto", 0.95),
+            (posts[3], "A", "m1", "m", (1.0, 0.0, 0.0), charlie.id, "verified", None),
+            (posts[3], "B", "m1", "m", (1.0, 0.05, 0.0), charlie.id, "verified", 0.9),
+            (posts[3], "A", "m2", "m", (0.7, 0.714, 0.0), None, "unknown", None),
+        ]
+        for post, label, model, space, vec, identity_id, status, score in fixtures:
+            blob, dim = pack_embedding(vec)
+            db.session.add(
+                SpeakerVoiceprint(
+                    post_id=post.id,
+                    speaker_label=label,
+                    model=model,
+                    space=space,
+                    dim=dim,
+                    embedding=blob,
+                    source="server",
+                    identity_id=identity_id,
+                    match_status=status,
+                    match_score=score,
+                )
+            )
+        db.session.flush()
+        target = SpeakerVoiceprint.query.filter_by(
+            post_id=posts[1].id, speaker_label="A"
+        ).one()
+        db.session.add(
+            SpeakerVoiceprintRejection(voiceprint_id=target.id, identity_id=alice.id)
+        )
+        db.session.commit()
+        rows = SpeakerVoiceprint.query.order_by(
+            SpeakerVoiceprint.post_id, SpeakerVoiceprint.id
+        ).all()
+        rejected = {target.id: {alice.id}}
+        modes = [
+            (posts[1].id, False, False),
+            (posts[3].id, False, False),
+            (None, False, False),
+            (None, True, False),
+            (None, False, True),
+        ]
+        with patch.dict(
+            "os.environ",
+            {
+                "PODLY_RUST_TOOLS_BIN": str(binary),
+                "PODLY_RUST_VOICEPRINT_MATCH_ENABLED": "true",
+            },
+        ):
+            for post_id, rematch_all, only_unassigned in modes:
+                rust = try_match_voiceprints(
+                    db_path=tmp_path / "voiceprints_test.db",
+                    post_id=post_id,
+                    rematch_all=rematch_all,
+                    only_unassigned=only_unassigned,
+                    auto_threshold=0.80,
+                    review_threshold=0.60,
+                    min_margin=0.10,
+                    same_post_duplicate_threshold=0.85,
+                )
+                assert rust is not None and rust["engine"] == "rust"
+                targets = {
+                    row.id
+                    for row in rows
+                    if (post_id is None or row.post_id == post_id)
+                    and (
+                        row.match_status != "verified"
+                        if rematch_all
+                        else row.identity_id is None
+                        if only_unassigned and post_id is None
+                        else row.match_status not in ("verified", "auto")
+                    )
+                }
+                expected, counts = voiceprints_module._run_matching_for_rows(
+                    rows,
+                    targets,
+                    seed_auto=not rematch_all or post_id is not None,
+                    rejected_by_voiceprint=rejected,
+                )
+                if post_id is None and not rematch_all:
+                    preserved = {
+                        row.id
+                        for row in rows
+                        if row.match_status == "review" and row.identity_id is not None
+                    }
+                    expected = [
+                        d
+                        for d in expected
+                        if d.voiceprint_id not in preserved or d.match_status == "auto"
+                    ]
+                    counts = {
+                        "matched": len(expected),
+                        "auto": 0,
+                        "review": 0,
+                        "unknown": 0,
+                    }
+                    for decision in expected:
+                        counts[decision.match_status] += 1
+                assert rust["counts"] == counts
+                assert len(rust["decisions"]) == len(expected)
+                if post_id == posts[3].id:
+                    assert len(expected) == 1
+                    assert expected[0].identity_id == charlie.id
+                    assert expected[0].match_status == "review"
+                for actual, decision in zip(rust["decisions"], expected, strict=True):
+                    assert actual["id"] == decision.voiceprint_id
+                    assert actual["identity_id"] == decision.identity_id
+                    assert actual["match_status"] == decision.match_status
+                    assert actual["match_score"] == pytest.approx(decision.match_score)
+
+
+def test_matching_thresholds_and_margin() -> None:
+    gallery = [
+        GalleryVector(1, 10, CANONICAL_WESPEAKER_SPACE, 4, (1.0, 0.0, 0.0, 0.0)),
+        GalleryVector(2, 20, CANONICAL_WESPEAKER_SPACE, 4, (0.0, 1.0, 0.0, 0.0)),
+    ]
+
+    # High score (>=0.80) and large margin (>=0.10) -> auto
+    auto_cand = MatchCandidate(
+        100, 1, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, (0.95, 0.31225, 0.0, 0.0)
+    )
+    auto_dec = match_single_voiceprint(auto_cand, gallery)
+    assert auto_dec.identity_id == 10
+    assert auto_dec.match_status == "auto"
+    assert auto_dec.match_score is not None and auto_dec.match_score >= 0.90
+
+    # High score (>=0.80) but small margin (<0.10) -> review with identity_id = best
+    # With id 10 at (1, 0, 0, 0) and id 20 at (0.80, 0.60, 0, 0):
+    # query (0.97, 0.2431) scores 0.97 against id 10 and ~0.922 against id 20 (margin ~0.048 < 0.10).
+    close_gallery = [
+        GalleryVector(1, 10, CANONICAL_WESPEAKER_SPACE, 4, (1.0, 0.0, 0.0, 0.0)),
+        GalleryVector(2, 20, CANONICAL_WESPEAKER_SPACE, 4, (0.80, 0.60, 0.0, 0.0)),
+    ]
+    small_margin_cand = MatchCandidate(
+        101,
+        1,
+        "SPEAKER_01",
+        CANONICAL_WESPEAKER_SPACE,
+        4,
+        (0.97, math.sqrt(1.0 - 0.97**2), 0.0, 0.0),
+    )
+    margin_dec = match_single_voiceprint(small_margin_cand, close_gallery)
+    assert margin_dec.identity_id == 10
+    assert margin_dec.match_status == "review"
+
+    # Medium score (0.60..0.80) -> review
+    mid_cand = MatchCandidate(
+        102, 1, "SPEAKER_02", CANONICAL_WESPEAKER_SPACE, 4, (0.70, 0.0, 0.71414, 0.0)
+    )
+    mid_dec = match_single_voiceprint(mid_cand, gallery)
+    assert mid_dec.identity_id == 10
+    assert mid_dec.match_status == "review"
+
+    # Below review threshold (<0.60, e.g. 0.55) -> unknown
+    low_cand = MatchCandidate(
+        103, 1, "SPEAKER_03", CANONICAL_WESPEAKER_SPACE, 4, (0.55, 0.0, 0.83516, 0.0)
+    )
+    low_dec = match_single_voiceprint(low_cand, gallery)
+    assert low_dec.identity_id is None
+    assert low_dec.match_status == "unknown"
+
+
+def test_matching_space_separation() -> None:
+    gallery = [
+        GalleryVector(1, 10, CANONICAL_WESPEAKER_SPACE, 4, (1.0, 0.0, 0.0, 0.0)),
+    ]
+    other_space_cand = MatchCandidate(
+        200, 1, "SPEAKER_00", "other/embedder-v1", 4, (1.0, 0.0, 0.0, 0.0)
+    )
+    dec = match_single_voiceprint(other_space_cand, gallery)
+    assert dec.identity_id is None
+    assert dec.match_status == "unknown"
+    assert dec.match_score is None
+
+
+def test_matching_same_post_duplicate_rule() -> None:
+    gallery = [
+        GalleryVector(1, 10, CANONICAL_WESPEAKER_SPACE, 4, (1.0, 0.0, 0.0, 0.0)),
+    ]
+
+    # Case 1: One label scores 0.92, second label scores 0.82 (<0.85) -> second blocked!
+    cands_block = [
+        MatchCandidate(
+            10, 1, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.92)
+        ),
+        MatchCandidate(
+            11, 1, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.82)
+        ),
+    ]
+    decs_block = match_post_voiceprints(cands_block, gallery)
+    assert decs_block[0].identity_id == 10
+    assert decs_block[0].match_status == "auto"
+    assert decs_block[1].identity_id is None
+    assert decs_block[1].match_status == "unknown"
+
+    # Case 2: Both labels score >= 0.85 (0.92 and 0.87) -> both allowed (over-segmentation)!
+    cands_allow = [
+        MatchCandidate(
+            12, 1, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.92)
+        ),
+        MatchCandidate(
+            13, 1, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.87)
+        ),
+    ]
+    decs_allow = match_post_voiceprints(cands_allow, gallery)
+    assert decs_allow[0].identity_id == 10
+    assert decs_allow[0].match_status == "auto"
+    assert decs_allow[1].identity_id == 10
+    assert decs_allow[1].match_status == "auto"
+
+    # Case 3: Existing verified label in same post blocks <0.85, allows >=0.85.
+    cands_vs_verified = [
+        MatchCandidate(
+            14, 1, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.82)
+        ),
+        MatchCandidate(
+            15, 1, "SPEAKER_02", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.88)
+        ),
+    ]
+    decs_verified = match_post_voiceprints(
+        cands_vs_verified,
+        gallery,
+        existing_verified_in_post={10: {"SPEAKER_00"}},
+    )
+    assert decs_verified[0].identity_id is None
+    assert decs_verified[0].match_status == "unknown"
+    assert decs_verified[1].identity_id == 10
+    assert decs_verified[1].match_status == "auto"
+
+
+def test_match_config_reads_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VOICEPRINT_AUTO_THRESHOLD", "0.70")
+    monkeypatch.setenv("VOICEPRINT_REVIEW_THRESHOLD", "0.50")
+    monkeypatch.setenv("VOICEPRINT_MIN_MARGIN", "0.15")
+    monkeypatch.setenv("VOICEPRINT_SAME_POST_DUPLICATE_THRESHOLD", "0.80")
+
+    cfg = VoiceprintMatchConfig.from_env()
+    assert cfg.auto_threshold == 0.70
+    assert cfg.review_threshold == 0.50
+    assert cfg.min_margin == 0.15
+    assert cfg.same_post_duplicate_threshold == 0.80
+
+
+# ---------------------------------------------------------------------------
+# 5. TranscriptionManager integration, reprocessing, and failure tolerance
+# ---------------------------------------------------------------------------
+
+
+class _StubTranscriber(Transcriber):
+    def __init__(
+        self,
+        segments: list[Segment],
+        payload: SpeakerEmbeddingPayload | None,
+    ) -> None:
+        self._segments = segments
+        self.last_speaker_embeddings = payload
+
+    @property
+    def model_name(self) -> str:
+        return "whisper-1"
+
+    def transcribe(
+        self,
+        audio_file_path: str,
+        *,
+        include_word_timestamps: bool = False,
+        progress_callback: Any = None,
+    ) -> list[Segment]:
+        del audio_file_path, include_word_timestamps, progress_callback
+        return list(self._segments)
+
+
+def _make_runtime_config() -> Config:
+    return Config(
+        llm_api_key="test-key",
+        whisper=RemoteWhisperConfig(
+            api_key="test-key", diarize=True, speaker_embeddings=True
+        ),
+        processing=ProcessingConfig(
+            num_segments_to_input_to_prompt=10,
+            max_overlap_segments=2,
+        ),
+        output=OutputConfig(
+            fade_ms=1000,
+            min_ad_segement_separation_seconds=60,
+            min_ad_segment_length_seconds=10,
+            min_confidence=0.8,
+        ),
+    )
+
+
+def test_transcription_manager_persists_matches_and_replaces_on_reprocess(
+    tmp_path: Path,
+) -> None:
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        post1, post2 = _seed_feed_and_posts(2)
+        post1.unprocessed_audio_path = str(tmp_path / "ep1.mp3")
+        post2.unprocessed_audio_path = str(tmp_path / "ep2.mp3")
+
+        # Seed a verified voiceprint for Host Alice on post1
+        alice = SpeakerIdentity(name="Host Alice")
+        db.session.add(alice)
+        db.session.flush()
+        blob, dim = pack_embedding([1.0, 0.0, 0.0, 0.0])
+        db.session.add(
+            SpeakerVoiceprint(
+                post_id=post1.id,
+                speaker_label="SPEAKER_00",
+                model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+                space=CANONICAL_WESPEAKER_SPACE,
+                dim=dim,
+                embedding=blob,
+                source="backfill",
+                identity_id=alice.id,
+                match_status="verified",
+            )
+        )
+        db.session.commit()
+
+        fake_transcriber = _StubTranscriber(
+            segments=[
+                Segment(start=0.0, end=5.0, text="Hello", speaker_label="SPEAKER_00"),
+                Segment(start=5.0, end=10.0, text="World", speaker_label="SPEAKER_01"),
+            ],
+            payload=SpeakerEmbeddingPayload(
+                model="speakrs/avencera-speakrs-models@a785ebd:wespeaker-resnet34-LM:chunk-cluster-mean",
+                embeddings={
+                    "SPEAKER_00": [0.99, 0.1, 0.0, 0.0],
+                    "SPEAKER_01": [0.0, 0.0, 1.0, 0.0],
+                },
+            ),
+        )
+
+        manager = TranscriptionManager(
+            logger=logging.getLogger("test_voiceprints"),
+            config=_make_runtime_config(),
+            transcriber=fake_transcriber,
+        )
+        segments, _ = manager.transcribe_for_processing(post2)
+        assert len(segments) == 2
+
+        vps = (
+            SpeakerVoiceprint.query.filter_by(post_id=post2.id)
+            .order_by(SpeakerVoiceprint.speaker_label)
+            .all()
+        )
+        assert len(vps) == 2
+        assert vps[0].speaker_label == "SPEAKER_00"
+        assert vps[0].space == CANONICAL_WESPEAKER_SPACE
+        assert vps[0].identity_id == alice.id
+        assert vps[0].match_status == "auto"
+        assert vps[1].speaker_label == "SPEAKER_01"
+        assert vps[1].identity_id is None
+        assert vps[1].match_status == "unknown"
+
+        # Reprocessing replaces server voiceprints for post2.
+        fake_transcriber.last_speaker_embeddings = SpeakerEmbeddingPayload(
+            model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+            embeddings={"SPEAKER_NEW": [0.98, 0.1, 0.0, 0.0]},
+        )
+        manager._persist_and_match_speaker_voiceprints(post2)
+        vps_after = SpeakerVoiceprint.query.filter_by(post_id=post2.id).all()
+        assert len(vps_after) == 1
+        assert vps_after[0].speaker_label == "SPEAKER_NEW"
+        assert vps_after[0].identity_id == alice.id
+        assert vps_after[0].match_status == "auto"
+
+
+def test_transcription_manager_does_not_fail_when_voiceprint_saving_raises(
+    tmp_path: Path,
+) -> None:
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        (post,) = _seed_feed_and_posts(1)
+        post.unprocessed_audio_path = str(tmp_path / "ep1.mp3")
+        db.session.commit()
+
+        fake_transcriber = _StubTranscriber(
+            segments=[
+                Segment(
+                    start=0.0, end=4.0, text="Test line", speaker_label="SPEAKER_00"
+                )
+            ],
+            payload=SpeakerEmbeddingPayload(
+                model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+                embeddings={"SPEAKER_00": [1.0, 0.0, 0.0, 0.0]},
+            ),
+        )
+
+        manager = TranscriptionManager(
+            logger=logging.getLogger("test_voiceprints"),
+            config=_make_runtime_config(),
+            transcriber=fake_transcriber,
+        )
+
+        with patch(
+            "podcast_processor.transcription_manager.persist_and_match_server_voiceprints",
+            side_effect=RuntimeError("boom voiceprint write failed"),
+        ):
+            segments, _ = manager.transcribe_for_processing(post)
+
+        assert len(segments) == 1
+        assert segments[0].text == "Test line"
+
+
+# ---------------------------------------------------------------------------
+# 6. Flask CLI: import / name / match / list
+# ---------------------------------------------------------------------------
+
+
+def test_voiceprints_cli_import_name_match_list(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        post1, post2 = _seed_feed_and_posts(2)
+
+        jsonl_path = tmp_path / "backfill.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "post_id": post1.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [2.0, 0.0, 0.0, 0.0],
+                    "clean_seconds": 45.2,
+                    "identity": "Host Alice",
+                    "status": "verified",
+                }
+            ),
+            json.dumps(
+                {
+                    "post_guid": post2.guid,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "speakrs/avencera-speakrs-models@a785ebd:wespeaker-resnet34-LM:chunk-cluster-mean",
+                    "embedding": [1.95, 0.1, 0.0, 0.0],
+                    "clean_seconds": 30.0,
+                }
+            ),
+            json.dumps(
+                {
+                    "post_id": post2.id,
+                    "speaker_label": "SPEAKER_01",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [0.0, 0.0, 1.0, 0.0],
+                }
+            ),
+        ]
+        jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        runner = app.test_cli_runner()
+
+        # import
+        res_import = runner.invoke(args=["voiceprints", "import", str(jsonl_path)])
+        assert res_import.exit_code == 0, res_import.output
+        import_summary = json.loads(res_import.output)
+        assert import_summary["imported"] == 3
+        assert import_summary["skipped"] == 0
+        assert import_summary["auto"] == 1
+        assert import_summary["unknown"] == 1
+
+        vp_post2_s0 = SpeakerVoiceprint.query.filter_by(
+            post_id=post2.id, speaker_label="SPEAKER_00"
+        ).one()
+        assert vp_post2_s0.source == "backfill"
+        assert vp_post2_s0.match_status == "auto"
+        assert vp_post2_s0.identity is not None
+        assert vp_post2_s0.identity.name == "Host Alice"
+
+        # name SPEAKER_01 on post2 -> Host Bob (verified)
+        res_name = runner.invoke(
+            args=["voiceprints", "name", str(post2.id), "SPEAKER_01", "Host Bob"]
+        )
+        assert res_name.exit_code == 0, res_name.output
+        name_payload = json.loads(res_name.output)
+        assert name_payload["identity_name"] == "Host Bob"
+        assert name_payload["updated"] == 1
+
+        vp_post2_s1 = SpeakerVoiceprint.query.filter_by(
+            post_id=post2.id, speaker_label="SPEAKER_01"
+        ).one()
+        assert vp_post2_s1.match_status == "verified"
+        assert vp_post2_s1.identity is not None
+        assert vp_post2_s1.identity.name == "Host Bob"
+
+        # match --all preserves verified rows and rematches auto
+        res_match = runner.invoke(args=["voiceprints", "match", "--all"])
+        assert res_match.exit_code == 0, res_match.output
+        match_summary = json.loads(res_match.output)
+        assert match_summary["auto"] == 1
+
+        # list --identity "Host Alice"
+        res_list = runner.invoke(
+            args=["voiceprints", "list", "--identity", "Host Alice"]
+        )
+        assert res_list.exit_code == 0, res_list.output
+        assert "Host Alice" in res_list.output
+        assert "Host Bob" not in res_list.output
+
+
+def test_voiceprints_cli_import_backfills_removed_ad_windows_without_overwriting(
+    tmp_path: Path,
+) -> None:
+    from app.routes.voices_routes import _removed_windows_for_post
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        post1, post2 = _seed_feed_and_posts(2)
+        post2.removed_ad_windows = [[5.0, 10.0]]
+        post2.cut_stats_source = "recorded"
+        db.session.commit()
+
+        jsonl_path = tmp_path / "backfill_windows.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "post_id": post1.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [1.0, 0.0, 0.0, 0.0],
+                    "removed_ad_windows": [[12.5, 48.0], [120.0, 155.25]],
+                }
+            ),
+            json.dumps(
+                {
+                    "post_id": post2.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [0.0, 1.0, 0.0, 0.0],
+                    "removed_ad_windows": [[99.0, 110.0]],
+                }
+            ),
+        ]
+        jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        runner = app.test_cli_runner()
+        res = runner.invoke(args=["voiceprints", "import", str(jsonl_path)])
+        assert res.exit_code == 0, res.output
+        summary = json.loads(res.output)
+        assert summary["imported"] == 2
+        assert summary["removed_ad_windows_backfilled"] == 1
+
+        db.session.expire_all()
+        p1 = db.session.get(Post, post1.id)
+        p2 = db.session.get(Post, post2.id)
+        assert p1 is not None and p2 is not None
+        assert p1.removed_ad_windows == [[12.5, 48.0], [120.0, 155.25]]
+        assert p1.cut_stats_source == "backfill"
+        # Works immediately in voices_routes even when original_duration_seconds is None.
+        assert _removed_windows_for_post(p1, []) == [(12.5, 48.0), (120.0, 155.25)]
+        # Existing stored windows on post2 were NOT overwritten.
+        assert p2.removed_ad_windows == [[5.0, 10.0]]
+        assert p2.cut_stats_source == "recorded"
+
+
+def test_voiceprints_cli_import_accepts_review_status_and_excludes_from_centroids(
+    tmp_path: Path,
+) -> None:
+    from app.routes.voices_routes import voices_bp
+
+    app = _make_test_app(tmp_path)
+    app.register_blueprint(voices_bp)
+    with app.app_context():
+        db.create_all()
+        post1, post2 = _seed_feed_and_posts(2)
+
+        jsonl_path = tmp_path / "review_import.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "post_id": post1.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [1.0, 0.0, 0.0, 0.0],
+                    "identity": "Derek Thompson",
+                    "status": "review",
+                }
+            ),
+            json.dumps(
+                {
+                    "post_id": post2.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                    "embedding": [1.0, 0.0, 0.0, 0.0],
+                }
+            ),
+        ]
+        jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        runner = app.test_cli_runner()
+        res = runner.invoke(args=["voiceprints", "import", str(jsonl_path)])
+        assert res.exit_code == 0, res.output
+        summary = json.loads(res.output)
+        assert summary["imported"] == 2
+        assert summary["skipped"] == 0
+
+        db.session.expire_all()
+        vp1 = SpeakerVoiceprint.query.filter_by(
+            post_id=post1.id, speaker_label="SPEAKER_00"
+        ).one()
+        vp2 = SpeakerVoiceprint.query.filter_by(
+            post_id=post2.id, speaker_label="SPEAKER_00"
+        ).one()
+
+        # Imported 'review' suggestion must be preserved and appear in the review queue.
+        assert vp1.match_status == "review"
+        assert vp1.identity is not None
+        assert vp1.identity.name == "Derek Thompson"
+
+        # 'review' rows must NOT be used for centroids, so post2 stays unknown.
+        assert vp2.match_status == "unknown"
+        assert vp2.identity_id is None
+
+        client = app.test_client()
+        queue_resp = client.get("/api/voices/review-queue")
+        assert queue_resp.status_code == 200
+        review_cards = queue_resp.get_json()["review_cards"]
+        assert len(review_cards) == 1
+        assert review_cards[0]["suggested_identity_name"] == "Derek Thompson"
+
+
+# ---------------------------------------------------------------------------
+# 7. Stats API includes speaker identity & status (Python + Rust parity)
+# ---------------------------------------------------------------------------
+
+
+def test_post_stats_includes_speaker_identity_and_status(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        (post,) = _seed_feed_and_posts(1)
+        db.session.add_all(
+            [
+                TranscriptSegment(
+                    post_id=post.id,
+                    sequence_num=0,
+                    start_time=0.0,
+                    end_time=10.0,
+                    text="Welcome back!",
+                    speaker_label="SPEAKER_00",
+                ),
+                TranscriptSegment(
+                    post_id=post.id,
+                    sequence_num=1,
+                    start_time=10.0,
+                    end_time=15.0,
+                    text="Thanks for having me.",
+                    speaker_label="SPEAKER_01",
+                ),
+            ]
+        )
+        alice = SpeakerIdentity(name="Host Alice")
+        db.session.add(alice)
+        db.session.flush()
+        blob, dim = pack_embedding([1.0, 0.0, 0.0, 0.0])
+        db.session.add(
+            SpeakerVoiceprint(
+                post_id=post.id,
+                speaker_label="SPEAKER_00",
+                model="pyannote/speaker-diarization-3.1:speaker-embeddings",
+                space=CANONICAL_WESPEAKER_SPACE,
+                dim=dim,
+                embedding=blob,
+                source="server",
+                identity_id=alice.id,
+                match_score=0.92,
+                match_status="auto",
+            )
+        )
+        db.session.commit()
+
+        client = app.test_client()
+        with patch("app.routes.post_routes.try_render_post_stats", return_value=None):
+            resp = client.get(f"/api/posts/{post.guid}/stats")
+
+        assert resp.status_code == 200
+        payload = resp.get_json()
+        assert payload is not None
+
+        assert payload["processing_stats"]["speaker_breakdown"] == [
+            {
+                "speaker_label": "SPEAKER_00",
+                "speaking_time_seconds": 10.0,
+                "speaking_percentage": 66.7,
+                "segment_count": 1,
+                "speaker_identity": "Host Alice",
+                "speaker_identity_status": "auto",
+            },
+            {
+                "speaker_label": "SPEAKER_01",
+                "speaking_time_seconds": 5.0,
+                "speaking_percentage": 33.3,
+                "segment_count": 1,
+            },
+        ]
+        assert payload["transcript_segments"][0]["speaker_identity"] == "Host Alice"
+        assert payload["transcript_segments"][0]["speaker_identity_status"] == "auto"
+        assert "speaker_identity" not in payload["transcript_segments"][1]
+
+        # When the Rust sidecar binary is built (e.g., under scripts/ci.sh),
+        # verify the Rust stats path returns identical speaker identity fields.
+        from shared import rust_sidecar
+
+        if os.environ.get("PODLY_RUST_TOOLS_BIN"):
+            log_path = tmp_path / "app.log"
+            log_path.write_text("", encoding="utf-8")
+            with patch.dict(os.environ, {"PODLY_RUST_STATS_ENABLED": "true"}):
+                rust_payload = rust_sidecar.try_render_post_stats(
+                    db_path=tmp_path / "voiceprints_test.db",
+                    post_guid=post.guid,
+                    min_confidence=0.8,
+                    min_ad_segment_separation_seconds=60.0,
+                    min_ad_segment_length_seconds=10.0,
+                    enable_boundary_refinement=False,
+                    stats_debug=False,
+                    log_path=log_path,
+                    in_root=tmp_path / "in",
+                    srv_root=tmp_path / "srv",
+                )
+            assert isinstance(rust_payload, dict), (
+                "Rust stats render fell back to Python"
+            )
+            assert (
+                rust_payload["processing_stats"]["speaker_breakdown"]
+                == payload["processing_stats"]["speaker_breakdown"]
+            )
+            assert (
+                rust_payload["transcript_segments"][0]["speaker_identity"]
+                == "Host Alice"
+            )
+            assert (
+                rust_payload["transcript_segments"][0]["speaker_identity_status"]
+                == "auto"
+            )
+            assert "speaker_identity" not in rust_payload["transcript_segments"][1]

@@ -1,0 +1,322 @@
+//! Read-only voiceprint matcher. Persistence remains in the writer service.
+use anyhow::{Context, Result};
+use clap::Args;
+use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+#[derive(Args)]
+pub struct MatchArgs {
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long)]
+    post_id: Option<i64>,
+    #[arg(long, default_value_t = false)]
+    rematch_all: bool,
+    #[arg(long, default_value_t = false)]
+    only_unassigned: bool,
+    #[arg(long, default_value_t = 0.80)]
+    auto_threshold: f64,
+    #[arg(long, default_value_t = 0.60)]
+    review_threshold: f64,
+    #[arg(long, default_value_t = 0.10)]
+    min_margin: f64,
+    #[arg(long, default_value_t = 0.85)]
+    same_post_duplicate_threshold: f64,
+}
+
+#[derive(Clone)]
+struct Voiceprint {
+    id: i64,
+    post_id: i64,
+    label: String,
+    space: String,
+    dim: usize,
+    vec: Vec<f64>,
+    identity_id: Option<i64>,
+    score: Option<f64>,
+    status: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct Decision {
+    id: i64,
+    identity_id: Option<i64>,
+    match_score: Option<f64>,
+    match_status: &'static str,
+}
+
+type ExistingClaims = HashMap<(i64, i64), Vec<(String, bool, f64)>>;
+
+fn integer_like(value: ValueRef<'_>) -> Option<i64> {
+    match value {
+        ValueRef::Integer(v) => Some(v),
+        ValueRef::Real(v) if v.is_finite() && v.fract() == 0.0 => Some(v as i64),
+        _ => None,
+    }
+}
+
+fn read_rows(conn: &Connection) -> Result<Vec<Voiceprint>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, post_id, speaker_label, space, dim, embedding, identity_id,
+                match_score, match_status FROM speaker_voiceprint ORDER BY post_id, id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let dim = integer_like(r.get_ref(4)?).unwrap_or(0);
+        let raw: Vec<u8> = r.get(5)?;
+        let vec = if dim > 0 && raw.len() == (dim as usize) * 4 {
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes) as f64)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let score = match r.get_ref(7)? {
+            ValueRef::Real(v) => Some(v),
+            ValueRef::Integer(v) => Some(v as f64),
+            _ => None,
+        };
+        Ok(Voiceprint {
+            id: integer_like(r.get_ref(0)?).unwrap_or(0),
+            post_id: integer_like(r.get_ref(1)?).unwrap_or(0),
+            label: r.get(2)?,
+            space: r.get(3)?,
+            dim: dim.max(0) as usize,
+            vec,
+            identity_id: match r.get_ref(6)? {
+                ValueRef::Null => None,
+                value => integer_like(value),
+            },
+            score,
+            status: r.get(8)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
+fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    let mut dot = 0.0;
+    let mut na = 0.0;
+    let mut nb = 0.0;
+    for (&x, &y) in a.iter().zip(b) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        -1.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
+fn score_identity(query: &[f64], vectors: &[&[f64]]) -> f64 {
+    let mut centroid = vec![0.0; query.len()];
+    let mut individual = Vec::with_capacity(vectors.len());
+    for vector in vectors {
+        individual.push(cosine(query, vector));
+        for (sum, value) in centroid.iter_mut().zip(*vector) {
+            *sum += value;
+        }
+    }
+    let centroid_score = if centroid.iter().map(|x| x * x).sum::<f64>() > 0.0 {
+        cosine(query, &centroid)
+    } else {
+        -1.0
+    };
+    individual.sort_by(|a, b| b.total_cmp(a));
+    let top = individual.len().min(3);
+    centroid_score.max(individual[..top].iter().sum::<f64>() / top as f64)
+}
+
+fn decide(
+    candidate: &Voiceprint,
+    gallery: &[Voiceprint],
+    rejected: &HashMap<i64, HashSet<i64>>,
+    args: &MatchArgs,
+) -> Decision {
+    let mut by_identity: BTreeMap<i64, Vec<&[f64]>> = BTreeMap::new();
+    for item in gallery {
+        let Some(identity_id) = item.identity_id else {
+            continue;
+        };
+        if item.id == candidate.id
+            || item.space != candidate.space
+            || item.dim != candidate.dim
+            || rejected
+                .get(&candidate.id)
+                .is_some_and(|set| set.contains(&identity_id))
+        {
+            continue;
+        }
+        by_identity.entry(identity_id).or_default().push(&item.vec);
+    }
+    let mut scored: Vec<(i64, f64)> = by_identity
+        .iter()
+        .map(|(&id, vecs)| (id, score_identity(&candidate.vec, vecs)))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let Some(&(best_id, best_score)) = scored.first() else {
+        return Decision {
+            id: candidate.id,
+            identity_id: None,
+            match_score: None,
+            match_status: "unknown",
+        };
+    };
+    let second = scored.get(1).map(|pair| pair.1);
+    let status = if best_score >= args.auto_threshold
+        && second.is_none_or(|score| best_score - score >= args.min_margin)
+    {
+        "auto"
+    } else if best_score >= args.review_threshold {
+        "review"
+    } else {
+        "unknown"
+    };
+    Decision {
+        id: candidate.id,
+        identity_id: (status != "unknown").then_some(best_id),
+        match_score: Some(best_score),
+        match_status: status,
+    }
+}
+
+pub fn run(args: MatchArgs) -> Result<Value> {
+    let conn = Connection::open_with_flags(&args.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open voiceprint database {}", args.db.display()))?;
+    let rows = read_rows(&conn)?;
+    let mut rejected: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut stmt =
+        conn.prepare("SELECT voiceprint_id, identity_id FROM speaker_voiceprint_rejection")?;
+    for pair in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+        let (vp, identity) = pair?;
+        rejected.entry(vp).or_default().insert(identity);
+    }
+    let target: HashSet<i64> = rows
+        .iter()
+        .filter(|row| {
+            if args.post_id.is_some_and(|post| row.post_id != post) {
+                return false;
+            }
+            if args.rematch_all {
+                row.status.as_deref() != Some("verified")
+            } else if args.only_unassigned && args.post_id.is_none() {
+                row.identity_id.is_none()
+            } else {
+                !matches!(row.status.as_deref(), Some("verified" | "auto"))
+            }
+        })
+        .map(|row| row.id)
+        .collect();
+    let seed_auto = !args.rematch_all || args.post_id.is_some();
+    let preserved_reviews: HashSet<i64> = if args.post_id.is_none() && !args.rematch_all {
+        rows.iter()
+            .filter(|row| row.status.as_deref() == Some("review") && row.identity_id.is_some())
+            .map(|row| row.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut gallery = Vec::new();
+    let mut by_post: BTreeMap<i64, Vec<Voiceprint>> = BTreeMap::new();
+    let mut claims: ExistingClaims = HashMap::new();
+    for row in &rows {
+        if row.vec.is_empty() {
+            continue;
+        }
+        if target.contains(&row.id) {
+            if row.status.as_deref() != Some("verified") {
+                by_post.entry(row.post_id).or_default().push(row.clone());
+            }
+        } else if let Some(identity) = row.identity_id {
+            let verified = row.status.as_deref() == Some("verified");
+            let auto = row.status.as_deref() == Some("auto");
+            if verified || (seed_auto && auto) {
+                gallery.push(row.clone());
+                claims.entry((row.post_id, identity)).or_default().push((
+                    row.label.clone(),
+                    verified,
+                    if verified {
+                        1.0
+                    } else {
+                        row.score.unwrap_or(0.0)
+                    },
+                ));
+            }
+        }
+    }
+    let mut decisions = Vec::new();
+    for (post_id, candidates) in by_post {
+        let mut local: Vec<Decision> = candidates
+            .iter()
+            .map(|c| decide(c, &gallery, &rejected, &args))
+            .collect();
+        let identities: HashSet<i64> = local.iter().filter_map(|d| d.identity_id).collect();
+        for identity in identities {
+            let mut per_label: BTreeMap<&str, (bool, f64)> = BTreeMap::new();
+            for (label, verified, score) in claims.get(&(post_id, identity)).into_iter().flatten() {
+                let claim = per_label.entry(label).or_insert((*verified, *score));
+                if *verified || (!claim.0 && *score > claim.1) {
+                    *claim = (*verified, *score);
+                }
+            }
+            for (candidate, decision) in candidates.iter().zip(&local) {
+                if decision.identity_id == Some(identity) {
+                    let score = decision.match_score.unwrap_or(0.0);
+                    let claim = per_label.entry(&candidate.label).or_insert((false, score));
+                    if !claim.0 && score > claim.1 {
+                        *claim = (false, score);
+                    }
+                }
+            }
+            if per_label.len() <= 1 {
+                continue;
+            }
+            let (winner, (verified, score)) = per_label
+                .iter()
+                .min_by(|a, b| {
+                    (!a.1 .0)
+                        .cmp(&(!b.1 .0))
+                        .then(b.1 .1.total_cmp(&a.1 .1))
+                        .then(a.0.cmp(b.0))
+                })
+                .unwrap();
+            let winner_allows_dup = *verified || *score >= args.same_post_duplicate_threshold;
+            for (candidate, decision) in candidates.iter().zip(&mut local) {
+                if decision.identity_id == Some(identity)
+                    && candidate.label != *winner
+                    && !(winner_allows_dup
+                        && decision
+                            .match_score
+                            .is_some_and(|s| s >= args.same_post_duplicate_threshold))
+                {
+                    decision.identity_id = None;
+                    decision.match_status = "unknown";
+                }
+            }
+        }
+        for (candidate, decision) in candidates.iter().zip(local) {
+            if decision.match_status == "auto" {
+                let mut seed = candidate.clone();
+                seed.identity_id = decision.identity_id;
+                gallery.push(seed);
+            }
+            if preserved_reviews.contains(&decision.id) && decision.match_status != "auto" {
+                continue;
+            }
+            decisions.push(decision);
+        }
+    }
+    let mut counts = json!({"matched": decisions.len(), "auto": 0, "review": 0, "unknown": 0});
+    for decision in &decisions {
+        counts[decision.match_status] = json!(counts[decision.match_status].as_u64().unwrap() + 1);
+    }
+    Ok(json!({"decisions": decisions, "counts": counts, "engine": "rust"}))
+}

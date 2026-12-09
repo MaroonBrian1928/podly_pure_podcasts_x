@@ -263,6 +263,87 @@ class AudioSegment(db.Model):  # type: ignore[name-defined, misc]
         )
 
 
+class SpeakerIdentity(db.Model):  # type: ignore[name-defined, misc]
+    __tablename__ = "speaker_identity"
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    name = db.Column(db.Text, unique=True, nullable=False)
+    created_at = db.Column(db.DateTime, default=_utc_now_naive, nullable=False)
+
+    voiceprints = db.relationship(
+        "SpeakerVoiceprint",
+        back_populates="identity",
+        lazy="dynamic",
+    )
+
+    def __repr__(self) -> str:
+        return f"<SpeakerIdentity {self.id} {self.name!r}>"
+
+
+class SpeakerVoiceprint(db.Model):  # type: ignore[name-defined, misc]
+    __tablename__ = "speaker_voiceprint"
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    post_id = db.Column(
+        db.Integer,
+        db.ForeignKey("post.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    speaker_label = db.Column(db.Text, nullable=False)
+    model = db.Column(db.Text, nullable=False)
+    space = db.Column(db.Text, nullable=False, index=True)
+    dim = db.Column(db.Integer, nullable=False)
+    embedding = db.Column(db.LargeBinary, nullable=False)
+    clean_seconds = db.Column(db.Float, nullable=True)
+    source = db.Column(db.String(16), nullable=False, default="server")
+    identity_id = db.Column(
+        db.Integer,
+        db.ForeignKey("speaker_identity.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    match_score = db.Column(db.Float, nullable=True)
+    match_status = db.Column(db.String(16), nullable=True)
+    created_at = db.Column(db.DateTime, default=_utc_now_naive, nullable=False)
+
+    post = db.relationship(
+        "Post",
+        backref=db.backref("voiceprints", lazy="dynamic", passive_deletes=True),
+    )
+    identity = db.relationship("SpeakerIdentity", back_populates="voiceprints")
+
+    __table_args__ = (
+        db.UniqueConstraint(
+            "post_id",
+            "speaker_label",
+            "model",
+            name="uq_speaker_voiceprint_post_label_model",
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<SpeakerVoiceprint {self.id} P:{self.post_id} "
+            f"L:{self.speaker_label} S:{self.match_status}>"
+        )
+
+
+class SpeakerVoiceprintRejection(db.Model):  # type: ignore[name-defined, misc]
+    __tablename__ = "speaker_voiceprint_rejection"
+
+    voiceprint_id = db.Column(
+        db.Integer,
+        db.ForeignKey("speaker_voiceprint.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    identity_id = db.Column(
+        db.Integer,
+        db.ForeignKey("speaker_identity.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+
+
 class User(db.Model):  # type: ignore[name-defined, misc]
     __tablename__ = "users"
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)

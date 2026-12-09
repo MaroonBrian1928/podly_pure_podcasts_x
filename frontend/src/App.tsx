@@ -22,6 +22,7 @@ const loadConfigPage = () => import('./pages/ConfigPage');
 const loadBillingPage = () => import('./pages/BillingPage');
 const loadLandingPage = () => import('./pages/LandingPage');
 const loadDiagnosticsModal = () => import('./components/DiagnosticsModal');
+const loadVoicesPage = () => import('./pages/VoicesPage');
 const loadWrappedPage = () => import('./pages/WrappedPage');
 
 const JobsPage = lazy(loadJobsPage);
@@ -29,6 +30,7 @@ const ConfigPage = lazy(loadConfigPage);
 const BillingPage = lazy(loadBillingPage);
 const LandingPage = lazy(loadLandingPage);
 const DiagnosticsModal = lazy(loadDiagnosticsModal);
+const VoicesPage = lazy(loadVoicesPage);
 const WrappedPage = lazy(loadWrappedPage);
 
 const navItemBase = 'rounded-md px-3 py-1.5 text-sm font-medium';
@@ -82,6 +84,7 @@ function AppShell() {
       void loadJobsPage();
       void loadConfigPage();
       void loadBillingPage();
+      void loadVoicesPage();
       void loadDiagnosticsModal();
     };
     // Prefetch keeps the first navigation from waiting on a chunk fetch. It
@@ -166,11 +169,12 @@ function AppShell() {
   const isAdmin = !requireAuth || user?.role === 'admin';
   const showConfigLink = !requireAuth || isAdmin;
   const showJobsLink = !requireAuth || isAdmin;
+  const showVoicesLink = !requireAuth || isAdmin;
   const showBillingLink = requireAuth && !isAdmin;
   const previousPathname = previousPathnameRef.current;
   const locationState = location.state as { fromPath?: string } | null;
   const homeNavigationState = { fromPath: location.pathname };
-  const homeTransitionSources = ['/login', '/jobs', '/config', '/billing', '/wrapped'];
+  const homeTransitionSources = ['/login', '/jobs', '/voices', '/config', '/billing', '/wrapped'];
   const homeTransitionSource = locationState?.fromPath ?? previousPathname;
   const shouldAnimateHomePage =
     isHomeRoute(location.pathname) &&
@@ -228,6 +232,11 @@ function AppShell() {
               {showJobsLink && (
                 <NavLink to="/jobs" className={deskItemClass}>
                   Jobs
+                </NavLink>
+              )}
+              {showVoicesLink && (
+                <NavLink to="/voices" className={deskItemClass}>
+                  Voices
                 </NavLink>
               )}
               {showConfigLink && (
@@ -320,6 +329,11 @@ function AppShell() {
                         Jobs
                       </NavLink>
                     )}
+                    {showVoicesLink && (
+                      <NavLink to="/voices" className={({ isActive }) => `block ${navItemClass({ isActive })}`}>
+                        Voices
+                      </NavLink>
+                    )}
                     {showConfigLink && (
                       <NavLink to="/config" className={({ isActive }) => `block ${navItemClass({ isActive })}`}>
                         Settings
@@ -395,6 +409,18 @@ function AppShell() {
                 <PageTransitionFrame key="jobs" transitionKey="jobs">
                   <Suspense fallback={null}>
                     <JobsPage />
+                  </Suspense>
+                </PageTransitionFrame>
+              }
+            />
+          )}
+          {showVoicesLink && (
+            <Route
+              path="/voices"
+              element={
+                <PageTransitionFrame key="voices" transitionKey="voices">
+                  <Suspense fallback={null}>
+                    <VoicesPage />
                   </Suspense>
                 </PageTransitionFrame>
               }
