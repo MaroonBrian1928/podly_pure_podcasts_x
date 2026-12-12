@@ -31,6 +31,17 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
 TRANSCRIPT_LINE = re.compile(r"^\[(TRANSCRIPT START|-?\d)")
+AUDIO_TAG_LINE = re.compile(r"^\[-?[\d.]+\] \[(MUSIC|SILENCE|NOENERGY)\]")
+SPEAKER_TAG = re.compile(r"\[speaker=[^\]]*\]")
+
+
+def strip_audio_cues(body: str) -> str:
+    """Drop INA tag lines and speaker labels, as an install without them sends."""
+    return "\n".join(
+        SPEAKER_TAG.sub("", line)
+        for line in body.splitlines()
+        if not AUDIO_TAG_LINE.match(line)
+    )
 
 
 def latest_chunks(con: sqlite3.Connection, post_id: int, model: str):
@@ -55,7 +66,40 @@ def transcript_body(stored_prompt: str) -> str:
     raise ValueError("no transcript lines in stored prompt")
 
 
-def build_current_prompts(con, post_id: int, chunks):
+def _body(stored_prompt: str, strip: bool) -> str:
+    body = transcript_body(stored_prompt)
+    return strip_audio_cues(body) if strip else body
+
+
+def build_legacy_prompts(con, post_id: int, chunks, *, strip: bool, template_path):
+    if template_path is None:
+        if not strip:
+            return [c[3] for c in chunks]
+        return [
+            "\n".join(
+                line
+                for line in strip_audio_cues(c[3]).splitlines()
+                if not line.startswith("Speaker context:")
+            )
+            for c in chunks
+        ]
+    from jinja2 import Template
+
+    title, description = con.execute(
+        "SELECT title, description FROM post WHERE id = ?", (post_id,)
+    ).fetchone()
+    template = Template(template_path.read_text())
+    return [
+        template.render(
+            podcast_title=title,
+            podcast_topic=description or "",
+            transcript=_body(c[3], strip),
+        )
+        for c in chunks
+    ]
+
+
+def build_current_prompts(con, post_id: int, chunks, *, strip: bool, system_path):
     from jinja2 import Template
 
     from podcast_processor.ad_prompt_context import (
@@ -66,7 +110,7 @@ def build_current_prompts(con, post_id: int, chunks):
     from podcast_processor.prompt import build_speaker_context_for_prompt
     from podcast_processor.transcribe import Segment
 
-    system = (SRC / "system_prompt.txt").read_text()
+    system = (system_path or SRC / "system_prompt.txt").read_text()
     template = Template((SRC / "user_prompt.jinja").read_text())
     feed_id, title, description, release = con.execute(
         "SELECT feed_id, title, description, release_date FROM post WHERE id = ?",
@@ -113,12 +157,12 @@ def build_current_prompts(con, post_id: int, chunks):
         known_sponsors=sponsors,
         feed_hint=None,
     )
-    speaker_context = build_speaker_context_for_prompt(segments)
+    speaker_context = "" if strip else build_speaker_context_for_prompt(segments)
     prompts = [
         template.render(
             **context,
             speaker_context=speaker_context,
-            transcript=transcript_body(chunk[3]),
+            transcript=_body(chunk[3], strip),
         )
         for chunk in chunks
     ]
@@ -154,6 +198,19 @@ async def main() -> None:
     ap.add_argument("--db", required=True, type=Path)
     ap.add_argument("--variant", required=True, choices=["legacy", "current"])
     ap.add_argument("--legacy-system-prompt", type=Path)
+    ap.add_argument(
+        "--legacy-user-template",
+        type=Path,
+        help="render this template instead of sending the stored user prompt",
+    )
+    ap.add_argument(
+        "--system-prompt", type=Path, help="system prompt for the current variant"
+    )
+    ap.add_argument(
+        "--strip-audio-cues",
+        action="store_true",
+        help="remove INA tags, speaker labels and the speaker summary",
+    )
     ap.add_argument("--posts", required=True)
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--model", default="gpt-6-luna")
@@ -174,9 +231,21 @@ async def main() -> None:
             continue
         if args.variant == "legacy":
             system = args.legacy_system_prompt.read_text()
-            prompts = [c[3] for c in chunks]
+            prompts = build_legacy_prompts(
+                con,
+                post_id,
+                chunks,
+                strip=args.strip_audio_cues,
+                template_path=args.legacy_user_template,
+            )
         else:
-            system, prompts = build_current_prompts(con, post_id, chunks)
+            system, prompts = build_current_prompts(
+                con,
+                post_id,
+                chunks,
+                strip=args.strip_audio_cues,
+                system_path=args.system_prompt,
+            )
         prompts_by_post[post_id] = {"system": system, "user": prompts}
         for run in range(args.runs):
             for chunk, prompt in zip(chunks, prompts, strict=True):
