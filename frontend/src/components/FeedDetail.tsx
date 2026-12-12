@@ -1272,6 +1272,8 @@ export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = fa
         chapterFullBlockTextGlobalDefault={
           configResponse?.config?.llm?.chapter_full_block_text
         }
+        selfPromoGlobalDefault={configResponse?.config?.llm?.self_promo_action}
+        crossPromoGlobalDefault={configResponse?.config?.llm?.cross_promo_action}
         whisperType={configResponse?.config?.whisper?.whisper_type}
         episodeDescriptionView={episodeDescriptionView}
         onEpisodeDescriptionViewChange={handleEpisodeDescriptionViewChange}

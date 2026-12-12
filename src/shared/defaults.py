@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Final
+
 # Centralized default values for application configuration.
 # Single source of truth for defaults across runtime, DB models, and Pydantic config.
 
@@ -19,6 +21,8 @@ ENABLE_LLM_CHAPTER_FALLBACK_TAGGING = False
 # of the truncated head+middle sample. ~2-3x the prompt tokens of the default,
 # but the model sees every topic transition. Per-feed override available.
 CHAPTER_FULL_BLOCK_TEXT = False
+SELF_PROMO_ACTION: Final = "keep"
+CROSS_PROMO_ACTION: Final = "cut"
 # litellm `service_tier` kwarg forwarded to providers that support it
 # (currently OpenAI and Google Gemini). "flex" trades latency for ~50% lower
 # cost and surfaces 429/503 under load; "priority" trades cost for speed;
