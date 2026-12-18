@@ -225,6 +225,10 @@ def test_backfill_post_processed_audio_end_to_end(tmp_path, monkeypatch):
             calls["config"] = config
             self.last_speaker_embeddings = None
 
+        def diarize_with_embeddings(self, path):
+            # Older ParakeetX without the diarization-only route.
+            return None
+
         def transcribe(self, path, progress_callback=None):
             calls["path"] = path
             self.last_speaker_embeddings = SimpleNamespace(
@@ -407,6 +411,9 @@ def test_backfill_post_skips_write_when_episode_changed(tmp_path, monkeypatch):
         def __init__(self, _logger, _config):
             self.last_speaker_embeddings = None
 
+        def diarize_with_embeddings(self, path):
+            return None
+
         def transcribe(self, path, progress_callback=None):
             self.last_speaker_embeddings = SimpleNamespace(
                 model="pyannote/wespeaker-voxceleb-resnet34-LM",
@@ -457,3 +464,63 @@ def test_backfill_post_skips_write_when_episode_changed(tmp_path, monkeypatch):
         "segments": expected,
     }
     assert matched == []
+
+
+def test_backfill_post_uses_diarization_route_when_available(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    audio = tmp_path / "processed.mp3"
+    audio.write_bytes(b"x")
+    calls: list[str] = []
+
+    class FakeTranscriber:
+        def __init__(self, _logger, _config):
+            self.last_speaker_embeddings = None
+
+        def diarize_with_embeddings(self, path):
+            calls.append("diarize")
+            return (
+                [_remote(0, 18, "SPEAKER_01"), _remote(18.4, 36.4, "SPEAKER_00")],
+                SimpleNamespace(
+                    model="speakrs/avencera-speakrs-models@a785ebd:wespeaker-resnet34-LM",
+                    embeddings={"SPEAKER_00": [3.0, 4.0], "SPEAKER_01": [0.0, 2.0]},
+                ),
+            )
+
+        def transcribe(self, path, progress_callback=None):
+            calls.append("transcribe")
+            raise AssertionError("diarization route was available")
+
+    writes: list = []
+
+    class Result:
+        success = True
+        data = {"upserted": 2}
+
+    monkeypatch.setattr(backfill, "OpenAIWhisperTranscriber", FakeTranscriber)
+    monkeypatch.setattr(
+        backfill.writer_client,
+        "action",
+        lambda name, params, wait=True: writes.append(params) or Result(),
+    )
+    monkeypatch.setattr(backfill, "run_matching_for_post", lambda post_id, logger: None)
+    monkeypatch.setattr(backfill, "_wait_for_idle", lambda: None)
+    monkeypatch.setattr(
+        backfill.runtime_config,
+        "whisper",
+        RemoteWhisperConfig(api_key="k", base_url="http://remote.invalid"),
+        raising=False,
+    )
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = _seed_post(
+            feed, 1, audio=audio, removed_ad_windows=[[18.2, 19.8]], duration=100
+        )
+        db.session.commit()
+        assert backfill.backfill_post(post.id) == "done"
+    assert calls == ["diarize"]
+    by_label = {i["speaker_label"]: i for i in writes[0]["items"]}
+    assert set(by_label) == {"HOST", "GUEST"}
+    assert by_label["HOST"]["space"] == "wespeaker-resnet34-lm"

@@ -267,10 +267,14 @@ def backfill_post(post_id: int) -> str:
     config = whisper.model_copy(update={"diarize": True, "speaker_embeddings": True})
     transcriber = OpenAIWhisperTranscriber(logger, config)
     _wait_for_idle()
-    remote_segments = transcriber.transcribe(
-        str(audio_path), progress_callback=lambda _n, _total: _wait_for_idle()
-    )
-    payload = transcriber.last_speaker_embeddings
+    diarized = transcriber.diarize_with_embeddings(str(audio_path))
+    if diarized is not None:
+        remote_segments, payload = diarized
+    else:
+        remote_segments = transcriber.transcribe(
+            str(audio_path), progress_callback=lambda _n, _total: _wait_for_idle()
+        )
+        payload = transcriber.last_speaker_embeddings
     if payload is None:
         return "no_embeddings"
     assignments = align_speakers(mapped, remote_segments, set(payload.embeddings))

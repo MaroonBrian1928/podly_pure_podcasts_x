@@ -145,6 +145,15 @@ yet, Podly stores it on the post with `cut_stats_source="backfill"`. After
 importing backfill rows, Podly automatically runs matching for rows without an
 assigned identity.
 
+Episodes processed before speaker embeddings were enabled can also be
+backfilled from the remote server: the **Backfill missing voices** button on
+the Voices page, or `flask --app app voiceprints backfill [--feed ID] [--post ID]
+[--limit N] [--dry-run]`. It waits until no processing jobs are queued, sends
+each episode's stored audio (the kept original, or the processed file with
+times mapped across the ad cuts) to ParakeetX's `/v1/audio/diarization`
+route, and falls back to a diarized transcription on servers without that
+route. It never re-downloads episodes and doesn't change transcripts or audio.
+
 ### INA audio segmentation
 
 A transcript holds only words, so the LLM can't hear the music stings and

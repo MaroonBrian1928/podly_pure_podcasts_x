@@ -1489,3 +1489,71 @@ def test_rust_grouping_matches_python_on_same_database(tmp_path: Path) -> None:
         for g in rust
     ] == expected
     assert len(expected) == 3
+
+
+def test_diarize_with_embeddings_parses_route_and_falls_back_on_404(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import requests
+
+    audio = tmp_path / "episode.mp3"
+    audio.write_bytes(b"audio")
+    seen: list[dict[str, Any]] = []
+
+    class FakeResponse:
+        def __init__(self, status: int, body: dict[str, Any] | None = None) -> None:
+            self.status_code = status
+            self._body = body or {}
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise requests.HTTPError(str(self.status_code))
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    responses = [
+        FakeResponse(
+            200,
+            {
+                "duration": 30.0,
+                "diarization": [
+                    {"start": 0.0, "end": 12.0, "speaker": "SPEAKER_00"},
+                    {"start": 12.0, "end": 30.0, "speaker": "SPEAKER_01"},
+                ],
+                "speaker_embeddings": {
+                    "SPEAKER_00": [1.0, 0.0],
+                    "SPEAKER_01": [0.0, float("nan")],
+                },
+                "speaker_embedding_model": "speakrs/model",
+            },
+        ),
+        FakeResponse(404),
+    ]
+
+    def fake_post(url, headers, files, timeout):
+        seen.append({"url": url, "auth": headers["Authorization"], "timeout": timeout})
+        return responses.pop(0)
+
+    monkeypatch.setattr(requests, "post", fake_post)
+    transcriber = OpenAIWhisperTranscriber(
+        logging.getLogger("test"),
+        RemoteWhisperConfig(api_key="secret", base_url="http://parakeet:7474/v1/"),
+    )
+
+    result = transcriber.diarize_with_embeddings(str(audio))
+    assert result is not None
+    turns, payload = result
+    assert [(t.start, t.end, t.speaker_label) for t in turns] == [
+        (0.0, 12.0, "SPEAKER_00"),
+        (12.0, 30.0, "SPEAKER_01"),
+    ]
+    assert payload is not None
+    assert payload.embeddings == {"SPEAKER_00": [1.0, 0.0]}
+    assert seen[0] == {
+        "url": "http://parakeet:7474/v1/audio/diarization",
+        "auth": "Bearer secret",
+        "timeout": 1800,
+    }
+
+    assert transcriber.diarize_with_embeddings(str(audio)) is None

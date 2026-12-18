@@ -214,6 +214,51 @@ class OpenAIWhisperTranscriber(Transcriber):
     def model_name(self) -> str:
         return self.config.model  # e.g. "whisper-1"
 
+    # Whole-file diarization runs far longer than one transcription chunk;
+    # ParakeetX allows a speakrs run up to 30 minutes.
+    _DIARIZATION_MIN_TIMEOUT_SEC = 1800
+
+    def diarize_with_embeddings(
+        self, audio_path: str
+    ) -> tuple[list[Segment], SpeakerEmbeddingPayload | None] | None:
+        """Speaker turns and embeddings from ParakeetX's diarization-only route.
+
+        Sends the whole file, so speaker labels are consistent across it and no
+        speech recognition runs. Returns None when the server has no such
+        route, so callers can fall back to a diarized transcription.
+        """
+        import requests
+
+        url = f"{str(self.config.base_url).rstrip('/')}/audio/diarization"
+        with Path(audio_path).open("rb") as handle:
+            response = requests.post(
+                url,
+                headers={"Authorization": f"Bearer {self.config.api_key}"},
+                files={"file": (Path(audio_path).name, handle)},
+                timeout=max(self.config.timeout_sec, self._DIARIZATION_MIN_TIMEOUT_SEC),
+            )
+        if response.status_code in (404, 405):
+            self.logger.info(
+                "[WHISPER_REMOTE] %s has no diarization-only route; using transcription",
+                self.config.base_url,
+            )
+            return None
+        response.raise_for_status()
+        data = response.json()
+        turns = [
+            Segment(
+                start=float(turn["start"]),
+                end=float(turn["end"]),
+                text="",
+                speaker_label=str(turn["speaker"]),
+            )
+            for turn in data.get("diarization") or []
+            if isinstance(turn, dict) and turn.get("speaker") is not None
+        ]
+        return turns, self.extract_speaker_embeddings_from_transcription(
+            data, self.logger
+        )
+
     def transcribe(
         self,
         audio_file_path: str,
