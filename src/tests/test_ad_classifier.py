@@ -992,7 +992,11 @@ def _inserted_categories(
         )
     if not insert.called:
         return []
-    return [row["transcript_segment_id"] for row in insert.call_args.args[0]]
+    return [
+        row["transcript_segment_id"]
+        for row in insert.call_args.args[0]
+        if row["label"] == "ad"
+    ]
 
 
 def test_create_identifications_applies_global_promo_actions(
@@ -1133,3 +1137,221 @@ def test_generate_user_prompt_includes_feed_context_and_recent_sponsors(
         "Example Show|A show about examples .|Current Episode|"
         "Squarespace|Hosts read Patreon credits at the end."
     )
+
+
+def _model_call() -> ModelCall:
+    return ModelCall(
+        id=7,
+        post_id=1,
+        model_name="test-model",
+        prompt="prompt",
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=2,
+    )
+
+
+def test_create_identifications_records_kept_promos(
+    test_classifier_with_mocks: AdClassifier,
+) -> None:
+    classifier = test_classifier_with_mocks
+    classifier.config.self_promo_action = "keep"
+    classifier.config.output.min_confidence = 0.74
+    classifier.db_session.get.return_value = SimpleNamespace(feed=None)
+    prediction_list = AdSegmentPredictionList(
+        ad_segments=[
+            AdSegmentPrediction(
+                segment_offset=20.0, confidence=0.9, category="self_promo"
+            ),
+            AdSegmentPrediction(
+                segment_offset=60.0, confidence=0.5, category="self_promo"
+            ),
+        ]
+    )
+    with (
+        patch.object(
+            classifier, "_insert_identifications_batched", return_value=1
+        ) as insert,
+        patch.object(classifier, "_segment_has_ad_identification", return_value=False),
+    ):
+        classifier._create_identifications(
+            prediction_list=prediction_list,
+            current_chunk_db_segments=_promo_test_segments(),
+            model_call=_model_call(),
+        )
+    assert insert.call_args.args[0] == [
+        {
+            "transcript_segment_id": 3,
+            "model_call_id": 7,
+            "label": "kept_promo",
+            "confidence": 0.9,
+        }
+    ]
+
+
+def test_preroll_look_back_skips_kept_promo(
+    test_classifier_with_mocks: AdClassifier,
+) -> None:
+    classifier = test_classifier_with_mocks
+    classifier.config.self_promo_action = "keep"
+    classifier.db_session.get.return_value = SimpleNamespace(feed=None)
+    # The sponsor read is listed first; the plug before it is still protected.
+    prediction_list = AdSegmentPredictionList(
+        ad_segments=[
+            AdSegmentPrediction(
+                segment_offset=20.0, confidence=0.95, category="sponsor"
+            ),
+            AdSegmentPrediction(
+                segment_offset=0.0, confidence=0.9, category="self_promo"
+            ),
+        ]
+    )
+    with (
+        patch.object(
+            classifier, "_insert_identifications_batched", return_value=1
+        ) as insert,
+        patch.object(classifier, "_segment_has_ad_identification", return_value=False),
+        patch.object(classifier, "_kept_promo_segment_ids", return_value=set()),
+    ):
+        classifier._create_identifications(
+            prediction_list=prediction_list,
+            current_chunk_db_segments=_promo_test_segments(),
+            model_call=_model_call(),
+        )
+    rows = {(r["transcript_segment_id"], r["label"]) for r in insert.call_args.args[0]}
+    assert rows == {(1, "kept_promo"), (3, "ad"), (2, "ad")}
+
+
+def test_expand_neighbors_skips_kept_promo(
+    test_classifier_with_mocks: AdClassifier,
+) -> None:
+    classifier = test_classifier_with_mocks
+    classifier.config.enable_boundary_refinement = True
+    segments = {
+        seq: TranscriptSegment(
+            id=seq + 1,
+            post_id=1,
+            sequence_num=seq,
+            start_time=float(seq * 6),
+            end_time=float(seq * 6 + 6),
+            text="Join us at patreon.com/thisshow" if seq == 3 else "Talk",
+        )
+        for seq in range(5)
+    }
+    ad = Identification(
+        transcript_segment_id=3, model_call_id=7, label="ad", confidence=0.9
+    )
+    ad.transcript_segment = segments[2]
+    with (
+        patch.object(classifier, "_get_segments_bulk", return_value=segments),
+        patch.object(classifier, "_get_existing_ids_bulk", return_value=set()),
+        patch.object(classifier, "_kept_promo_segment_ids", return_value={4}),
+        patch.object(
+            classifier, "_create_identifications_bulk", return_value=0
+        ) as create,
+    ):
+        classifier.expand_neighbors_bulk(
+            ad_identifications=[ad], model_call=_model_call(), post_id=1, window=2
+        )
+    created = {row["transcript_segment_id"] for row in create.call_args.args[0]}
+    # Line 3 has a strong cue 6 s from the ad but is a kept promo; lines 0
+    # and 4 are too far without a cue.
+    assert created == {2}
+
+
+def test_apply_refinement_skips_touching_and_kept_lines(
+    test_classifier_with_mocks: AdClassifier,
+) -> None:
+    classifier = test_classifier_with_mocks
+    segments = [
+        TranscriptSegment(
+            id=i + 1,
+            post_id=1,
+            sequence_num=i,
+            start_time=float(i * 10),
+            end_time=float(i * 10 + 10),
+            text=f"Line {i}",
+        )
+        for i in range(5)
+    ]
+    block = {"identifications": [], "confidence": 0.9}
+    refinement = SimpleNamespace(refined_start=10.0, refined_end=40.0)
+    with (
+        patch.object(classifier, "_kept_promo_segment_ids", return_value={3}),
+        patch.object(classifier, "_replace_identifications_batched") as replace,
+    ):
+        classifier._apply_refinement(
+            block,
+            refinement,
+            segments,
+            Post(id=1),
+            _model_call(),
+        )
+    new_rows = replace.call_args.kwargs["new_identifications"]
+    # Lines 0 (ends at 10) and 4 (starts at 40) only touch the window; line 2
+    # is a kept promo.
+    assert [row["transcript_segment_id"] for row in new_rows] == [2, 4]
+
+
+def test_kept_promo_segment_ids_excludes_lines_marked_as_ads(
+    test_config: Config, app: Flask
+) -> None:
+    with app.app_context():
+        classifier = AdClassifier(config=test_config, db_session=db.session)
+        feed = Feed(title="Test Feed", rss_url="https://example.com/feed.xml")
+        db.session.add(feed)
+        db.session.commit()
+        post = Post(
+            feed_id=feed.id,
+            guid="kept-ids-guid",
+            title="Kept Ids Episode",
+            download_url="https://example.com/audio.mp3",
+        )
+        db.session.add(post)
+        db.session.commit()
+        call = ModelCall(
+            post_id=post.id,
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=2,
+            model_name="test-model",
+            prompt="Classify ads",
+            status="success",
+        )
+        db.session.add(call)
+        db.session.commit()
+        segments = [
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=i,
+                start_time=float(i * 6),
+                end_time=float(i * 6 + 6),
+                text=f"Line {i}",
+            )
+            for i in range(3)
+        ]
+        db.session.add_all(segments)
+        db.session.commit()
+        db.session.add_all(
+            [
+                Identification(
+                    transcript_segment_id=segments[0].id,
+                    model_call_id=call.id,
+                    label="kept_promo",
+                    confidence=0.9,
+                ),
+                Identification(
+                    transcript_segment_id=segments[1].id,
+                    model_call_id=call.id,
+                    label="kept_promo",
+                    confidence=0.9,
+                ),
+                Identification(
+                    transcript_segment_id=segments[1].id,
+                    model_call_id=call.id,
+                    label="ad",
+                    confidence=0.9,
+                ),
+            ]
+        )
+        db.session.commit()
+
+        assert classifier._kept_promo_segment_ids(post.id) == {segments[0].id}

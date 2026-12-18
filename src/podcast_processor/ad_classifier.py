@@ -70,7 +70,7 @@ from podcast_processor.token_rate_limiter import (
 )
 from podcast_processor.transcribe import Segment, load_word_timestamps_by_sequence
 from podcast_processor.word_boundary_refiner import WordBoundaryRefiner
-from shared.ad_categories import resolve_promo_action
+from shared.ad_categories import KEPT_PROMO_LABEL, resolve_promo_action
 from shared.config import Config, TestWhisperConfig
 from shared.llm_utils import (
     model_uses_max_completion_tokens,
@@ -1250,22 +1250,46 @@ class AdClassifier:
         processed_segment_ids: set[int] = set()
         feed = self._feed_for_post_id(model_call.post_id)
 
+        confident = []
         for pred in prediction_list.ad_segments:
             if pred.confidence < self.config.output.min_confidence:
                 self.logger.info(
                     f"Ad prediction offset {pred.segment_offset:.2f} for post {model_call.post_id} ignored due to low confidence: {pred.confidence:.2f} (min: {self.config.output.min_confidence})"
                 )
                 continue
+            confident.append(pred)
 
-            if self._promo_action(pred, feed) == "keep":
-                self.logger.info(
-                    "Ad prediction offset %.2f for post %s kept: %s is set to keep.",
-                    pred.segment_offset,
-                    model_call.post_id,
-                    pred.category,
-                )
+        # Kept promos are recorded first so the pre-roll look-back below can
+        # see them regardless of the order the model listed its answers.
+        kept_segment_ids: set[int] = set()
+        cut_preds = []
+        for pred in confident:
+            if self._promo_action(pred, feed) != "keep":
+                cut_preds.append(pred)
                 continue
+            self.logger.info(
+                "Ad prediction offset %.2f for post %s kept: %s is set to keep.",
+                pred.segment_offset,
+                model_call.post_id,
+                pred.category,
+            )
+            kept_segment = self._find_matching_segment(
+                segment_offset=pred.segment_offset,
+                current_chunk_db_segments=current_chunk_db_segments,
+            )
+            if kept_segment is None or kept_segment.id in kept_segment_ids:
+                continue
+            kept_segment_ids.add(kept_segment.id)
+            to_insert.append(
+                {
+                    "transcript_segment_id": kept_segment.id,
+                    "model_call_id": model_call.id,
+                    "label": KEPT_PROMO_LABEL,
+                    "confidence": pred.confidence,
+                }
+            )
 
+        for pred in cut_preds:
             matched_segment = self._find_matching_segment(
                 segment_offset=pred.segment_offset,
                 current_chunk_db_segments=current_chunk_db_segments,
@@ -1316,6 +1340,7 @@ class AdClassifier:
                 matched_segments=matched_segments,
                 base_confidence=pred.confidence,
                 to_insert=to_insert,
+                kept_segment_ids=kept_segment_ids,
             )
 
         if not to_insert:
@@ -1411,16 +1436,20 @@ class AdClassifier:
         matched_segments: list[TranscriptSegment],
         base_confidence: float,
         to_insert: list[dict[str, Any]],
+        kept_segment_ids: set[int] | None = None,
     ) -> int:
         """If an ad is detected within the first 45s, include up to 3 preceding intro segments."""
         if matched_segment.start_time > 45.0:
             return 0
+        kept = (kept_segment_ids or set()) | self._kept_promo_segment_ids(
+            matched_segment.post_id
+        )
 
         created = 0
         matched_index = current_chunk_db_segments.index(matched_segment)
         start_index = max(0, matched_index - 3)
         for seg in current_chunk_db_segments[start_index:matched_index]:
-            if seg.id in processed_segment_ids:
+            if seg.id in processed_segment_ids or seg.id in kept:
                 continue
             if self._segment_has_ad_identification(seg.id):
                 continue
@@ -1506,6 +1535,25 @@ class AdClassifier:
                 len(to_insert),
             )
             self._insert_identifications_batched(to_insert)
+
+    def _kept_promo_segment_ids(self, post_id: int) -> set[int]:
+        """Lines of the post marked as promos that settings keep.
+
+        A line an overlapping chunk marked as an ad stays an ad.
+        """
+        rows = (
+            self.db_session.query(
+                Identification.transcript_segment_id, Identification.label
+            )
+            .join(TranscriptSegment)
+            .filter(
+                TranscriptSegment.post_id == post_id,
+                Identification.label.in_(("ad", KEPT_PROMO_LABEL)),
+            )
+            .all()
+        )
+        kept = {int(row[0]) for row in rows if row[1] == KEPT_PROMO_LABEL}
+        return kept - {int(row[0]) for row in rows if row[1] == "ad"}
 
     def _segment_has_ad_identification(self, transcript_segment_id: int) -> bool:
         """Check if a transcript segment already has an ad identification.
@@ -2027,6 +2075,7 @@ class AdClassifier:
 
         # Query 2: Bulk fetch existing identifications
         existing = self._get_existing_ids_bulk(post_id, model_call.id)
+        kept_segment_ids = self._kept_promo_segment_ids(post_id)
 
         # PHASE 2: In-memory processing (0 queries)
 
@@ -2040,7 +2089,7 @@ class AdClassifier:
 
                 neighbor_seq = base_seq + offset
                 seg = segments_by_seq.get(neighbor_seq)
-                if not seg:
+                if not seg or seg.id in kept_segment_ids:
                     continue
 
                 # Check if already exists (O(1) lookup)
@@ -2250,6 +2299,8 @@ class AdClassifier:
             for seq in range(candidate.first_seq, candidate.last_seq + 1)
             if seq in seg_by_seq
         ]
+        kept_segment_ids = self._kept_promo_segment_ids(post.id)
+        window_segs = [s for s in window_segs if s.id not in kept_segment_ids]
         if not window_segs:
             return []
 
@@ -2462,13 +2513,17 @@ class AdClassifier:
             if getattr(i, "id", None) is not None
         ]
 
+        kept_segment_ids = self._kept_promo_segment_ids(post.id)
         new_identifications: list[dict[str, Any]] = []
         for seg in transcript_segments:
+            if seg.id in kept_segment_ids:
+                continue
             seg_start = float(seg.start_time or 0.0)
             seg_end = float(seg.end_time or seg_start)
             # Keep segments that overlap the refined window. This preserves the
-            # containing segment when refined boundaries fall mid-segment.
-            if seg_start <= float(refinement.refined_end) and seg_end >= float(
+            # containing segment when refined boundaries fall mid-segment; a
+            # line that only touches an edge is outside it.
+            if seg_start < float(refinement.refined_end) and seg_end > float(
                 refinement.refined_start
             ):
                 new_identifications.append(

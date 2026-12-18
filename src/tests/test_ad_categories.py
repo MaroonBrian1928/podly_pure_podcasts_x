@@ -1,6 +1,11 @@
 import pytest
 
-from shared.ad_categories import normalize_category, resolve_promo_action
+from shared.ad_categories import (
+    merge_time_windows,
+    normalize_category,
+    resolve_promo_action,
+    subtract_kept_windows,
+)
 
 
 @pytest.mark.parametrize(
@@ -45,3 +50,24 @@ def test_promo_action_feed_override_wins(
             )
             == expected
         )
+
+
+def test_merge_time_windows_joins_touching_and_drops_empty() -> None:
+    assert merge_time_windows(
+        [(20.0, 30.0), (0.0, 10.0), (10.0, 12.0), (5.0, 5.0)]
+    ) == [
+        (0.0, 12.0),
+        (20.0, 30.0),
+    ]
+
+
+def test_subtract_kept_windows_splits_and_drops_slivers() -> None:
+    assert subtract_kept_windows([(100_000, 190_000)], [(130.0, 160.0)]) == [
+        (100_000, 130_000),
+        (160_000, 190_000),
+    ]
+    assert subtract_kept_windows([(100_000, 130_500)], [(130.0, 160.0)]) == [
+        (100_000, 130_000)
+    ]
+    assert subtract_kept_windows([(100_000, 200_000)], [(99.5, 199.5)]) == []
+    assert subtract_kept_windows([(100_000, 200_000)], []) == [(100_000, 200_000)]
