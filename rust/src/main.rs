@@ -5348,39 +5348,81 @@ fn bleep_audio(args: AudioBleepArgs) -> Result<OkResponse> {
         return Ok(OkResponse { ok: true });
     }
 
-    // Multi-pass: keep intermediates lossless (WAV) so only the final mp3 encode is lossy.
-    let temp_dir = tempfile::tempdir().with_context(|| "failed to create temp directory")?;
-    let mut current_input = args.input.clone();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx == total_passes - 1;
-        if is_last {
-            apply_bleep_pass_mp3(
-                &current_input,
-                &args.output,
-                chunk,
-                duration_ms,
-                args.beep_frequency_hz,
-                args.beep_volume,
-                args.duck_volume,
-                args.fade_ms,
-                &encoding,
-            )?;
-        } else {
-            let pass_output = temp_dir.path().join(format!("bleep_pass_{idx}.wav"));
-            apply_bleep_pass_wav(
-                &current_input,
-                &pass_output,
-                chunk,
-                duration_ms,
-                args.beep_frequency_hz,
-                args.beep_volume,
-                args.duck_volume,
-                args.fade_ms,
-            )?;
-            current_input = pass_output;
-        }
-    }
+    run_bleep_passes(
+        &args.input,
+        &args.output,
+        &chunks,
+        |input, output, chunk, is_last| {
+            if is_last {
+                apply_bleep_pass_mp3(
+                    input,
+                    output,
+                    chunk,
+                    duration_ms,
+                    args.beep_frequency_hz,
+                    args.beep_volume,
+                    args.duck_volume,
+                    args.fade_ms,
+                    &encoding,
+                )
+            } else {
+                apply_bleep_pass_intermediate(
+                    input,
+                    output,
+                    chunk,
+                    duration_ms,
+                    args.beep_frequency_hz,
+                    args.beep_volume,
+                    args.duck_volume,
+                    args.fade_ms,
+                )
+            }
+        },
+    )?;
     Ok(OkResponse { ok: true })
+}
+
+// Intermediates are lossless FLAC so only the final mp3 encode is lossy. They
+// live beside the output rather than in the system temp dir (often a small
+// RAM-backed tmpfs), and each is deleted once the next pass has consumed it,
+// so at most two exist at once.
+fn run_bleep_passes<F>(
+    input: &Path,
+    output: &Path,
+    chunks: &[&[(u64, u64)]],
+    mut apply_pass: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path, &[(u64, u64)], bool) -> Result<()>,
+{
+    let scratch_parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_dir = tempfile::Builder::new()
+        .prefix(".bleep-")
+        .tempdir_in(scratch_parent)
+        .with_context(|| "failed to create bleep scratch directory")?;
+    let mut current_input = input.to_path_buf();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx == chunks.len() - 1;
+        let pass_output = if is_last {
+            output.to_path_buf()
+        } else {
+            temp_dir.path().join(format!("bleep_pass_{idx}.flac"))
+        };
+        apply_pass(&current_input, &pass_output, chunk, is_last)?;
+        if current_input != input {
+            fs::remove_file(&current_input).with_context(|| {
+                format!(
+                    "failed to remove bleep intermediate {}",
+                    current_input.display()
+                )
+            })?;
+        }
+        current_input = pass_output;
+    }
+    Ok(())
 }
 
 // Build the bleep filter graph using:
@@ -5514,7 +5556,7 @@ fn apply_bleep_pass_mp3(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_bleep_pass_wav(
+fn apply_bleep_pass_intermediate(
     input: &Path,
     output: &Path,
     windows: &[(u64, u64)],
@@ -5544,9 +5586,11 @@ fn apply_bleep_pass_wav(
         .arg("-map")
         .arg("[out]")
         .arg("-codec:a")
-        .arg("pcm_s16le")
+        .arg("flac")
+        .arg("-compression_level")
+        .arg("0")
         .arg(output);
-    run_command(command, "ffmpeg filter (wav intermediate)")
+    run_command(command, "ffmpeg filter (flac intermediate)")
 }
 
 fn split_audio(args: AudioSplitArgs) -> Result<SplitResponse> {
@@ -7735,6 +7779,46 @@ fn write_json<T: Serialize>(output: &mut impl Write, value: &T) -> Result<()> {
 mod tests {
     use super::*;
     use rusqlite::params;
+
+    #[test]
+    fn bleep_passes_keep_scratch_beside_output_and_drop_consumed_intermediates() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.mp3");
+        fs::write(&input, b"src").unwrap();
+        let output = dir.path().join("out.mp3");
+        let windows = [(0u64, 1u64)];
+        let chunks: Vec<&[(u64, u64)]> = vec![&windows, &windows, &windows];
+        let mut seen: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+
+        run_bleep_passes(&input, &output, &chunks, |pass_in, pass_out, _, is_last| {
+            assert!(pass_in.exists(), "pass input must still exist");
+            if is_last {
+                assert_eq!(pass_out, output.as_path());
+            } else {
+                assert_eq!(pass_out.parent().unwrap().parent().unwrap(), dir.path());
+                assert_eq!(pass_out.extension().unwrap(), "flac");
+            }
+            let live = fs::read_dir(pass_out.parent().unwrap()).unwrap().count();
+            seen.push((pass_in.to_path_buf(), pass_out.to_path_buf(), live));
+            fs::write(pass_out, b"pass").unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0, input);
+        assert_eq!(seen[1].0, seen[0].1);
+        assert_eq!(seen[2].0, seen[1].1);
+        // Before pass 2 writes, the pass-0 intermediate is already gone.
+        assert_eq!(seen[1].2, 1);
+        assert!(input.exists());
+        assert!(output.exists());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 2, "scratch dir left behind: {leftovers:?}");
+    }
 
     #[test]
     fn chunk_extension_matches_stream_copy_container() {
