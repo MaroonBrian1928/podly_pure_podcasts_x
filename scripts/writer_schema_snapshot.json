@@ -1,5 +1,5 @@
 {
-  "revision": "e034b58ee2bd",
+  "revision": "abd0c65c51a8",
   "tables": {
     "app_settings": {
       "id": {
@@ -306,6 +306,27 @@
       },
       "chapter_full_block_text": {
         "type": "BOOLEAN",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "self_promo_action": {
+        "type": "TEXT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "cross_promo_action": {
+        "type": "TEXT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "ad_detection_hint": {
+        "type": "TEXT",
         "nullable": true,
         "primary_key": false,
         "python_default": false,
@@ -684,6 +705,20 @@
         "primary_key": false,
         "python_default": true,
         "server_default": false
+      },
+      "self_promo_action": {
+        "type": "TEXT",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": true
+      },
+      "cross_promo_action": {
+        "type": "TEXT",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": true
       },
       "llm_service_tier": {
         "type": "TEXT",

@@ -110,6 +110,20 @@ Set `INA_ENABLED=true` and point `INA_BASE_URL` at a service that exposes
 `POST /segment`, such as [InaFastAPI](https://github.com/MaroonBrian1928/InaFastAPI).
 If the service is down, processing still finishes without the INA cues.
 
+## Ad categories
+
+The ad-detection LLM labels each ad it finds as a sponsor read, a promo for
+another show (including the hosts' other shows), or the show's own promotion
+(Patreon and membership plugs, merch, tour dates, end credits). Sponsor reads are always cut.
+The Ad detection section of the Config page sets whether the other two are cut;
+by default promos for other shows are cut and a show's own promotion is kept.
+Each feed's settings can override both.
+
+A feed's settings also take a short note about the show, up to 500 characters,
+that is added to its ad-detection prompt. The prompt also lists sponsors found
+in the feed's last 20 processed episodes and the ad-related lines of the
+episode's show notes (sponsor sections, promo codes and links).
+
 ## Profanity bleeping
 
 Turn on profanity bleeping per feed in the feed's settings. The Output section

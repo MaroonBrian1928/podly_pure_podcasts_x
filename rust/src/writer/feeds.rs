@@ -578,6 +578,9 @@ fn insert_feed(transaction: &Transaction<'_>, data: &Map<String, Value>) -> Resu
                 | "chapter_filter_strings"
                 | "enable_llm_chapter_fallback_tagging"
                 | "chapter_full_block_text"
+                | "self_promo_action"
+                | "cross_promo_action"
+                | "ad_detection_hint"
                 | "auto_whitelist_new_episodes_override"
                 | "enable_profanity_bleeping"
                 | "confirm_whisperx_endpoint"
@@ -833,6 +836,9 @@ fn update_feed_column(
             | "chapter_filter_strings"
             | "enable_llm_chapter_fallback_tagging"
             | "chapter_full_block_text"
+            | "self_promo_action"
+            | "cross_promo_action"
+            | "ad_detection_hint"
             | "auto_whitelist_new_episodes_override"
             | "enable_profanity_bleeping"
             | "confirm_whisperx_endpoint"
@@ -1114,6 +1120,7 @@ mod tests {
                     description TEXT,author TEXT,rss_url TEXT NOT NULL UNIQUE,image_url TEXT,
                     ad_detection_strategy TEXT NOT NULL,chapter_filter_strings TEXT,
                     enable_llm_chapter_fallback_tagging BOOLEAN,chapter_full_block_text BOOLEAN,
+                    self_promo_action TEXT,cross_promo_action TEXT,ad_detection_hint TEXT,
                     auto_whitelist_new_episodes_override BOOLEAN,
                     enable_profanity_bleeping BOOLEAN NOT NULL,
                     confirm_whisperx_endpoint BOOLEAN NOT NULL,last_changed_at DATETIME NOT NULL

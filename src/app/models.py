@@ -103,6 +103,11 @@ class Feed(db.Model):  # type: ignore[name-defined, misc]
     # Per-feed override for the global LLMSettings.chapter_full_block_text
     # toggle; NULL means inherit the global setting.
     chapter_full_block_text = db.Column(db.Boolean, nullable=True)
+    # 'cut' or 'keep'; NULL inherits the global LLMSettings value.
+    self_promo_action = db.Column(db.Text, nullable=True)
+    cross_promo_action = db.Column(db.Text, nullable=True)
+    # Free-text notes about the show, added to the ad-detection prompt.
+    ad_detection_hint = db.Column(db.Text, nullable=True)
     auto_whitelist_new_episodes_override = db.Column(db.Boolean, nullable=True)
     enable_profanity_bleeping = db.Column(db.Boolean, nullable=False, default=False)
     confirm_whisperx_endpoint = db.Column(db.Boolean, nullable=False, default=False)
@@ -559,6 +564,18 @@ class LLMSettings(db.Model):  # type: ignore[name-defined, misc]
         db.Boolean,
         nullable=False,
         default=DEFAULTS.CHAPTER_FULL_BLOCK_TEXT,
+    )
+    self_promo_action = db.Column(
+        db.Text,
+        nullable=False,
+        default=DEFAULTS.SELF_PROMO_ACTION,
+        server_default=DEFAULTS.SELF_PROMO_ACTION,
+    )
+    cross_promo_action = db.Column(
+        db.Text,
+        nullable=False,
+        default=DEFAULTS.CROSS_PROMO_ACTION,
+        server_default=DEFAULTS.CROSS_PROMO_ACTION,
     )
     llm_service_tier = db.Column(
         db.Text,
