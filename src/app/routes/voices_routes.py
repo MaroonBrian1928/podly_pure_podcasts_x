@@ -33,6 +33,7 @@ from app.writer.client import writer_client
 from podcast_processor.audio_processor import AudioProcessor
 from podcast_processor.voiceprints import (
     UnknownClusterNode,
+    UnknownVoiceGroup,
     default_unknown_group_threshold,
     group_unknown_voiceprints,
     run_matching_all,
@@ -47,6 +48,13 @@ voices_bp = Blueprint("voices", __name__)
 
 _SQL_IN_CHUNK_SIZE = 500
 _CLIP_CANDIDATE_SQL_LIMIT = 25
+_APPEARANCE_STATUS_RANK = {"verified": 0, "auto": 1}
+
+# The catalogue and the review queue are separate requests that group the same
+# unknown voiceprints; keep the latest results keyed by what they depend on.
+_UNKNOWN_GROUP_CACHE_SIZE = 4
+_unknown_group_cache: dict[tuple[Any, ...], list[UnknownVoiceGroup]] = {}
+_unknown_group_cache_lock = threading.Lock()
 
 
 def _chunked_ints(values: set[int] | Sequence[int], size: int = _SQL_IN_CHUNK_SIZE):
@@ -154,6 +162,79 @@ def _unknown_cluster_nodes(
             )
         )
     return nodes
+
+
+def _group_unknown(
+    rows: Sequence[tuple[SpeakerVoiceprint, Post, Feed, SpeakerIdentity | None]],
+    threshold: float,
+) -> list[UnknownVoiceGroup]:
+    """Group unknown voiceprints, in the Rust sidecar when available."""
+    unknown = [
+        (int(vp.id), vp.created_at)
+        for vp, _post, _feed, _identity in rows
+        if vp.match_status in (None, "unknown")
+    ]
+    cache_key = (float(threshold), tuple(sorted(unknown, key=lambda item: item[0])))
+    with _unknown_group_cache_lock:
+        cached = _unknown_group_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    groups = _rust_group_unknown(threshold)
+    if groups is None:
+        groups = group_unknown_voiceprints(
+            _unknown_cluster_nodes(rows), threshold=threshold
+        )
+    with _unknown_group_cache_lock:
+        if len(_unknown_group_cache) >= _UNKNOWN_GROUP_CACHE_SIZE:
+            _unknown_group_cache.pop(next(iter(_unknown_group_cache)))
+        _unknown_group_cache[cache_key] = groups
+    return groups
+
+
+def _rust_group_unknown(threshold: float) -> list[UnknownVoiceGroup] | None:
+    from shared.rust_sidecar import try_group_unknown_voiceprints
+
+    database = db.engine.url.database
+    if not database or database == ":memory:":
+        return None
+    payload = try_group_unknown_voiceprints(db_path=Path(database), threshold=threshold)
+    if payload is None:
+        return None
+    return [
+        UnknownVoiceGroup(
+            group_number=int(item["group_number"]),
+            space=str(item["space"]),
+            voiceprint_ids=tuple(int(v) for v in item["voiceprint_ids"]),
+            post_ids=tuple(int(p) for p in item["post_ids"]),
+        )
+        for item in payload
+    ]
+
+
+def _appearance_voiceprint_ids(
+    rows: Sequence[tuple[SpeakerVoiceprint, Post, Feed, SpeakerIdentity | None]],
+) -> set[int]:
+    """One named voiceprint per post and speaker label.
+
+    A label can have rows from several embedding models; pick one with the
+    same precedence as the post stats resolver so each appearance counts once.
+    """
+    best: dict[tuple[int, str], tuple[tuple[int, int, float, int], int]] = {}
+    for vp, _post, _feed, identity in rows:
+        if identity is None or vp.match_status not in _APPEARANCE_STATUS_RANK:
+            continue
+        key = (int(vp.post_id), str(vp.speaker_label).strip())
+        score = vp.match_score
+        rank = (
+            _APPEARANCE_STATUS_RANK[vp.match_status],
+            1 if score is None else 0,
+            -float(score) if score is not None else 0.0,
+            -int(vp.id),
+        )
+        if key not in best or rank < best[key][0]:
+            best[key] = (rank, int(vp.id))
+    return {vp_id for _, vp_id in best.values()}
 
 
 def _load_voiceprint_rows() -> list[
@@ -370,7 +451,9 @@ def _clips_for_group_appearances(
         audio_available = bool(
             post.processed_audio_path and Path(post.processed_audio_path).is_file()
         )
-        audio_url = f"/api/posts/{quote(post.guid, safe='/')}/audio"
+        audio_url = (
+            f"/api/posts/{quote(post.guid, safe='/')}/audio?feed_id={int(feed.id)}"
+        )
         per_appearance.append(
             [
                 {
@@ -463,6 +546,7 @@ def api_list_voices() -> flask.Response:
     feed_stats: dict[int, dict[str, Any]] = {}
     review_count = 0
     unknown_vp_count = 0
+    appearance_ids = _appearance_voiceprint_ids(rows)
 
     for vp, post, feed, identity in rows:
         if vp.match_status == "review":
@@ -470,7 +554,7 @@ def api_list_voices() -> flask.Response:
         elif vp.match_status in (None, "unknown"):
             unknown_vp_count += 1
 
-        if identity is None or vp.match_status not in ("verified", "auto"):
+        if identity is None or int(vp.id) not in appearance_ids:
             continue
         if feed_id_filter is not None and int(feed.id) != feed_id_filter:
             continue
@@ -492,9 +576,7 @@ def api_list_voices() -> flask.Response:
         f_entry["voice_ids"].add(int(identity.id))
         f_entry["appearance_count"] += 1
 
-    unknown_groups = group_unknown_voiceprints(
-        _unknown_cluster_nodes(rows), threshold=default_unknown_group_threshold()
-    )
+    unknown_groups = _group_unknown(rows, default_unknown_group_threshold())
 
     identities_payload: list[dict[str, Any]] = []
     for identity in all_identities:
@@ -564,9 +646,7 @@ def api_voices_review_queue() -> flask.Response:
         for vp, post, feed, identity in rows
         if vp.match_status == "review"
     ]
-    unknown_groups = group_unknown_voiceprints(
-        _unknown_cluster_nodes(rows), threshold=threshold
-    )
+    unknown_groups = _group_unknown(rows, threshold)
 
     needed_post_ids: set[int] = {int(post.id) for _, post, _, _ in review_rows}
     for group in unknown_groups:

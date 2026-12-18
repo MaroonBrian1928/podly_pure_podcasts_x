@@ -46,6 +46,7 @@ struct VoicesCommand {
 #[derive(Subcommand)]
 enum VoicesSubcommand {
     Match(voiceprint_match::MatchArgs),
+    Group(voiceprint_match::GroupArgs),
 }
 
 #[derive(Args)]
@@ -821,6 +822,7 @@ fn run() -> Result<()> {
     match cli.command {
         Commands::Voices(voices) => match voices.command {
             VoicesSubcommand::Match(args) => print_json(&voiceprint_match::run(args)?),
+            VoicesSubcommand::Group(args) => print_json(&voiceprint_match::run_group(args)?),
         },
         Commands::Audio(audio) => match audio.command {
             AudioSubcommand::Probe(args) => print_json(&probe_audio_path(&args.input)?),

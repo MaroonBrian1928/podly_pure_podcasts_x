@@ -8,12 +8,15 @@ import math
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import func
+
 from app.extensions import db
 from app.models import (
     Post,
     SpeakerIdentity,
     SpeakerVoiceprint,
     SpeakerVoiceprintRejection,
+    TranscriptSegment,
 )
 
 _VALID_BACKFILL_STATUSES = frozenset({"verified", "auto", "review"})
@@ -247,10 +250,44 @@ def _upsert_single_backfill_item(item: Any, now: datetime) -> None:
         )
 
 
+def _backfill_guard_holds(guard: Any) -> bool:
+    """True when the post still has no voiceprints and the same transcript.
+
+    The in-app backfill reads the transcript, then waits for the server to be
+    idle and transcribes remotely; a reprocess in between replaces the
+    transcript (new segment ids) or writes fresh voiceprints.
+    """
+    if guard is None:
+        return True
+    if not isinstance(guard, dict):
+        raise ValueError("require_unchanged must be an object")
+    raw_post_id = guard.get("post_id")
+    if raw_post_id is None or isinstance(raw_post_id, bool):
+        raise ValueError("require_unchanged.post_id is required")
+    post_id = int(raw_post_id)
+    raw_min = guard.get("min_segment_id")
+    if raw_min is not None and isinstance(raw_min, bool):
+        raise ValueError("require_unchanged.min_segment_id must be an integer or null")
+    expected_min = int(raw_min) if raw_min is not None else None
+    if (
+        db.session.query(SpeakerVoiceprint.id).filter_by(post_id=post_id).first()
+        is not None
+    ):
+        return False
+    current_min = (
+        db.session.query(func.min(TranscriptSegment.id))
+        .filter(TranscriptSegment.post_id == post_id)
+        .scalar()
+    )
+    return (int(current_min) if current_min is not None else None) == expected_min
+
+
 def upsert_voiceprints_backfill_action(params: dict[str, Any]) -> dict[str, Any]:
     items = params.get("items")
     if not isinstance(items, list):
         raise ValueError("items must be a list")
+    if not _backfill_guard_holds(params.get("require_unchanged")):
+        return {"upserted": 0, "skipped": "changed"}
 
     now = _utc_now_naive()
     for item in items:
@@ -336,6 +373,14 @@ def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
 
         row = db.session.get(SpeakerVoiceprint, vp_id)
         if row is None or row.match_status == "verified":
+            continue
+        # Decisions are computed before this transaction; a rejection made
+        # meanwhile must win.
+        if (
+            identity_id is not None
+            and db.session.get(SpeakerVoiceprintRejection, (vp_id, identity_id))
+            is not None
+        ):
             continue
 
         row.identity_id = identity_id

@@ -684,6 +684,22 @@ export default function VoicesPage() {
     void queryClient.invalidateQueries({ queryKey: ['voices'] });
   }, [queryClient]);
 
+  // Backfill writes voiceprints in the background; reload the catalogue and
+  // queue whenever its progress moves, including runs that finish between polls.
+  const backfillProgressKey = backfillStatus
+    ? `${backfillStatus.running}:${backfillStatus.done}:${backfillStatus.failed}:${backfillStatus.total ?? ''}`
+    : null;
+  const lastBackfillProgressKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (backfillProgressKey === null) return;
+    const previous = lastBackfillProgressKey.current;
+    lastBackfillProgressKey.current = backfillProgressKey;
+    if (previous !== null && previous !== backfillProgressKey) {
+      void queryClient.invalidateQueries({ queryKey: ['voices', 'catalogue'] });
+      void queryClient.invalidateQueries({ queryKey: ['voices', 'review-queue'] });
+    }
+  }, [backfillProgressKey, queryClient]);
+
   const assignMutation = useMutation({
     mutationFn: voicesApi.assignIdentity,
     onSuccess: (res) => {

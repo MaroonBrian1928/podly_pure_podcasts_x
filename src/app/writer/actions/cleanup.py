@@ -154,16 +154,14 @@ def clear_post_processing_data_action(params: dict[str, Any]) -> dict[str, Any]:
         ).delete(synchronize_session=False)
 
     db.session.query(AudioSegment).filter_by(post_id=post.id).delete()
+    # Voiceprints of every source describe the deleted transcript's speaker
+    # labels, which a new transcription can reuse for different people.
     db.session.query(SpeakerVoiceprintRejection).filter(
         SpeakerVoiceprintRejection.voiceprint_id.in_(
-            db.session.query(SpeakerVoiceprint.id).filter_by(
-                post_id=post.id, source="server"
-            )
+            db.session.query(SpeakerVoiceprint.id).filter_by(post_id=post.id)
         )
     ).delete(synchronize_session=False)
-    db.session.query(SpeakerVoiceprint).filter_by(
-        post_id=post.id, source="server"
-    ).delete()
+    db.session.query(SpeakerVoiceprint).filter_by(post_id=post.id).delete()
 
     # Model calls
     db.session.query(ModelCall).filter_by(post_id=post.id).delete()

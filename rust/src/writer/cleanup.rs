@@ -193,15 +193,13 @@ fn clear_post_processing_data_inner(
     transaction
         .execute(
             "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN
-             (SELECT id FROM speaker_voiceprint WHERE post_id=?1 AND source='server')",
+             (SELECT id FROM speaker_voiceprint WHERE post_id=?1)",
             [post_id],
         )
         .map_err(database_error)?;
+    // Every source's voiceprints describe the deleted transcript's labels.
     transaction
-        .execute(
-            "DELETE FROM speaker_voiceprint WHERE post_id=?1 AND source='server'",
-            [post_id],
-        )
+        .execute("DELETE FROM speaker_voiceprint WHERE post_id=?1", [post_id])
         .map_err(database_error)?;
     transaction
         .execute("DELETE FROM model_call WHERE post_id=?1", [post_id])

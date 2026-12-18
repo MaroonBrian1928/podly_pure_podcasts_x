@@ -377,3 +377,83 @@ def test_api_backfill_requires_admin(tmp_path):
     client = app.test_client()
     assert client.post("/api/voices/backfill").status_code == 401
     assert client.get("/api/voices/backfill").status_code == 401
+
+
+def test_read_status_clears_running_left_by_a_killed_run(tmp_path):
+    app = SimpleNamespace(instance_path=str(tmp_path))
+    _, status_path = backfill._files(app)
+    status_path.write_text(json.dumps({"running": True, "done": 2, "current_post": 9}))
+
+    status = read_status(app)
+    assert status["running"] is False
+    assert status["current_post"] is None
+    assert status["done"] == 2
+
+    held = acquire_lock(app)
+    assert held is not None
+    try:
+        status_path.write_text(json.dumps({"running": True, "done": 3}))
+        assert read_status(app)["running"] is True
+    finally:
+        held.close()
+
+
+def test_backfill_post_skips_write_when_episode_changed(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    audio = tmp_path / "processed.mp3"
+    audio.write_bytes(b"x")
+
+    class FakeTranscriber:
+        def __init__(self, _logger, _config):
+            self.last_speaker_embeddings = None
+
+        def transcribe(self, path, progress_callback=None):
+            self.last_speaker_embeddings = SimpleNamespace(
+                model="pyannote/wespeaker-voxceleb-resnet34-LM",
+                embeddings={"SPEAKER_00": [3.0, 4.0], "SPEAKER_01": [0.0, 2.0]},
+            )
+            return [_remote(0, 18, "SPEAKER_01"), _remote(18.4, 36.4, "SPEAKER_00")]
+
+    writes: list = []
+
+    class Changed:
+        success = True
+        data = {"upserted": 0, "skipped": "changed"}
+
+    monkeypatch.setattr(backfill, "OpenAIWhisperTranscriber", FakeTranscriber)
+    monkeypatch.setattr(
+        backfill.writer_client,
+        "action",
+        lambda name, params, wait=True: writes.append(params) or Changed(),
+    )
+    matched: list[int] = []
+    monkeypatch.setattr(
+        backfill,
+        "run_matching_for_post",
+        lambda post_id, logger: matched.append(post_id),
+    )
+    monkeypatch.setattr(backfill, "_wait_for_idle", lambda: None)
+    monkeypatch.setattr(
+        backfill.runtime_config,
+        "whisper",
+        RemoteWhisperConfig(api_key="k", base_url="http://remote.invalid"),
+        raising=False,
+    )
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = _seed_post(
+            feed, 1, audio=audio, removed_ad_windows=[[18.2, 19.8]], duration=100
+        )
+        db.session.commit()
+        min_id = min(
+            s.id for s in TranscriptSegment.query.filter_by(post_id=post.id).all()
+        )
+        assert backfill.backfill_post(post.id) == "changed_during_backfill"
+    assert writes[0]["require_unchanged"] == {
+        "post_id": post.id,
+        "min_segment_id": min_id,
+    }
+    assert matched == []

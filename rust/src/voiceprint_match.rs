@@ -27,6 +27,22 @@ pub struct MatchArgs {
     same_post_duplicate_threshold: f64,
 }
 
+#[derive(Args)]
+pub struct GroupArgs {
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long, default_value_t = 0.80)]
+    threshold: f64,
+}
+
+#[derive(Serialize)]
+struct UnknownGroup {
+    group_number: i64,
+    space: String,
+    voiceprint_ids: Vec<i64>,
+    post_ids: Vec<i64>,
+}
+
 #[derive(Clone)]
 struct Voiceprint {
     id: i64,
@@ -260,31 +276,37 @@ pub fn run(args: MatchArgs) -> Result<Value> {
             .collect();
         let identities: HashSet<i64> = local.iter().filter_map(|d| d.identity_id).collect();
         for identity in identities {
-            let mut per_label: BTreeMap<&str, (bool, f64)> = BTreeMap::new();
+            // (verified, stored, score). Stored claims (verified, or an earlier
+            // auto match outside this update) are never demoted here, so they
+            // outrank new candidates regardless of score.
+            let mut per_label: BTreeMap<&str, (bool, bool, f64)> = BTreeMap::new();
             for (label, verified, score) in claims.get(&(post_id, identity)).into_iter().flatten() {
-                let claim = per_label.entry(label).or_insert((*verified, *score));
-                if *verified || (!claim.0 && *score > claim.1) {
-                    *claim = (*verified, *score);
+                let claim = per_label.entry(label).or_insert((*verified, true, *score));
+                if *verified || (!claim.0 && *score > claim.2) {
+                    *claim = (*verified, true, *score);
                 }
             }
             for (candidate, decision) in candidates.iter().zip(&local) {
                 if decision.identity_id == Some(identity) {
                     let score = decision.match_score.unwrap_or(0.0);
-                    let claim = per_label.entry(&candidate.label).or_insert((false, score));
-                    if !claim.0 && score > claim.1 {
-                        *claim = (false, score);
+                    let claim = per_label
+                        .entry(&candidate.label)
+                        .or_insert((false, false, score));
+                    if !claim.0 && score > claim.2 {
+                        claim.2 = score;
                     }
                 }
             }
             if per_label.len() <= 1 {
                 continue;
             }
-            let (winner, (verified, score)) = per_label
+            let (winner, (verified, _, score)) = per_label
                 .iter()
                 .min_by(|a, b| {
                     (!a.1 .0)
                         .cmp(&(!b.1 .0))
-                        .then(b.1 .1.total_cmp(&a.1 .1))
+                        .then((!a.1 .1).cmp(&(!b.1 .1)))
+                        .then(b.1 .2.total_cmp(&a.1 .2))
                         .then(a.0.cmp(b.0))
                 })
                 .unwrap();
@@ -319,4 +341,160 @@ pub fn run(args: MatchArgs) -> Result<Value> {
         counts[decision.match_status] = json!(counts[decision.match_status].as_u64().unwrap() + 1);
     }
     Ok(json!({"decisions": decisions, "counts": counts, "engine": "rust"}))
+}
+
+fn decode_embedding(dim: i64, raw: &[u8]) -> Vec<f64> {
+    if dim > 0 && raw.len() == (dim as usize) * 4 {
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes) as f64)
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Groups unknown voiceprints into connected components at cosine >= threshold,
+/// comparing only within the same (space, dim). Mirrors
+/// `voiceprints.group_unknown_voiceprints` over the rows the Voices routes load.
+pub fn run_group(args: GroupArgs) -> Result<Value> {
+    let conn = Connection::open_with_flags(&args.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open voiceprint database {}", args.db.display()))?;
+    let mut stmt = conn.prepare(
+        "SELECT sv.id, sv.post_id, sv.space, sv.dim, sv.embedding
+         FROM speaker_voiceprint sv
+         JOIN post ON post.id = sv.post_id
+         JOIN feed ON feed.id = post.feed_id
+         WHERE sv.match_status IS NULL OR sv.match_status = 'unknown'
+         ORDER BY sv.id",
+    )?;
+    let mut nodes: Vec<(i64, i64, String, usize, Vec<f64>)> = Vec::new();
+    for row in stmt.query_map([], |r| {
+        let dim = integer_like(r.get_ref(3)?).unwrap_or(0);
+        let raw: Vec<u8> = r.get(4)?;
+        Ok((
+            integer_like(r.get_ref(0)?).unwrap_or(0),
+            integer_like(r.get_ref(1)?).unwrap_or(0),
+            r.get::<_, String>(2)?,
+            dim.max(0) as usize,
+            decode_embedding(dim, &raw),
+        ))
+    })? {
+        let node = row?;
+        if !node.4.is_empty() {
+            nodes.push(node);
+        }
+    }
+    Ok(json!({"groups": group_nodes(&nodes, args.threshold), "engine": "rust"}))
+}
+
+fn group_nodes(nodes: &[(i64, i64, String, usize, Vec<f64>)], threshold: f64) -> Vec<UnknownGroup> {
+    fn find(parent: &mut [usize], mut idx: usize) -> usize {
+        while parent[idx] != idx {
+            parent[idx] = parent[parent[idx]];
+            idx = parent[idx];
+        }
+        idx
+    }
+    let mut parent: Vec<usize> = (0..nodes.len()).collect();
+    // Norms are summed in the same order as `cosine`, so scores match it exactly.
+    let norms: Vec<f64> = nodes
+        .iter()
+        .map(|node| {
+            node.4
+                .iter()
+                .map(|x| x * x)
+                .fold(0.0, |acc, v| acc + v)
+                .sqrt()
+        })
+        .collect();
+    let mut by_space: BTreeMap<(&str, usize), Vec<usize>> = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        by_space
+            .entry((node.2.as_str(), node.3))
+            .or_default()
+            .push(idx);
+    }
+    for indices in by_space.values() {
+        for (pos, &a) in indices.iter().enumerate() {
+            for &b in &indices[pos + 1..] {
+                let dot = nodes[a]
+                    .4
+                    .iter()
+                    .zip(&nodes[b].4)
+                    .fold(0.0, |acc, (x, y)| acc + x * y);
+                let denom = norms[a] * norms[b];
+                let score = if denom <= 0.0 || !denom.is_finite() {
+                    -1.0
+                } else {
+                    (dot / denom).clamp(-1.0, 1.0)
+                };
+                if score >= threshold {
+                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                    if ra != rb {
+                        parent[ra.max(rb)] = ra.min(rb);
+                    }
+                }
+            }
+        }
+    }
+    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for idx in 0..nodes.len() {
+        let root = find(&mut parent, idx);
+        components.entry(root).or_default().push(idx);
+    }
+    let mut groups: Vec<UnknownGroup> = components
+        .into_values()
+        .map(|members| {
+            let voiceprint_ids: Vec<i64> = members.iter().map(|&i| nodes[i].0).collect();
+            let post_ids: Vec<i64> = members
+                .iter()
+                .map(|&i| nodes[i].1)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            UnknownGroup {
+                group_number: voiceprint_ids[0],
+                space: nodes[members[0]].2.clone(),
+                voiceprint_ids,
+                post_ids,
+            }
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.post_ids
+            .len()
+            .cmp(&a.post_ids.len())
+            .then(b.voiceprint_ids.len().cmp(&a.voiceprint_ids.len()))
+            .then(a.group_number.cmp(&b.group_number))
+    });
+    groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_nodes_links_similar_voices_within_one_space() {
+        let nodes = vec![
+            (2, 2, "s".to_string(), 2, vec![0.99, 0.05]),
+            (3, 3, "other".to_string(), 2, vec![1.0, 0.0]),
+            (5, 1, "s".to_string(), 2, vec![1.0, 0.0]),
+            (7, 3, "s".to_string(), 2, vec![0.0, 1.0]),
+        ];
+        let summary: Vec<(i64, Vec<i64>, Vec<i64>)> = group_nodes(&nodes, 0.8)
+            .into_iter()
+            .map(|g| (g.group_number, g.voiceprint_ids, g.post_ids))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (2, vec![2, 5], vec![1, 2]),
+                (3, vec![3], vec![3]),
+                (7, vec![7], vec![3])
+            ]
+        );
+    }
 }

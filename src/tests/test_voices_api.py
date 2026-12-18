@@ -394,7 +394,7 @@ def test_voices_api_full_catalogue_review_and_actions_flow(tmp_path: Path) -> No
         assert clip["processed_start"] == 25.0
         assert clip["processed_end"] == 33.0
         assert clip["audio_available"] is True
-        assert clip["audio_url"] == "/api/posts/guid-alpha-1/audio"
+        assert clip["audio_url"] == f"/api/posts/guid-alpha-1/audio?feed_id={feed1.id}"
 
         # 3. POST /api/voices/assign on the unknown group -> creates "Guest Bob" and verifies both
         res_assign = client.post(
@@ -873,3 +873,64 @@ def test_direct_navigation_to_voices_spa_returns_200(tmp_path: Path) -> None:
         client = app_static.test_client()
         assert client.get("/voices").status_code == 200
         assert client.get("/voices/catalogue").status_code == 200
+
+
+def test_catalogue_counts_one_appearance_per_label_and_guid_lookup_uses_feed(
+    tmp_path: Path,
+) -> None:
+    from app.auth.feed_tokens import find_post_for_request
+
+    app = _make_voices_app(tmp_path, require_auth=False)
+    with app.app_context():
+        db.create_all()
+        feed1 = Feed(title="Show One", rss_url="https://example.com/one.xml")
+        feed2 = Feed(title="Show Two", rss_url="https://example.com/two.xml")
+        db.session.add_all([feed1, feed2])
+        db.session.flush()
+        # The same GUID in two feeds, as the (feed_id, guid) constraint allows.
+        post1 = Post(
+            feed_id=feed1.id,
+            guid="shared-guid",
+            download_url="https://example.com/1.mp3",
+            title="One",
+            whitelisted=True,
+        )
+        post2 = Post(
+            feed_id=feed2.id,
+            guid="shared-guid",
+            download_url="https://example.com/2.mp3",
+            title="Two",
+            whitelisted=True,
+        )
+        host = SpeakerIdentity(name="Host")
+        db.session.add_all([post1, post2, host])
+        db.session.flush()
+        for post, model in ((post1, "m1"), (post2, "m1"), (post2, "m2")):
+            blob, dim = pack_embedding((1.0, 0.0, 0.0, 0.0))
+            db.session.add(
+                SpeakerVoiceprint(
+                    post_id=post.id,
+                    speaker_label="SPEAKER_00",
+                    model=model,
+                    space=CANONICAL_WESPEAKER_SPACE,
+                    dim=dim,
+                    embedding=blob,
+                    source="server",
+                    identity_id=host.id,
+                    match_status="verified",
+                )
+            )
+        db.session.commit()
+
+        payload = app.test_client().get("/api/voices").get_json()
+        entry = next(i for i in payload["identities"] if i["name"] == "Host")
+        assert entry["appearance_count"] == 2
+
+        with app.test_request_context(f"/?feed_id={feed2.id}"):
+            g.feed_token = None
+            scoped = find_post_for_request("shared-guid")
+            assert scoped is not None and scoped.id == post2.id
+        with app.test_request_context("/"):
+            g.feed_token = None
+            unscoped = find_post_for_request("shared-guid")
+            assert unscoped is not None and unscoped.id == post1.id

@@ -279,3 +279,52 @@ def test_prepare_post_for_auto_retry_clears_cut_stats(app) -> None:
         assert post.removed_ad_windows is None
         assert post.original_duration_seconds is None
         assert post.cut_stats_source is None
+
+
+def test_full_cleanup_removes_voiceprints_of_every_source(app) -> None:
+    with app.app_context():
+        feed = Feed(title="F", rss_url="https://example.com/full-cleanup.xml")
+        db.session.add(feed)
+        db.session.commit()
+        post = Post(
+            guid="full-cleanup-voiceprints",
+            title="Episode",
+            download_url="https://example.com/ep.mp3",
+            feed_id=feed.id,
+        )
+        db.session.add(post)
+        db.session.commit()
+        identity = SpeakerIdentity(name="Host")
+        db.session.add(identity)
+        db.session.flush()
+        voiceprints = [
+            SpeakerVoiceprint(
+                post_id=post.id,
+                speaker_label="SPEAKER_00",
+                model=model,
+                space="test",
+                dim=1,
+                embedding=b"\x00\x00\x80?",
+                source=source,
+                match_status="verified",
+                identity_id=identity.id,
+            )
+            for model, source in (
+                ("server-model", "server"),
+                ("backfill-model", "backfill"),
+            )
+        ]
+        db.session.add_all(voiceprints)
+        db.session.flush()
+        db.session.add(
+            SpeakerVoiceprintRejection(
+                voiceprint_id=voiceprints[1].id, identity_id=identity.id
+            )
+        )
+        db.session.commit()
+
+        clear_post_processing_data_action({"post_id": post.id})
+        db.session.commit()
+
+        assert SpeakerVoiceprint.query.filter_by(post_id=post.id).count() == 0
+        assert SpeakerVoiceprintRejection.query.count() == 0

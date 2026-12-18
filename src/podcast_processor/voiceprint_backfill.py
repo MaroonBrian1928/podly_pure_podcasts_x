@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import exists
+from sqlalchemy import exists, func
 
 from app.extensions import db
 from app.models import Post, ProcessingJob, SpeakerVoiceprint, TranscriptSegment
@@ -129,9 +129,16 @@ def acquire_lock(app: Any) -> Any | None:
 def read_status(app: Any) -> dict[str, Any]:
     _, status_path = _files(app)
     try:
-        return json.loads(status_path.read_text())
+        status = json.loads(status_path.read_text())
     except OSError, ValueError:
         return {"running": False, "done": 0, "skipped": {}, "failed": 0}
+    # A run killed mid-way leaves running=true on disk but releases the lock.
+    if status.get("running"):
+        probe = acquire_lock(app)
+        if probe is not None:
+            probe.close()
+            status = {**status, "running": False, "current_post": None}
+    return status
 
 
 def _write_status(app: Any, status: dict[str, Any]) -> None:
@@ -230,6 +237,11 @@ def backfill_post(post_id: int) -> str:
     )
     if not segments:
         return "no_speakers"
+    min_segment_id = (
+        db.session.query(func.min(TranscriptSegment.id))
+        .filter(TranscriptSegment.post_id == post_id)
+        .scalar()
+    )
     audio_path, mapped, skip_reason = _prepare_audio(post, segments)
     if skip_reason:
         return skip_reason
@@ -264,10 +276,20 @@ def backfill_post(post_id: int) -> str:
             }
         )
     result = writer_client.action(
-        "upsert_voiceprints_backfill", {"items": items}, wait=True
+        "upsert_voiceprints_backfill",
+        {
+            "items": items,
+            "require_unchanged": {
+                "post_id": post_id,
+                "min_segment_id": min_segment_id,
+            },
+        },
+        wait=True,
     )
     if not result or not result.success:
         raise RuntimeError(getattr(result, "error", "voiceprint write failed"))
+    if (result.data or {}).get("skipped") == "changed":
+        return "changed_during_backfill"
     run_matching_for_post(post_id=post_id, logger=logger)
     return "done"
 

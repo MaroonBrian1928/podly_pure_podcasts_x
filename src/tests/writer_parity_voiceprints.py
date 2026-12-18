@@ -219,6 +219,15 @@ def _seed_preconditions(pair: WriterParityPair, case_id: str) -> None:
         )
 
 
+def _seed_update_matches_rejection(pair: WriterParityPair) -> None:
+    # Row 911 was rejected for identity 802; a match update to 802 must not apply.
+    _seed_both(
+        pair,
+        "INSERT INTO speaker_voiceprint_rejection(voiceprint_id, identity_id) VALUES (?, ?)",
+        (911, 802),
+    )
+
+
 def build_writer_voiceprints_case(
     case_id: str, pair: WriterParityPair
 ) -> tuple[dict[str, Any], WriteCommand]:
@@ -226,6 +235,8 @@ def build_writer_voiceprints_case(
         item for item in WRITER_DIFFERENTIAL_CASES if item["case_id"] == case_id
     )
     _seed_preconditions(pair, case_id)
+    if case_id == "voiceprints_update_matches":
+        _seed_update_matches_rejection(pair)
     post_id = pair.manifest.post_ids[1]
 
     if case_id == "voiceprints_replace_server_voiceprints":
@@ -294,6 +305,13 @@ def build_writer_voiceprints_case(
                     "id": 911,
                     "identity_id": 801,
                     "match_score": 0.91,
+                    "match_status": "auto",
+                },
+                {
+                    # Rejected pair (911, 802): skipped, so 911 stays on 801.
+                    "id": 911,
+                    "identity_id": 802,
+                    "match_score": 0.95,
                     "match_status": "auto",
                 },
                 {

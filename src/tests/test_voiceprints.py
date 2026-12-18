@@ -1333,3 +1333,157 @@ def test_post_stats_includes_speaker_identity_and_status(tmp_path: Path) -> None
                 == "auto"
             )
             assert "speaker_identity" not in rust_payload["transcript_segments"][1]
+
+
+def test_stored_auto_claim_is_not_overtaken_below_duplicate_threshold() -> None:
+    gallery = [
+        GalleryVector(1, 10, CANONICAL_WESPEAKER_SPACE, 4, (1.0, 0.0, 0.0, 0.0)),
+    ]
+    candidate = MatchCandidate(
+        20, 1, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.83)
+    )
+    decisions = match_post_voiceprints(
+        [candidate], gallery, existing_auto_in_post={10: [("SPEAKER_00", 0.81)]}
+    )
+    # The stored SPEAKER_00 match is never demoted by this update, so letting
+    # SPEAKER_01 win would leave two labels on one person below 0.85.
+    assert decisions[0].identity_id is None
+    assert decisions[0].match_status == "unknown"
+
+
+def test_writer_rejects_stale_backfill_and_rejected_match(tmp_path: Path) -> None:
+    from app.writer.actions.voiceprints import (
+        update_voiceprint_matches_action,
+        upsert_voiceprints_backfill_action,
+    )
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        (post,) = _seed_feed_and_posts(1)
+        db.session.add_all(
+            [
+                TranscriptSegment(
+                    post_id=post.id,
+                    sequence_num=i,
+                    start_time=i,
+                    end_time=i + 1,
+                    text="x",
+                )
+                for i in range(2)
+            ]
+        )
+        db.session.commit()
+        min_id = min(s.id for s in TranscriptSegment.query.all())
+        blob, dim = pack_embedding((1.0, 0.0))
+        import base64
+
+        item = {
+            "post_id": post.id,
+            "speaker_label": "SPEAKER_00",
+            "model": "m",
+            "space": "s",
+            "dim": dim,
+            "embedding_b64": base64.b64encode(blob).decode(),
+        }
+
+        def call(expected: int) -> dict[str, Any]:
+            return upsert_voiceprints_backfill_action(
+                {
+                    "items": [item],
+                    "require_unchanged": {
+                        "post_id": post.id,
+                        "min_segment_id": expected,
+                    },
+                }
+            )
+
+        assert call(min_id - 1) == {"upserted": 0, "skipped": "changed"}
+        assert call(min_id) == {"upserted": 1}
+        assert call(min_id) == {"upserted": 0, "skipped": "changed"}
+
+        vp = SpeakerVoiceprint.query.one()
+        identity = SpeakerIdentity(name="Rejected")
+        other = SpeakerIdentity(name="Other")
+        db.session.add_all([identity, other])
+        db.session.flush()
+        db.session.add(
+            SpeakerVoiceprintRejection(voiceprint_id=vp.id, identity_id=identity.id)
+        )
+        db.session.commit()
+
+        def update(identity_id: int) -> dict[str, Any]:
+            return update_voiceprint_matches_action(
+                {
+                    "updates": [
+                        {
+                            "id": vp.id,
+                            "identity_id": identity_id,
+                            "match_score": 0.9,
+                            "match_status": "auto",
+                        }
+                    ]
+                }
+            )
+
+        assert update(identity.id) == {"updated": 0}
+        assert update(other.id) == {"updated": 1}
+
+
+def test_rust_grouping_matches_python_on_same_database(tmp_path: Path) -> None:
+    from app.routes.voices_routes import _load_voiceprint_rows, _unknown_cluster_nodes
+    from podcast_processor.voiceprints import group_unknown_voiceprints
+    from shared.rust_sidecar import try_group_unknown_voiceprints
+
+    binary = _rust_tools_bin()
+    if binary is None:
+        pytest.skip("podly_tools binary not built; skipping Rust grouping parity check")
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        posts = _seed_feed_and_posts(3)
+        fixtures = [
+            (posts[0], "A", "s", (1.0, 0.0, 0.0), None),
+            (posts[1], "A", "s", (0.95, 0.31, 0.0), "unknown"),
+            (posts[2], "B", "s", (0.0, 1.0, 0.0), None),
+            (posts[2], "A", "other", (1.0, 0.0, 0.0), "unknown"),
+            (posts[1], "C", "s", (0.0, 0.0, 1.0), "review"),
+        ]
+        for post, label, space, vec, status in fixtures:
+            blob, dim = pack_embedding(vec)
+            db.session.add(
+                SpeakerVoiceprint(
+                    post_id=post.id,
+                    speaker_label=label,
+                    model=space,
+                    space=space,
+                    dim=dim,
+                    embedding=blob,
+                    source="server",
+                    match_status=status,
+                )
+            )
+        db.session.commit()
+        expected = [
+            (g.group_number, g.space, list(g.voiceprint_ids), list(g.post_ids))
+            for g in group_unknown_voiceprints(
+                _unknown_cluster_nodes(_load_voiceprint_rows()), threshold=0.8
+            )
+        ]
+        with patch.dict(
+            "os.environ",
+            {
+                "PODLY_RUST_TOOLS_BIN": str(binary),
+                "PODLY_RUST_VOICEPRINT_GROUP_ENABLED": "true",
+            },
+        ):
+            rust = try_group_unknown_voiceprints(
+                db_path=tmp_path / "voiceprints_test.db", threshold=0.8
+            )
+    assert rust is not None
+    assert [
+        (g["group_number"], g["space"], g["voiceprint_ids"], g["post_ids"])
+        for g in rust
+    ] == expected
+    assert len(expected) == 3

@@ -8,7 +8,7 @@ import math
 import os
 import struct
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -538,6 +538,34 @@ def match_single_voiceprint(
     )
 
 
+def _label_claims(
+    *,
+    verified_labels: Iterable[str],
+    stored_auto: Iterable[tuple[str, float]],
+    candidate_claims: Iterable[tuple[str, float]],
+) -> dict[str, tuple[bool, bool, float]]:
+    """Best claim per speaker label on one identity: (verified, stored, score).
+
+    Stored claims (verified, or an earlier auto match outside this update) are
+    never demoted by the caller, so they outrank new candidates regardless of
+    score.
+    """
+    claims: dict[str, tuple[bool, bool, float]] = {}
+    for label in verified_labels:
+        claims[label] = (True, True, 1.0)
+    for label, score in stored_auto:
+        prev = claims.get(label)
+        if prev is None or (not prev[0] and score > prev[2]):
+            claims[label] = (False, True, score)
+    for label, score in candidate_claims:
+        prev = claims.get(label)
+        if prev is None:
+            claims[label] = (False, False, score)
+        elif not prev[0] and score > prev[2]:
+            claims[label] = (False, prev[1], score)
+    return claims
+
+
 def match_post_voiceprints(
     candidates: Sequence[MatchCandidate],
     gallery: Sequence[GalleryVector],
@@ -575,32 +603,21 @@ def match_post_voiceprints(
             indices_by_identity[decision.identity_id].append(idx)
 
     for identity_id, cand_indices in indices_by_identity.items():
-        # Collect per-label best claim for this identity inside the post:
-        # label -> (is_verified, best_score)
-        claims_by_label: dict[str, tuple[bool, float]] = {}
-
-        for label in verified_map.get(identity_id, ()):
-            claims_by_label[label] = (True, 1.0)
-
-        for label, score in auto_map.get(identity_id, ()):
-            prev = claims_by_label.get(label)
-            if prev is None or (not prev[0] and score > prev[1]):
-                claims_by_label[label] = (False, score)
-
-        for idx in cand_indices:
-            label = candidates[idx].speaker_label
-            score = decisions[idx].match_score or 0.0
-            prev = claims_by_label.get(label)
-            if prev is None or (not prev[0] and score > prev[1]):
-                claims_by_label[label] = (False, score)
-
+        claims_by_label = _label_claims(
+            verified_labels=verified_map.get(identity_id, ()),
+            stored_auto=auto_map.get(identity_id, ()),
+            candidate_claims=[
+                (candidates[idx].speaker_label, decisions[idx].match_score or 0.0)
+                for idx in cand_indices
+            ],
+        )
         if len(claims_by_label) <= 1:
             continue
 
-        # Pick the winning label: verified first, then highest score, then label.
-        winner_label, (winner_verified, winner_score) = min(
+        # Winning label: verified, then stored, then highest score, then label.
+        winner_label, (winner_verified, _, winner_score) = min(
             claims_by_label.items(),
-            key=lambda item: (not item[1][0], -item[1][1], item[0]),
+            key=lambda item: (not item[1][0], not item[1][1], -item[1][2], item[0]),
         )
         winner_allows_dup = (
             winner_verified or winner_score >= cfg.same_post_duplicate_threshold

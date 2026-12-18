@@ -242,6 +242,52 @@ fn replace_server_voiceprints(
     Ok(json!({"post_id": post_id, "replaced": replaced}))
 }
 
+/// True when the post still has no voiceprints and the same transcript. Mirrors
+/// `_backfill_guard_holds` in the Python writer.
+fn backfill_guard_holds(
+    transaction: &Transaction<'_>,
+    guard: Option<&Value>,
+) -> Result<bool, RpcError> {
+    let guard = match guard {
+        None | Some(Value::Null) => return Ok(true),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(error(
+                "invalid_params",
+                "require_unchanged must be an object",
+            ))
+        }
+    };
+    let post_id = required_i64(guard, "post_id", "require_unchanged.post_id is required")?;
+    let expected_min = match guard.get("min_segment_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(parse_i64(value).ok_or_else(|| {
+            error(
+                "invalid_params",
+                "require_unchanged.min_segment_id must be an integer or null",
+            )
+        })?),
+    };
+    let has_voiceprints: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM speaker_voiceprint WHERE post_id=?1)",
+            [post_id],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if has_voiceprints {
+        return Ok(false);
+    }
+    let current_min: Option<i64> = transaction
+        .query_row(
+            "SELECT MIN(id) FROM transcript_segment WHERE post_id=?1",
+            [post_id],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    Ok(current_min == expected_min)
+}
+
 fn upsert_voiceprints_backfill(
     transaction: &Transaction<'_>,
     params: &Map<String, Value>,
@@ -250,6 +296,9 @@ fn upsert_voiceprints_backfill(
         .get("items")
         .and_then(Value::as_array)
         .ok_or_else(|| error("invalid_params", "items must be a list"))?;
+    if !backfill_guard_holds(transaction, params.get("require_unchanged"))? {
+        return Ok(json!({"upserted": 0, "skipped": "changed"}));
+    }
 
     let now = utc_now_naive();
     let mut upserted: i64 = 0;
@@ -464,11 +513,16 @@ fn update_voiceprint_matches(
             _ => return Err(error("invalid_params", "invalid match_status")),
         };
 
+        // Decisions are computed before this transaction; a rejection made
+        // meanwhile must win.
         let changed = transaction
             .execute(
                 "UPDATE speaker_voiceprint
                  SET identity_id=?1, match_score=?2, match_status=?3
-                 WHERE id=?4 AND COALESCE(match_status, '') != 'verified'",
+                 WHERE id=?4 AND COALESCE(match_status, '') != 'verified'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM speaker_voiceprint_rejection
+                     WHERE voiceprint_id=?4 AND identity_id=?1)",
                 rusqlite::params![identity_id, match_score, match_status, vp_id],
             )
             .map_err(database_error)?;
@@ -812,5 +866,44 @@ mod tests {
         .unwrap();
         assert_eq!(updated["updated"], 0);
         tx.commit().unwrap();
+    }
+
+    #[test]
+    fn backfill_guard_and_rejections_are_checked_in_the_transaction() {
+        let mut conn = test_db();
+        conn.execute_batch(
+            "CREATE TABLE transcript_segment(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL);
+             INSERT INTO transcript_segment(id, post_id) VALUES (40, 1), (41, 1);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let bytes: Vec<u8> = [1.0_f32, 0.0_f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let item = json!({"post_id": 1, "speaker_label": "SPEAKER_00", "model": "m",
+                          "space": "s", "dim": 2, "embedding_b64": STANDARD.encode(&bytes)});
+        let call = |min: i64| {
+            json!({"items": [item.clone()],
+                   "require_unchanged": {"post_id": 1, "min_segment_id": min}})
+        };
+
+        let replaced = upsert_voiceprints_backfill(&tx, call(39).as_object().unwrap()).unwrap();
+        assert_eq!(replaced["skipped"], "changed");
+        let written = upsert_voiceprints_backfill(&tx, call(40).as_object().unwrap()).unwrap();
+        assert_eq!(written["upserted"], 1);
+        let again = upsert_voiceprints_backfill(&tx, call(40).as_object().unwrap()).unwrap();
+        assert_eq!(again["skipped"], "changed");
+
+        tx.execute("INSERT INTO speaker_voiceprint_rejection VALUES (1, 7)", [])
+            .unwrap();
+        let update = |identity: i64| {
+            json!({"updates": [{"id": 1, "identity_id": identity,
+                                "match_score": 0.9, "match_status": "auto"}]})
+        };
+        let rejected = update_voiceprint_matches(&tx, update(7).as_object().unwrap()).unwrap();
+        assert_eq!(rejected["updated"], 0);
+        let accepted = update_voiceprint_matches(&tx, update(8).as_object().unwrap()).unwrap();
+        assert_eq!(accepted["updated"], 1);
     }
 }
