@@ -1,7 +1,7 @@
 """add speaker voiceprints and identities
 
 Revision ID: fcb5c5e25ed0
-Revises: e034b58ee2bd
+Revises: abd0c65c51a8
 Create Date: 2026-12-07 05:03:44.899810
 
 """
@@ -11,7 +11,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "fcb5c5e25ed0"
-down_revision = "e034b58ee2bd"
+down_revision = "abd0c65c51a8"
 branch_labels = None
 depends_on = None
 

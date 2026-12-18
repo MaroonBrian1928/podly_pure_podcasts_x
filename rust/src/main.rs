@@ -3254,6 +3254,7 @@ fn merge_cutter_ad_segments(
     ad_segments: &[(f64, f64)],
     min_length: f64,
     min_separation: f64,
+    kept_windows: &[(f64, f64)],
 ) -> Vec<(i64, i64)> {
     if ad_segments.is_empty() {
         return Vec::new();
@@ -3320,9 +3321,90 @@ fn merge_cutter_ad_segments(
         }
     }
 
-    segs.into_iter()
+    let merged_ms: Vec<(i64, i64)> = segs
+        .into_iter()
         .map(|(s, e)| ((s * 1000.0) as i64, (e * 1000.0) as i64))
-        .collect()
+        .collect();
+    subtract_kept_windows(&merged_ms, kept_windows)
+}
+
+/// Identification label for a promo the classifier found but settings keep.
+const KEPT_PROMO_LABEL: &str = "kept_promo";
+/// Cut fragments shorter than this, left after subtracting kept promos, are dropped.
+const MIN_CUT_PIECE_MS: i64 = 1000;
+
+fn merge_time_windows(windows: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut sorted: Vec<(f64, f64)> = windows.iter().copied().filter(|w| w.1 > w.0).collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in sorted {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Removes kept-promo time (seconds) from final cut windows (milliseconds).
+/// Merging, end extension and music bridging widen windows without marking
+/// the lines they cover, so kept promos are protected after every widening
+/// step. Mirrors `subtract_kept_windows` in `shared/ad_categories.py`.
+fn subtract_kept_windows(
+    cut_windows_ms: &[(i64, i64)],
+    kept_windows: &[(f64, f64)],
+) -> Vec<(i64, i64)> {
+    let kept_ms: Vec<(i64, i64)> = merge_time_windows(kept_windows)
+        .into_iter()
+        .map(|(s, e)| ((s * 1000.0) as i64, (e * 1000.0) as i64))
+        .collect();
+    if kept_ms.is_empty() {
+        return cut_windows_ms.to_vec();
+    }
+    let mut result = Vec::new();
+    for &(start, end) in cut_windows_ms {
+        let mut pieces = vec![(start, end)];
+        for &(kept_start, kept_end) in &kept_ms {
+            let mut next = Vec::new();
+            for (piece_start, piece_end) in pieces {
+                if kept_end <= piece_start || kept_start >= piece_end {
+                    next.push((piece_start, piece_end));
+                    continue;
+                }
+                if kept_start > piece_start {
+                    next.push((piece_start, kept_start));
+                }
+                if kept_end < piece_end {
+                    next.push((kept_end, piece_end));
+                }
+            }
+            pieces = next;
+        }
+        result.extend(pieces.into_iter().filter(|p| p.1 - p.0 >= MIN_CUT_PIECE_MS));
+    }
+    result
+}
+
+/// Mirrors `AudioProcessor.get_kept_promo_windows`: kept-promo lines from
+/// successful calls, minus any line that also has a cut-strength ad mark.
+fn stats_kept_promo_windows(
+    identifications: &[StatsIdentificationRow],
+    min_confidence: f64,
+) -> Vec<(f64, f64)> {
+    let ad_segment_ids: HashSet<i64> = identifications
+        .iter()
+        .filter(|ident| ident.model_call_status == "success")
+        .filter(|ident| ident.label == "ad" && ident.confidence.unwrap_or(0.0) >= min_confidence)
+        .map(|ident| ident.transcript_segment_id)
+        .collect();
+    let kept: Vec<(f64, f64)> = identifications
+        .iter()
+        .filter(|ident| ident.model_call_status == "success")
+        .filter(|ident| ident.label == KEPT_PROMO_LABEL)
+        .filter(|ident| !ad_segment_ids.contains(&ident.transcript_segment_id))
+        .map(|ident| (ident.segment_start_time, ident.segment_end_time))
+        .collect();
+    merge_time_windows(&kept)
 }
 
 fn render_stats(args: StatsRenderArgs) -> Result<Value> {
@@ -3437,6 +3519,7 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
                     &ad_blocks,
                     args.min_ad_segment_length_seconds,
                     args.min_ad_segment_separation_seconds,
+                    &stats_kept_promo_windows(&identifications, args.min_confidence),
                 );
                 ad_blocks = merged_ms
                     .into_iter()
@@ -5395,39 +5478,81 @@ fn bleep_audio(args: AudioBleepArgs) -> Result<OkResponse> {
         return Ok(OkResponse { ok: true });
     }
 
-    // Multi-pass: keep intermediates lossless (WAV) so only the final mp3 encode is lossy.
-    let temp_dir = tempfile::tempdir().with_context(|| "failed to create temp directory")?;
-    let mut current_input = args.input.clone();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx == total_passes - 1;
-        if is_last {
-            apply_bleep_pass_mp3(
-                &current_input,
-                &args.output,
-                chunk,
-                duration_ms,
-                args.beep_frequency_hz,
-                args.beep_volume,
-                args.duck_volume,
-                args.fade_ms,
-                &encoding,
-            )?;
-        } else {
-            let pass_output = temp_dir.path().join(format!("bleep_pass_{idx}.wav"));
-            apply_bleep_pass_wav(
-                &current_input,
-                &pass_output,
-                chunk,
-                duration_ms,
-                args.beep_frequency_hz,
-                args.beep_volume,
-                args.duck_volume,
-                args.fade_ms,
-            )?;
-            current_input = pass_output;
-        }
-    }
+    run_bleep_passes(
+        &args.input,
+        &args.output,
+        &chunks,
+        |input, output, chunk, is_last| {
+            if is_last {
+                apply_bleep_pass_mp3(
+                    input,
+                    output,
+                    chunk,
+                    duration_ms,
+                    args.beep_frequency_hz,
+                    args.beep_volume,
+                    args.duck_volume,
+                    args.fade_ms,
+                    &encoding,
+                )
+            } else {
+                apply_bleep_pass_intermediate(
+                    input,
+                    output,
+                    chunk,
+                    duration_ms,
+                    args.beep_frequency_hz,
+                    args.beep_volume,
+                    args.duck_volume,
+                    args.fade_ms,
+                )
+            }
+        },
+    )?;
     Ok(OkResponse { ok: true })
+}
+
+// Intermediates are lossless FLAC so only the final mp3 encode is lossy. They
+// live beside the output rather than in the system temp dir (often a small
+// RAM-backed tmpfs), and each is deleted once the next pass has consumed it,
+// so at most two exist at once.
+fn run_bleep_passes<F>(
+    input: &Path,
+    output: &Path,
+    chunks: &[&[(u64, u64)]],
+    mut apply_pass: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path, &[(u64, u64)], bool) -> Result<()>,
+{
+    let scratch_parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_dir = tempfile::Builder::new()
+        .prefix(".bleep-")
+        .tempdir_in(scratch_parent)
+        .with_context(|| "failed to create bleep scratch directory")?;
+    let mut current_input = input.to_path_buf();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx == chunks.len() - 1;
+        let pass_output = if is_last {
+            output.to_path_buf()
+        } else {
+            temp_dir.path().join(format!("bleep_pass_{idx}.flac"))
+        };
+        apply_pass(&current_input, &pass_output, chunk, is_last)?;
+        if current_input != input {
+            fs::remove_file(&current_input).with_context(|| {
+                format!(
+                    "failed to remove bleep intermediate {}",
+                    current_input.display()
+                )
+            })?;
+        }
+        current_input = pass_output;
+    }
+    Ok(())
 }
 
 // Build the bleep filter graph using:
@@ -5561,7 +5686,7 @@ fn apply_bleep_pass_mp3(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_bleep_pass_wav(
+fn apply_bleep_pass_intermediate(
     input: &Path,
     output: &Path,
     windows: &[(u64, u64)],
@@ -5591,9 +5716,11 @@ fn apply_bleep_pass_wav(
         .arg("-map")
         .arg("[out]")
         .arg("-codec:a")
-        .arg("pcm_s16le")
+        .arg("flac")
+        .arg("-compression_level")
+        .arg("0")
         .arg(output);
-    run_command(command, "ffmpeg filter (wav intermediate)")
+    run_command(command, "ffmpeg filter (flac intermediate)")
 }
 
 fn split_audio(args: AudioSplitArgs) -> Result<SplitResponse> {
@@ -7782,6 +7909,46 @@ fn write_json<T: Serialize>(output: &mut impl Write, value: &T) -> Result<()> {
 mod tests {
     use super::*;
     use rusqlite::params;
+
+    #[test]
+    fn bleep_passes_keep_scratch_beside_output_and_drop_consumed_intermediates() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.mp3");
+        fs::write(&input, b"src").unwrap();
+        let output = dir.path().join("out.mp3");
+        let windows = [(0u64, 1u64)];
+        let chunks: Vec<&[(u64, u64)]> = vec![&windows, &windows, &windows];
+        let mut seen: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+
+        run_bleep_passes(&input, &output, &chunks, |pass_in, pass_out, _, is_last| {
+            assert!(pass_in.exists(), "pass input must still exist");
+            if is_last {
+                assert_eq!(pass_out, output.as_path());
+            } else {
+                assert_eq!(pass_out.parent().unwrap().parent().unwrap(), dir.path());
+                assert_eq!(pass_out.extension().unwrap(), "flac");
+            }
+            let live = fs::read_dir(pass_out.parent().unwrap()).unwrap().count();
+            seen.push((pass_in.to_path_buf(), pass_out.to_path_buf(), live));
+            fs::write(pass_out, b"pass").unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0, input);
+        assert_eq!(seen[1].0, seen[0].1);
+        assert_eq!(seen[2].0, seen[1].1);
+        // Before pass 2 writes, the pass-0 intermediate is already gone.
+        assert_eq!(seen[1].2, 1);
+        assert!(input.exists());
+        assert!(output.exists());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 2, "scratch dir left behind: {leftovers:?}");
+    }
 
     #[test]
     fn chunk_extension_matches_stream_copy_container() {
@@ -10389,28 +10556,107 @@ mod tests {
             &[(100.0, 200.0), (11_020.5, 11_120.5)],
             10.0,
             60.0,
+            &[],
         );
         assert_eq!(merged, vec![(100_000, 200_000), (11_020_500, 11_176_100)]);
     }
 
     #[test]
-    fn cutter_merge_does_not_duplicate_merged_tail() {
+    fn cutter_merge_keeps_promo_between_close_ads() {
+        // 30 s kept plug between two sponsor reads under 60 s apart.
+        let merged = merge_cutter_ad_segments(
+            1_000_000,
+            &[(100.0, 130.0), (160.0, 190.0)],
+            14.0,
+            60.0,
+            &[(130.0, 160.0)],
+        );
+        assert_eq!(merged, vec![(100_000, 130_000), (160_000, 190_000)]);
+    }
+
+    #[test]
+    fn cutter_merge_keeps_promo_in_end_extension() {
+        // Credits kept after the last ad, which ends under 60 s before the end.
         let merged =
-            merge_cutter_ad_segments(1_000_000, &[(900.0, 930.0), (950.0, 980.0)], 10.0, 60.0);
+            merge_cutter_ad_segments(1_000_000, &[(900.0, 960.0)], 14.0, 60.0, &[(965.0, 995.0)]);
+        assert_eq!(merged, vec![(900_000, 965_000), (995_000, 1_000_000)]);
+    }
+
+    #[test]
+    fn subtract_kept_windows_drops_slivers() {
+        assert_eq!(
+            subtract_kept_windows(&[(100_000, 130_500)], &[(130.0, 160.0)]),
+            vec![(100_000, 130_000)]
+        );
+        assert_eq!(
+            subtract_kept_windows(&[(100_000, 200_000)], &[(99.5, 199.5)]),
+            Vec::<(i64, i64)>::new()
+        );
+    }
+
+    #[test]
+    fn stats_kept_promo_windows_ignore_lines_also_marked_as_ads() {
+        let row = |segment: i64, label: &str, confidence: f64, start: f64, end: f64| {
+            StatsIdentificationRow {
+                id: segment,
+                transcript_segment_id: segment,
+                label: label.to_string(),
+                confidence: Some(confidence),
+                model_call_id: 1,
+                model_call_status: "success".to_string(),
+                segment_sequence_num: segment,
+                segment_start_time: start,
+                segment_end_time: end,
+                segment_text: String::new(),
+            }
+        };
+        let identifications = vec![
+            row(1, KEPT_PROMO_LABEL, 0.9, 10.0, 16.0),
+            row(2, KEPT_PROMO_LABEL, 0.9, 16.0, 22.0),
+            row(3, KEPT_PROMO_LABEL, 0.9, 30.0, 36.0),
+            row(3, "ad", 0.9, 30.0, 36.0),
+            row(4, KEPT_PROMO_LABEL, 0.9, 40.0, 46.0),
+            row(4, "ad", 0.5, 40.0, 46.0),
+        ];
+        assert_eq!(
+            stats_kept_promo_windows(&identifications, 0.74),
+            vec![(10.0, 22.0), (40.0, 46.0)]
+        );
+    }
+
+    #[test]
+    fn cutter_merge_does_not_duplicate_merged_tail() {
+        let merged = merge_cutter_ad_segments(
+            1_000_000,
+            &[(900.0, 930.0), (950.0, 980.0)],
+            10.0,
+            60.0,
+            &[],
+        );
         assert_eq!(merged, vec![(900_000, 1_000_000)]);
     }
 
     #[test]
     fn cutter_merge_joins_close_ads() {
-        let merged =
-            merge_cutter_ad_segments(1_000_000, &[(170.0, 230.0), (100.0, 160.0)], 10.0, 60.0);
+        let merged = merge_cutter_ad_segments(
+            1_000_000,
+            &[(170.0, 230.0), (100.0, 160.0)],
+            10.0,
+            60.0,
+            &[],
+        );
         assert_eq!(merged, vec![(100_000, 230_000)]);
     }
 
     #[test]
     fn cutter_merge_filters_short_ads() {
-        let merged =
-            merge_cutter_ad_segments(1_000_000, &[(100.0, 103.0), (500.0, 560.0)], 10.0, 60.0);
+        let merged = merge_cutter_ad_segments(
+            1_000_000,
+            &[(100.0, 103.0), (500.0, 560.0)],
+            10.0,
+            60.0,
+            &[],
+        );
         assert_eq!(merged, vec![(500_000, 560_000)]);
     }
 
@@ -10418,14 +10664,19 @@ mod tests {
     fn cutter_merge_restores_short_near_end_segment() {
         // The 5s final ad is filtered as short, then restored because it sits
         // within the separation of the end, and extended to the end.
-        let merged =
-            merge_cutter_ad_segments(1_000_000, &[(100.0, 200.0), (950.0, 955.0)], 10.0, 60.0);
+        let merged = merge_cutter_ad_segments(
+            1_000_000,
+            &[(100.0, 200.0), (950.0, 955.0)],
+            10.0,
+            60.0,
+            &[],
+        );
         assert_eq!(merged, vec![(100_000, 200_000), (950_000, 1_000_000)]);
     }
 
     #[test]
     fn cutter_merge_empty_input_is_empty() {
-        assert!(merge_cutter_ad_segments(1_000_000, &[], 10.0, 60.0).is_empty());
+        assert!(merge_cutter_ad_segments(1_000_000, &[], 10.0, 60.0, &[]).is_empty());
     }
 
     #[test]

@@ -7,6 +7,11 @@ from app.models import AudioSegment, Identification, ModelCall, Post, Transcript
 from app.writer.client import writer_client
 from podcast_processor.ad_merger import AdMerger
 from podcast_processor.audio import clip_segments_with_fade, get_audio_duration_ms
+from shared.ad_categories import (
+    KEPT_PROMO_LABEL,
+    merge_time_windows,
+    subtract_kept_windows,
+)
 from shared.audio_segment_utils import (
     bridge_ad_windows_with_audio,
     expand_episode_edge_ad_windows_with_audio,
@@ -177,6 +182,46 @@ class AudioProcessor:
             )
         ad_segments_times.sort(key=lambda x: x[0])
         return ad_segments_times
+
+    def get_kept_promo_windows(self, post: Post) -> list[tuple[float, float]]:
+        """Time spans of promos the classifier found but settings keep.
+
+        A line that also carries a cut-strength ad mark (from an overlapping
+        chunk) is an ad, not a kept promo.
+        """
+        rows = (
+            self.db_session.query(
+                Identification.label,
+                Identification.confidence,
+                TranscriptSegment.id,
+                TranscriptSegment.start_time,
+                TranscriptSegment.end_time,
+            )
+            .join(
+                TranscriptSegment,
+                Identification.transcript_segment_id == TranscriptSegment.id,
+            )
+            .join(ModelCall, Identification.model_call_id == ModelCall.id)
+            .filter(
+                TranscriptSegment.post_id == post.id,
+                Identification.label.in_(("ad", KEPT_PROMO_LABEL)),
+                ModelCall.status == "success",
+            )
+            .all()
+        )
+        min_confidence = float(self.config.output.min_confidence)
+        ad_segment_ids = {
+            row[2]
+            for row in rows
+            if row[0] == "ad" and (row[1] or 0.0) >= min_confidence
+        }
+        return merge_time_windows(
+            [
+                (float(row[3]), float(row[4]))
+                for row in rows
+                if row[0] == KEPT_PROMO_LABEL and row[2] not in ad_segment_ids
+            ]
+        )
 
     def _try_rust_get_ad_segments(self, post: Post) -> list[tuple[float, float]] | None:
         from shared.processing_paths import get_instance_dir
@@ -427,6 +472,7 @@ class AudioProcessor:
         ad_segments: list[tuple[float, float]],
         min_ad_segment_length_seconds: float,
         min_ad_segment_separation_seconds: float,
+        kept_windows: list[tuple[float, float]] | None = None,
     ) -> list[tuple[int, int]]:
         """
         Merges nearby ad segments and filters out segments that are too short.
@@ -436,6 +482,7 @@ class AudioProcessor:
             ad_segments: List of ad segments as (start, end) tuples in seconds
             min_ad_segment_length_seconds: Minimum length of an ad segment to retain
             min_ad_segment_separation_seconds: Minimum separation between segments before merging
+            kept_windows: Kept-promo spans (seconds) removed from the result
 
         Returns:
             List of merged ad segments as (start, end) tuples in milliseconds
@@ -475,7 +522,11 @@ class AudioProcessor:
         )
 
         self.logger.info(f"Joined ad segments into: {ad_segments}")
-        return [(int(start * 1000), int(end * 1000)) for start, end in ad_segments]
+        merged_ms = [(int(start * 1000), int(end * 1000)) for start, end in ad_segments]
+        if kept_windows:
+            merged_ms = subtract_kept_windows(merged_ms, kept_windows)
+            self.logger.info(f"Cut windows after keeping promos: {merged_ms}")
+        return merged_ms
 
     def _get_last_segment_if_near_end(
         self,
@@ -618,6 +669,7 @@ class AudioProcessor:
             min_ad_segment_separation_seconds=float(
                 self.config.output.min_ad_segement_separation_seconds
             ),
+            kept_windows=self.get_kept_promo_windows(post),
         )
 
         clip_segments_with_fade(

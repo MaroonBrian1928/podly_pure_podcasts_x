@@ -867,6 +867,7 @@ def _rebuild_cut_windows(
             runtime_config,
             ad_blocks,
             original_duration_seconds,
+            audio_processor.get_kept_promo_windows(post),
         )
         ad_time_seconds = sum(end - start for start, end in ad_blocks if end > start)
         original_duration_seconds = _resolve_original_duration_seconds(

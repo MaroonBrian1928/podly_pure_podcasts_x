@@ -25,6 +25,12 @@ from app.writer.batching import (
     iter_writer_batches,
 )
 from app.writer.client import writer_client
+from podcast_processor.ad_prompt_context import (
+    SPONSOR_HISTORY_EPISODES,
+    AdLine,
+    build_prompt_context,
+    sponsor_names_from_ad_lines,
+)
 from podcast_processor.boundary_refiner import BoundaryRefiner
 from podcast_processor.cue_detector import CueDetector
 from podcast_processor.llm_concurrency_limiter import (
@@ -40,6 +46,7 @@ from podcast_processor.llm_model_call_utils import (
     extract_litellm_usage,
 )
 from podcast_processor.model_output import (
+    AdSegmentPrediction,
     AdSegmentPredictionList,
     clean_and_parse_model_output,
     has_complete_root_object,
@@ -63,6 +70,7 @@ from podcast_processor.token_rate_limiter import (
 )
 from podcast_processor.transcribe import Segment, load_word_timestamps_by_sequence
 from podcast_processor.word_boundary_refiner import WordBoundaryRefiner
+from shared.ad_categories import KEPT_PROMO_LABEL, resolve_promo_action
 from shared.config import Config, TestWhisperConfig
 from shared.llm_utils import (
     model_uses_max_completion_tokens,
@@ -185,6 +193,8 @@ class AdClassifier:
         # That call's marks can be deleted later in the run when its stored
         # answer turns out stale, so these are re-checked after the chunk loop.
         self._deferred_marks: list[DeferredAdMark] = []
+        self._prompt_context: dict[str, str] = {}
+        self._prompt_context_post_id: int | None = None
 
         # Initialize cue detector for neighbor expansion
         self.cue_detector = CueDetector()
@@ -545,11 +555,7 @@ class AdClassifier:
                 f"Classification response is not a valid prediction list: {exc}"
             ) from exc
         for pred in predictions.ad_segments:
-            adjusted = self._adjust_confidence(
-                base_confidence=pred.confidence,
-                content_type=predictions.content_type,
-            )
-            if adjusted < self.config.output.min_confidence:
+            if pred.confidence < self.config.output.min_confidence:
                 continue
             if (
                 self._find_matching_segment(
@@ -1028,8 +1034,7 @@ class AdClassifier:
         )
 
         return user_prompt_template.render(
-            podcast_title=post.title,
-            podcast_topic=post.description if post.description else "",
+            **self._prompt_context_for(post),
             speaker_context=build_speaker_context_for_prompt(all_prompt_segments),
             transcript=transcript_excerpt_for_prompt(
                 segments=temp_pydantic_segments_for_prompt,
@@ -1243,20 +1248,48 @@ class AdClassifier:
         to_insert: list[dict[str, Any]] = []
         matched_segments: list[TranscriptSegment] = []
         processed_segment_ids: set[int] = set()
-        content_type = prediction_list.content_type
+        feed = self._feed_for_post_id(model_call.post_id)
 
+        confident = []
         for pred in prediction_list.ad_segments:
-            adjusted_confidence = self._adjust_confidence(
-                base_confidence=pred.confidence,
-                content_type=content_type,
-            )
-
-            if adjusted_confidence < self.config.output.min_confidence:
+            if pred.confidence < self.config.output.min_confidence:
                 self.logger.info(
                     f"Ad prediction offset {pred.segment_offset:.2f} for post {model_call.post_id} ignored due to low confidence: {pred.confidence:.2f} (min: {self.config.output.min_confidence})"
                 )
                 continue
+            confident.append(pred)
 
+        # Kept promos are recorded first so the pre-roll look-back below can
+        # see them regardless of the order the model listed its answers.
+        kept_segment_ids: set[int] = set()
+        cut_preds = []
+        for pred in confident:
+            if self._promo_action(pred, feed) != "keep":
+                cut_preds.append(pred)
+                continue
+            self.logger.info(
+                "Ad prediction offset %.2f for post %s kept: %s is set to keep.",
+                pred.segment_offset,
+                model_call.post_id,
+                pred.category,
+            )
+            kept_segment = self._find_matching_segment(
+                segment_offset=pred.segment_offset,
+                current_chunk_db_segments=current_chunk_db_segments,
+            )
+            if kept_segment is None or kept_segment.id in kept_segment_ids:
+                continue
+            kept_segment_ids.add(kept_segment.id)
+            to_insert.append(
+                {
+                    "transcript_segment_id": kept_segment.id,
+                    "model_call_id": model_call.id,
+                    "label": KEPT_PROMO_LABEL,
+                    "confidence": pred.confidence,
+                }
+            )
+
+        for pred in cut_preds:
             matched_segment = self._find_matching_segment(
                 segment_offset=pred.segment_offset,
                 current_chunk_db_segments=current_chunk_db_segments,
@@ -1280,7 +1313,7 @@ class AdClassifier:
                         segment=matched_segment,
                         chunk_segments=current_chunk_db_segments,
                         model_call=model_call,
-                        confidence=adjusted_confidence,
+                        confidence=pred.confidence,
                     )
                 )
                 self.logger.debug(
@@ -1295,7 +1328,7 @@ class AdClassifier:
                     "transcript_segment_id": matched_segment.id,
                     "model_call_id": model_call.id,
                     "label": "ad",
-                    "confidence": adjusted_confidence,
+                    "confidence": pred.confidence,
                 }
             )
 
@@ -1305,8 +1338,9 @@ class AdClassifier:
                 model_call=model_call,
                 processed_segment_ids=processed_segment_ids,
                 matched_segments=matched_segments,
-                base_confidence=adjusted_confidence,
+                base_confidence=pred.confidence,
                 to_insert=to_insert,
+                kept_segment_ids=kept_segment_ids,
             )
 
         if not to_insert:
@@ -1315,18 +1349,82 @@ class AdClassifier:
         inserted = self._insert_identifications_batched(to_insert)
         return inserted, matched_segments
 
-    def _adjust_confidence(
-        self, *, base_confidence: float, content_type: str | None
-    ) -> float:
-        """Demote confidence for self-promo/educational contexts."""
-        if not content_type:
-            return base_confidence
+    def _feed_for_post_id(self, post_id: int) -> Any:
+        post = self.db_session.get(Post, post_id)
+        return post.feed if post is not None else None
 
-        if content_type in {"educational/self_promo", "technical_discussion"}:
-            return max(0.0, base_confidence - 0.25)
-        if content_type == "transition":
-            return max(0.0, base_confidence - 0.1)
-        return base_confidence
+    def _promo_action(self, pred: AdSegmentPrediction, feed: Any) -> str:
+        """Per-feed override wins when set; otherwise the global setting."""
+        if pred.category == "self_promo":
+            override = getattr(feed, "self_promo_action", None)
+            default = self.config.self_promo_action
+        else:
+            override = getattr(feed, "cross_promo_action", None)
+            default = self.config.cross_promo_action
+        return resolve_promo_action(
+            pred.category, feed_override=override, global_default=default
+        )
+
+    def _prompt_context_for(self, post: Post) -> dict[str, str]:
+        if self._prompt_context_post_id != post.id:
+            self._prompt_context = self._build_prompt_context(post)
+            self._prompt_context_post_id = post.id
+        return self._prompt_context
+
+    def _build_prompt_context(self, post: Post) -> dict[str, str]:
+        feed = getattr(post, "feed", None)
+        return build_prompt_context(
+            feed_title=getattr(feed, "title", None),
+            feed_description=getattr(feed, "description", None),
+            episode_title=post.title,
+            episode_description=post.description,
+            known_sponsors=self._recent_feed_sponsors(post, feed),
+            feed_hint=getattr(feed, "ad_detection_hint", None),
+        )
+
+    def _recent_feed_sponsors(self, post: Post, feed: Any) -> list[str]:
+        """Sponsors in the ad segments of the feed's latest processed episodes."""
+        if feed is None or getattr(feed, "id", None) is None:
+            return []
+        try:
+            recent = self.db_session.query(Post.id).filter(
+                Post.feed_id == feed.id,
+                Post.id != post.id,
+                Post.processed_audio_path.isnot(None),
+            )
+            if post.release_date is not None:
+                recent = recent.filter(Post.release_date < post.release_date)
+            post_ids = [
+                row[0]
+                for row in recent.order_by(Post.release_date.desc())
+                .limit(SPONSOR_HISTORY_EPISODES)
+                .all()
+            ]
+            if not post_ids:
+                return []
+            rows = (
+                self.db_session.query(TranscriptSegment.post_id, TranscriptSegment.text)
+                .join(
+                    Identification,
+                    Identification.transcript_segment_id == TranscriptSegment.id,
+                )
+                .filter(
+                    Identification.label == "ad",
+                    TranscriptSegment.post_id.in_(post_ids),
+                )
+                .all()
+            )
+        except Exception:
+            self.logger.warning(
+                "Failed to load recent sponsors for post %s", post.id, exc_info=True
+            )
+            return []
+        return sponsor_names_from_ad_lines(
+            [AdLine(post_id=pid, feed_id=feed.id, text=text) for pid, text in rows],
+            feed_title=feed.title,
+            feed_author=feed.author,
+            feed_rss_url=feed.rss_url,
+        )
 
     def _maybe_add_preroll_context(
         self,
@@ -1338,16 +1436,20 @@ class AdClassifier:
         matched_segments: list[TranscriptSegment],
         base_confidence: float,
         to_insert: list[dict[str, Any]],
+        kept_segment_ids: set[int] | None = None,
     ) -> int:
         """If an ad is detected within the first 45s, include up to 3 preceding intro segments."""
         if matched_segment.start_time > 45.0:
             return 0
+        kept = (kept_segment_ids or set()) | self._kept_promo_segment_ids(
+            matched_segment.post_id
+        )
 
         created = 0
         matched_index = current_chunk_db_segments.index(matched_segment)
         start_index = max(0, matched_index - 3)
         for seg in current_chunk_db_segments[start_index:matched_index]:
-            if seg.id in processed_segment_ids:
+            if seg.id in processed_segment_ids or seg.id in kept:
                 continue
             if self._segment_has_ad_identification(seg.id):
                 continue
@@ -1433,6 +1535,25 @@ class AdClassifier:
                 len(to_insert),
             )
             self._insert_identifications_batched(to_insert)
+
+    def _kept_promo_segment_ids(self, post_id: int) -> set[int]:
+        """Lines of the post marked as promos that settings keep.
+
+        A line an overlapping chunk marked as an ad stays an ad.
+        """
+        rows = (
+            self.db_session.query(
+                Identification.transcript_segment_id, Identification.label
+            )
+            .join(TranscriptSegment)
+            .filter(
+                TranscriptSegment.post_id == post_id,
+                Identification.label.in_(("ad", KEPT_PROMO_LABEL)),
+            )
+            .all()
+        )
+        kept = {int(row[0]) for row in rows if row[1] == KEPT_PROMO_LABEL}
+        return kept - {int(row[0]) for row in rows if row[1] == "ad"}
 
     def _segment_has_ad_identification(self, transcript_segment_id: int) -> bool:
         """Check if a transcript segment already has an ad identification.
@@ -1954,6 +2075,7 @@ class AdClassifier:
 
         # Query 2: Bulk fetch existing identifications
         existing = self._get_existing_ids_bulk(post_id, model_call.id)
+        kept_segment_ids = self._kept_promo_segment_ids(post_id)
 
         # PHASE 2: In-memory processing (0 queries)
 
@@ -1967,7 +2089,7 @@ class AdClassifier:
 
                 neighbor_seq = base_seq + offset
                 seg = segments_by_seq.get(neighbor_seq)
-                if not seg:
+                if not seg or seg.id in kept_segment_ids:
                     continue
 
                 # Check if already exists (O(1) lookup)
@@ -2177,6 +2299,8 @@ class AdClassifier:
             for seq in range(candidate.first_seq, candidate.last_seq + 1)
             if seq in seg_by_seq
         ]
+        kept_segment_ids = self._kept_promo_segment_ids(post.id)
+        window_segs = [s for s in window_segs if s.id not in kept_segment_ids]
         if not window_segs:
             return []
 
@@ -2389,13 +2513,17 @@ class AdClassifier:
             if getattr(i, "id", None) is not None
         ]
 
+        kept_segment_ids = self._kept_promo_segment_ids(post.id)
         new_identifications: list[dict[str, Any]] = []
         for seg in transcript_segments:
+            if seg.id in kept_segment_ids:
+                continue
             seg_start = float(seg.start_time or 0.0)
             seg_end = float(seg.end_time or seg_start)
             # Keep segments that overlap the refined window. This preserves the
-            # containing segment when refined boundaries fall mid-segment.
-            if seg_start <= float(refinement.refined_end) and seg_end >= float(
+            # containing segment when refined boundaries fall mid-segment; a
+            # line that only touches an edge is outside it.
+            if seg_start < float(refinement.refined_end) and seg_end > float(
                 refinement.refined_start
             ):
                 new_identifications.append(
