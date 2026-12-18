@@ -242,8 +242,61 @@ fn replace_server_voiceprints(
     Ok(json!({"post_id": post_id, "replaced": replaced}))
 }
 
-/// True when the post still has no voiceprints and the same transcript. Mirrors
-/// `_backfill_guard_holds` in the Python writer.
+/// Whole milliseconds, rounded half up; mirrors `time_ms` in the Python writer.
+fn time_ms(seconds: f64) -> i64 {
+    (seconds * 1000.0 + 0.5).floor() as i64
+}
+
+type LabeledLine = (i64, i64, String, i64, i64);
+
+fn labeled_segments_now(
+    transaction: &Transaction<'_>,
+    post_id: i64,
+) -> Result<Vec<LabeledLine>, RpcError> {
+    let number = |value: rusqlite::types::ValueRef<'_>| match value {
+        rusqlite::types::ValueRef::Integer(v) => v as f64,
+        rusqlite::types::ValueRef::Real(v) => v,
+        _ => 0.0,
+    };
+    let mut stmt = transaction
+        .prepare(
+            "SELECT id, sequence_num, speaker_label, start_time, end_time
+             FROM transcript_segment WHERE post_id=?1 AND speaker_label IS NOT NULL",
+        )
+        .map_err(database_error)?;
+    let mut lines = stmt
+        .query_map([post_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                number(row.get_ref(1)?) as i64,
+                row.get::<_, String>(2)?,
+                time_ms(number(row.get_ref(3)?)),
+                time_ms(number(row.get_ref(4)?)),
+            ))
+        })
+        .map_err(database_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(database_error)?;
+    lines.sort();
+    Ok(lines)
+}
+
+fn parse_labeled_line(value: &Value) -> Option<LabeledLine> {
+    let items = value.as_array()?;
+    if items.len() != 5 {
+        return None;
+    }
+    Some((
+        items[0].as_i64()?,
+        items[1].as_i64()?,
+        items[2].as_str()?.to_owned(),
+        items[3].as_i64()?,
+        items[4].as_i64()?,
+    ))
+}
+
+/// True when the post still has no voiceprints and the same labelled lines.
+/// Mirrors `_backfill_guard_holds` in the Python writer.
 fn backfill_guard_holds(
     transaction: &Transaction<'_>,
     guard: Option<&Value>,
@@ -259,15 +312,19 @@ fn backfill_guard_holds(
         }
     };
     let post_id = required_i64(guard, "post_id", "require_unchanged.post_id is required")?;
-    let expected_min = match guard.get("min_segment_id") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(parse_i64(value).ok_or_else(|| {
-            error(
-                "invalid_params",
-                "require_unchanged.min_segment_id must be an integer or null",
-            )
-        })?),
+    let invalid = || {
+        error(
+            "invalid_params",
+            "require_unchanged.segments must be a list",
+        )
     };
+    let expected: Vec<LabeledLine> = guard
+        .get("segments")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|item| parse_labeled_line(item).ok_or_else(invalid))
+        .collect::<Result<_, _>>()?;
     let has_voiceprints: bool = transaction
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM speaker_voiceprint WHERE post_id=?1)",
@@ -278,14 +335,7 @@ fn backfill_guard_holds(
     if has_voiceprints {
         return Ok(false);
     }
-    let current_min: Option<i64> = transaction
-        .query_row(
-            "SELECT MIN(id) FROM transcript_segment WHERE post_id=?1",
-            [post_id],
-            |row| row.get(0),
-        )
-        .map_err(database_error)?;
-    Ok(current_min == expected_min)
+    Ok(labeled_segments_now(transaction, post_id)? == expected)
 }
 
 fn upsert_voiceprints_backfill(
@@ -872,8 +922,10 @@ mod tests {
     fn backfill_guard_and_rejections_are_checked_in_the_transaction() {
         let mut conn = test_db();
         conn.execute_batch(
-            "CREATE TABLE transcript_segment(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL);
-             INSERT INTO transcript_segment(id, post_id) VALUES (40, 1), (41, 1);",
+            "CREATE TABLE transcript_segment(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL,
+                 sequence_num INTEGER, speaker_label TEXT, start_time REAL, end_time REAL);
+             INSERT INTO transcript_segment VALUES (40, 1, 0, 'SPEAKER_00', 0.0, 1.25),
+                                                   (41, 1, 1, NULL, 1.5, 2.0);",
         )
         .unwrap();
         let tx = conn.transaction().unwrap();
@@ -883,16 +935,17 @@ mod tests {
             .collect();
         let item = json!({"post_id": 1, "speaker_label": "SPEAKER_00", "model": "m",
                           "space": "s", "dim": 2, "embedding_b64": STANDARD.encode(&bytes)});
-        let call = |min: i64| {
+        let call = |end_ms: i64| {
             json!({"items": [item.clone()],
-                   "require_unchanged": {"post_id": 1, "min_segment_id": min}})
+                   "require_unchanged": {"post_id": 1,
+                                         "segments": [[40, 0, "SPEAKER_00", 0, end_ms]]}})
         };
 
-        let replaced = upsert_voiceprints_backfill(&tx, call(39).as_object().unwrap()).unwrap();
+        let replaced = upsert_voiceprints_backfill(&tx, call(1300).as_object().unwrap()).unwrap();
         assert_eq!(replaced["skipped"], "changed");
-        let written = upsert_voiceprints_backfill(&tx, call(40).as_object().unwrap()).unwrap();
+        let written = upsert_voiceprints_backfill(&tx, call(1250).as_object().unwrap()).unwrap();
         assert_eq!(written["upserted"], 1);
-        let again = upsert_voiceprints_backfill(&tx, call(40).as_object().unwrap()).unwrap();
+        let again = upsert_voiceprints_backfill(&tx, call(1250).as_object().unwrap()).unwrap();
         assert_eq!(again["skipped"], "changed");
 
         tx.execute("INSERT INTO speaker_voiceprint_rejection VALUES (1, 7)", [])

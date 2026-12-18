@@ -934,3 +934,57 @@ def test_catalogue_counts_one_appearance_per_label_and_guid_lookup_uses_feed(
             g.feed_token = None
             unscoped = find_post_for_request("shared-guid")
             assert unscoped is not None and unscoped.id == post1.id
+
+
+def test_grouping_ignores_rust_groups_from_a_different_snapshot(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.routes import voices_routes
+    from podcast_processor.voiceprints import UnknownVoiceGroup
+
+    app = _make_voices_app(tmp_path, require_auth=False)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="Show", rss_url="https://example.com/snapshot.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = Post(
+            feed_id=feed.id,
+            guid="snapshot-guid",
+            download_url="https://example.com/s.mp3",
+            title="Ep",
+            whitelisted=True,
+        )
+        db.session.add(post)
+        db.session.flush()
+        blob, dim = pack_embedding((1.0, 0.0, 0.0, 0.0))
+        vp = SpeakerVoiceprint(
+            post_id=post.id,
+            speaker_label="SPEAKER_00",
+            model="m",
+            space=CANONICAL_WESPEAKER_SPACE,
+            dim=dim,
+            embedding=blob,
+            source="server",
+            match_status="unknown",
+        )
+        db.session.add(vp)
+        db.session.commit()
+        voices_routes._unknown_group_cache.clear()
+        # The sidecar saw a voiceprint (999) inserted after the route loaded rows.
+        monkeypatch.setattr(
+            voices_routes,
+            "_rust_group_unknown",
+            lambda threshold: [
+                UnknownVoiceGroup(
+                    group_number=int(vp.id),
+                    space=CANONICAL_WESPEAKER_SPACE,
+                    voiceprint_ids=(int(vp.id), 999),
+                    post_ids=(int(post.id),),
+                )
+            ],
+        )
+        groups = voices_routes._group_unknown(
+            voices_routes._load_voiceprint_rows(), 0.8
+        )
+        assert [g.voiceprint_ids for g in groups] == [(int(vp.id),)]

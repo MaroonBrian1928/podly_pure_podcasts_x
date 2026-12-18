@@ -180,11 +180,17 @@ def _group_unknown(
     if cached is not None:
         return cached
 
+    nodes = _unknown_cluster_nodes(rows)
     groups = _rust_group_unknown(threshold)
-    if groups is None:
-        groups = group_unknown_voiceprints(
-            _unknown_cluster_nodes(rows), threshold=threshold
-        )
+    # The sidecar reads the database separately; if a backfill changed the
+    # unknown set since `rows` were loaded, its groups could hold voiceprints
+    # this response never shows, so group the loaded rows instead.
+    loaded_ids = {node.voiceprint_id for node in nodes}
+    if (
+        groups is None
+        or {vp_id for group in groups for vp_id in group.voiceprint_ids} != loaded_ids
+    ):
+        groups = group_unknown_voiceprints(nodes, threshold=threshold)
     with _unknown_group_cache_lock:
         if len(_unknown_group_cache) >= _UNKNOWN_GROUP_CACHE_SIZE:
             _unknown_group_cache.pop(next(iter(_unknown_group_cache)))

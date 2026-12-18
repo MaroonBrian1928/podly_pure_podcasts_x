@@ -14,12 +14,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import exists, func
+from sqlalchemy import exists
 
 from app.extensions import db
 from app.models import Post, ProcessingJob, SpeakerVoiceprint, TranscriptSegment
 from app.routes.post_stats_utils import merge_time_windows
 from app.runtime_config import config as runtime_config
+from app.writer.actions.voiceprints import time_ms
 from app.writer.client import writer_client
 from podcast_processor.transcribe import OpenAIWhisperTranscriber
 from podcast_processor.voiceprints import (
@@ -219,6 +220,24 @@ def _prepare_audio(
     return audio_path, mapped, None
 
 
+def labeled_transcript_fingerprint(segments: Sequence[Any]) -> list[list[Any]]:
+    """The speaker-labelled lines backfill maps from, as writers compare them.
+
+    Segment ids alone can repeat after a reprocess (SQLite reuses the highest
+    deleted rowids), so times and labels are included too.
+    """
+    return sorted(
+        [
+            int(seg.id),
+            int(seg.sequence_num),
+            str(seg.speaker_label),
+            time_ms(seg.start_time),
+            time_ms(seg.end_time),
+        ]
+        for seg in segments
+    )
+
+
 def backfill_post(post_id: int) -> str:
     post = db.session.get(Post, post_id)
     if (
@@ -237,11 +256,7 @@ def backfill_post(post_id: int) -> str:
     )
     if not segments:
         return "no_speakers"
-    min_segment_id = (
-        db.session.query(func.min(TranscriptSegment.id))
-        .filter(TranscriptSegment.post_id == post_id)
-        .scalar()
-    )
+    transcript_fingerprint = labeled_transcript_fingerprint(segments)
     audio_path, mapped, skip_reason = _prepare_audio(post, segments)
     if skip_reason:
         return skip_reason
@@ -281,7 +296,7 @@ def backfill_post(post_id: int) -> str:
             "items": items,
             "require_unchanged": {
                 "post_id": post_id,
-                "min_segment_id": min_segment_id,
+                "segments": transcript_fingerprint,
             },
         },
         wait=True,

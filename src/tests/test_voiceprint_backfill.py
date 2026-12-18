@@ -448,12 +448,12 @@ def test_backfill_post_skips_write_when_episode_changed(tmp_path, monkeypatch):
             feed, 1, audio=audio, removed_ad_windows=[[18.2, 19.8]], duration=100
         )
         db.session.commit()
-        min_id = min(
-            s.id for s in TranscriptSegment.query.filter_by(post_id=post.id).all()
+        expected = backfill.labeled_transcript_fingerprint(
+            TranscriptSegment.query.filter_by(post_id=post.id).all()
         )
         assert backfill.backfill_post(post.id) == "changed_during_backfill"
     assert writes[0]["require_unchanged"] == {
         "post_id": post.id,
-        "min_segment_id": min_id,
+        "segments": expected,
     }
     assert matched == []

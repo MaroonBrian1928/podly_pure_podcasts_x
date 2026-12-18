@@ -8,8 +8,6 @@ import math
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func
-
 from app.extensions import db
 from app.models import (
     Post,
@@ -250,12 +248,37 @@ def _upsert_single_backfill_item(item: Any, now: datetime) -> None:
         )
 
 
+def time_ms(seconds: Any) -> int:
+    """Whole milliseconds, rounded half up; the Rust writer rounds identically."""
+    return math.floor(float(seconds) * 1000.0 + 0.5)
+
+
+def _labeled_segments_now(post_id: int) -> list[list[Any]]:
+    rows = (
+        db.session.query(
+            TranscriptSegment.id,
+            TranscriptSegment.sequence_num,
+            TranscriptSegment.speaker_label,
+            TranscriptSegment.start_time,
+            TranscriptSegment.end_time,
+        )
+        .filter(
+            TranscriptSegment.post_id == post_id,
+            TranscriptSegment.speaker_label.isnot(None),
+        )
+        .all()
+    )
+    return sorted(
+        [int(r[0]), int(r[1]), str(r[2]), time_ms(r[3]), time_ms(r[4])] for r in rows
+    )
+
+
 def _backfill_guard_holds(guard: Any) -> bool:
-    """True when the post still has no voiceprints and the same transcript.
+    """True when the post still has no voiceprints and the same labelled lines.
 
     The in-app backfill reads the transcript, then waits for the server to be
     idle and transcribes remotely; a reprocess in between replaces the
-    transcript (new segment ids) or writes fresh voiceprints.
+    transcript or writes fresh voiceprints.
     """
     if guard is None:
         return True
@@ -265,21 +288,15 @@ def _backfill_guard_holds(guard: Any) -> bool:
     if raw_post_id is None or isinstance(raw_post_id, bool):
         raise ValueError("require_unchanged.post_id is required")
     post_id = int(raw_post_id)
-    raw_min = guard.get("min_segment_id")
-    if raw_min is not None and isinstance(raw_min, bool):
-        raise ValueError("require_unchanged.min_segment_id must be an integer or null")
-    expected_min = int(raw_min) if raw_min is not None else None
+    expected = guard.get("segments")
+    if not isinstance(expected, list):
+        raise ValueError("require_unchanged.segments must be a list")
     if (
         db.session.query(SpeakerVoiceprint.id).filter_by(post_id=post_id).first()
         is not None
     ):
         return False
-    current_min = (
-        db.session.query(func.min(TranscriptSegment.id))
-        .filter(TranscriptSegment.post_id == post_id)
-        .scalar()
-    )
-    return (int(current_min) if current_min is not None else None) == expected_min
+    return _labeled_segments_now(post_id) == [list(item) for item in expected]
 
 
 def upsert_voiceprints_backfill_action(params: dict[str, Any]) -> dict[str, Any]:

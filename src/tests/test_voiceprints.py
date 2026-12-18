@@ -1352,10 +1352,13 @@ def test_stored_auto_claim_is_not_overtaken_below_duplicate_threshold() -> None:
 
 
 def test_writer_rejects_stale_backfill_and_rejected_match(tmp_path: Path) -> None:
+    import base64
+
     from app.writer.actions.voiceprints import (
         update_voiceprint_matches_action,
         upsert_voiceprints_backfill_action,
     )
+    from podcast_processor.voiceprint_backfill import labeled_transcript_fingerprint
 
     app = _make_test_app(tmp_path)
     with app.app_context():
@@ -1366,18 +1369,20 @@ def test_writer_rejects_stale_backfill_and_rejected_match(tmp_path: Path) -> Non
                 TranscriptSegment(
                     post_id=post.id,
                     sequence_num=i,
-                    start_time=i,
-                    end_time=i + 1,
+                    start_time=i * 1.25,
+                    end_time=i * 1.25 + 1.0,
                     text="x",
+                    speaker_label=f"SPEAKER_0{i}",
                 )
                 for i in range(2)
             ]
         )
         db.session.commit()
-        min_id = min(s.id for s in TranscriptSegment.query.all())
+        fingerprint = labeled_transcript_fingerprint(TranscriptSegment.query.all())
+        # Same ids and labels, but a line timed differently: a reprocessed transcript.
+        stale = [list(line) for line in fingerprint]
+        stale[1][4] += 500
         blob, dim = pack_embedding((1.0, 0.0))
-        import base64
-
         item = {
             "post_id": post.id,
             "speaker_label": "SPEAKER_00",
@@ -1387,20 +1392,17 @@ def test_writer_rejects_stale_backfill_and_rejected_match(tmp_path: Path) -> Non
             "embedding_b64": base64.b64encode(blob).decode(),
         }
 
-        def call(expected: int) -> dict[str, Any]:
+        def call(lines: list[list[Any]]) -> dict[str, Any]:
             return upsert_voiceprints_backfill_action(
                 {
                     "items": [item],
-                    "require_unchanged": {
-                        "post_id": post.id,
-                        "min_segment_id": expected,
-                    },
+                    "require_unchanged": {"post_id": post.id, "segments": lines},
                 }
             )
 
-        assert call(min_id - 1) == {"upserted": 0, "skipped": "changed"}
-        assert call(min_id) == {"upserted": 1}
-        assert call(min_id) == {"upserted": 0, "skipped": "changed"}
+        assert call(stale) == {"upserted": 0, "skipped": "changed"}
+        assert call(fingerprint) == {"upserted": 1}
+        assert call(fingerprint) == {"upserted": 0, "skipped": "changed"}
 
         vp = SpeakerVoiceprint.query.one()
         identity = SpeakerIdentity(name="Rejected")

@@ -981,7 +981,9 @@ export default function VoicesPage() {
               <div className="space-y-3">
                 {reviewQueue.unknown_groups.map((card) => (
                   <UnknownGroupCard
-                    key={card.card_id}
+                    // Membership in the key: a group that gains voices during
+                    // review becomes a fresh card instead of keeping the typed name.
+                    key={card.voiceprint_ids.join('-')}
                     card={card}
                     datalistId={datalistId}
                     player={player}
