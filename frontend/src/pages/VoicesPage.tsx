@@ -199,7 +199,7 @@ function ClipList({
   }
 
   return (
-    <div className="space-y-2">
+    <ul className="divide-y divide-gray-200 border-y border-gray-200">
       {clips.map((clip, idx) => {
         const clipKey = `${cardId}-clip-${idx}`;
         const isCurrent = player.activeClipKey === clipKey;
@@ -207,41 +207,39 @@ function ClipList({
         const pct = isCurrent ? Math.round(player.progress * 100) : 0;
 
         return (
-          <div
-            key={clipKey}
-            className="rounded-md border border-gray-200 bg-gray-50/60 p-3 space-y-1.5"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <button
-                  type="button"
-                  disabled={!clip.audio_available}
-                  onClick={() => player.playClip(clipKey, clip)}
-                  className="btn btn-secondary btn-sm flex-shrink-0 disabled:opacity-50"
-                  title={
-                    clip.audio_available
-                      ? 'Play clip from processed episode audio'
-                      : 'Processed audio file is not on disk'
-                  }
-                >
-                  {playing ? 'Pause' : 'Play'}{' '}
+          <li key={clipKey} className="space-y-2 py-3">
+            <div className="flex items-start gap-3">
+              <button
+                type="button"
+                disabled={!clip.audio_available}
+                onClick={() => player.playClip(clipKey, clip)}
+                className="btn btn-secondary btn-sm min-h-11 min-w-[5.5rem] flex-shrink-0 justify-center sm:min-h-0 disabled:opacity-50"
+                title={
+                  clip.audio_available
+                    ? 'Play clip from processed episode audio'
+                    : 'Processed audio file is not on disk'
+                }
+              >
+                {playing ? 'Pause' : 'Play'}{' '}
+                <span className="tabular-nums">
+                  ({Math.round(clip.duration_seconds)}s)
+                </span>
+              </button>
+              <div className="min-w-0 flex-1">
+                <p className="line-clamp-2 break-words text-sm font-medium text-gray-900">
+                  {clip.post_title}
+                </p>
+                <p className="mt-0.5 text-xs text-gray-500">
+                  <span className="font-medium text-gray-800">{clip.feed_title}</span>
+                  {' · '}
+                  {clip.speaker_label}
+                  {' · '}
                   <span className="tabular-nums">
-                    ({Math.round(clip.duration_seconds)}s)
+                    {formatTimestamp(clip.processed_start)}–
+                    {formatTimestamp(clip.processed_end)}
                   </span>
-                </button>
-                <div className="min-w-0">
-                  <div className="truncate text-xs font-medium text-gray-900">
-                    {clip.post_title}
-                  </div>
-                  <div className="truncate text-[11px] text-gray-500">
-                    {clip.feed_title} · {clip.speaker_label} ·{' '}
-                    <span className="tabular-nums">
-                      {formatTimestamp(clip.processed_start)}–
-                      {formatTimestamp(clip.processed_end)}
-                    </span>
-                    {!clip.audio_available && ' · audio unavailable'}
-                  </div>
-                </div>
+                  {!clip.audio_available && ' · audio unavailable'}
+                </p>
               </div>
             </div>
             {isCurrent && (
@@ -252,13 +250,129 @@ function ClipList({
                 />
               </div>
             )}
-            <p className="text-xs leading-relaxed text-gray-700">
+            <p className="text-sm leading-relaxed text-gray-700 sm:text-xs">
               “{clip.text}”
             </p>
-          </div>
+          </li>
         );
       })}
-    </div>
+    </ul>
+  );
+}
+
+function showNames(items: { feed_title: string }[]): string[] {
+  return [...new Set(items.map((item) => item.feed_title).filter(Boolean))];
+}
+
+// Which show a voice belongs to is the first thing to scan for, so it sits
+// directly under each card heading rather than in clip metadata.
+function ShowLine({ shows, episodes }: { shows: string[]; episodes: number }) {
+  return (
+    <p className="mt-1 text-sm text-gray-800">
+      <span className="font-medium">{shows.length ? shows.join(', ') : 'Unknown show'}</span>
+      <span className="text-gray-500"> · {pluralize(episodes, 'episode')}</span>
+    </p>
+  );
+}
+
+function MatchChip({ status, score }: { status: string | null; score: number | null }) {
+  return (
+    <span
+      className={`inline-flex items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass(status)}`}
+    >
+      {status ?? 'unknown'}
+      {score !== null ? ` · ${score.toFixed(2)}` : ''}
+    </span>
+  );
+}
+
+interface AppearanceRow {
+  voiceprint_id: number;
+  feed_title: string;
+  post_title: string;
+  release_date: string | null;
+  speaker_label: string;
+  talk_seconds: number;
+  match_status: string | null;
+  match_score: number | null;
+  identity_name?: string;
+}
+
+// A table from sm up; on phones a stacked list, so the episode, its show and
+// the match stay visible together instead of scrolling sideways.
+function AppearanceRows({ rows, lead }: { rows: AppearanceRow[]; lead: 'show' | 'identity' }) {
+  const leadLabel = lead === 'show' ? 'Show' : 'Identity';
+  const leadValue = (row: AppearanceRow) =>
+    lead === 'show' ? row.feed_title : row.identity_name ?? '';
+  return (
+    <>
+      <ul className="divide-y divide-gray-200 sm:hidden">
+        {rows.map((row) => (
+          <li key={row.voiceprint_id} className="px-4 py-3">
+            <p className="break-words text-sm font-medium text-gray-900">{row.post_title}</p>
+            <p className="mt-0.5 text-xs text-gray-500">
+              <span className="font-medium text-gray-800">{leadValue(row)}</span>
+              {' · '}
+              {formatDate(row.release_date)}
+            </p>
+            <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-gray-500">
+              <span className="tabular-nums">
+                {row.speaker_label} · {formatSeconds(row.talk_seconds)}
+              </span>
+              <MatchChip status={row.match_status} score={row.match_score} />
+            </div>
+          </li>
+        ))}
+      </ul>
+      <div className="hidden overflow-x-auto sm:block">
+        <table className="min-w-full divide-y divide-gray-200 text-sm">
+          <thead>
+            <tr className="bg-gray-50/50 text-left text-xs font-medium text-gray-600">
+              <th className="px-4 py-2">{leadLabel}</th>
+              <th className="px-4 py-2">Episode</th>
+              <th className="px-4 py-2">Date</th>
+              <th className="px-4 py-2">Label</th>
+              <th className="px-4 py-2 text-right">Talk time</th>
+              <th className="px-4 py-2 text-right">Match</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-200">
+            {rows.map((row) => (
+              <tr key={row.voiceprint_id} className="hover:bg-gray-50">
+                <td
+                  className={
+                    lead === 'show'
+                      ? 'px-4 py-2 text-gray-700'
+                      : 'px-4 py-2 font-medium text-gray-900'
+                  }
+                >
+                  {leadValue(row)}
+                </td>
+                <td
+                  className={
+                    lead === 'show'
+                      ? 'px-4 py-2 font-medium text-gray-900'
+                      : 'px-4 py-2 text-gray-800'
+                  }
+                >
+                  {row.post_title}
+                </td>
+                <td className="whitespace-nowrap px-4 py-2 text-gray-600">
+                  {formatDate(row.release_date)}
+                </td>
+                <td className="px-4 py-2 font-mono text-xs text-gray-600">{row.speaker_label}</td>
+                <td className="px-4 py-2 text-right tabular-nums text-gray-700">
+                  {formatSeconds(row.talk_seconds)}
+                </td>
+                <td className="px-4 py-2 text-right">
+                  <MatchChip status={row.match_status} score={row.match_score} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }
 
@@ -306,10 +420,13 @@ function ReviewVoiceCard({
             </span>
           </div>
           {appearance && (
-            <p className="mt-0.5 text-xs text-gray-600">
-              {appearance.feed_title} — {appearance.post_title} ({appearance.speaker_label},{' '}
-              {formatSeconds(appearance.talk_seconds)})
-            </p>
+            <>
+              <ShowLine shows={showNames(card.appearances)} episodes={card.appearances.length} />
+              <p className="mt-0.5 break-words text-xs text-gray-500">
+                {appearance.post_title} · {appearance.speaker_label} ·{' '}
+                <span className="tabular-nums">{formatSeconds(appearance.talk_seconds)}</span>
+              </p>
+            </>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -320,7 +437,7 @@ function ReviewVoiceCard({
               onClick={() =>
                 onAssign(card.voiceprint_ids, card.suggested_identity_name!)
               }
-              className="btn btn-primary btn-sm"
+              className="btn btn-primary btn-sm min-h-11 sm:min-h-0"
             >
               Confirm {card.suggested_identity_name}
             </button>
@@ -329,7 +446,7 @@ function ReviewVoiceCard({
             type="button"
             disabled={busy}
             onClick={() => onReject(card.voiceprint_ids)}
-            className="btn btn-secondary btn-sm"
+            className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
           >
             Not this person
           </button>
@@ -338,19 +455,23 @@ function ReviewVoiceCard({
 
       <ClipList cardId={card.card_id} clips={card.clips} player={player} />
 
-      <form onSubmit={handleAssignSubmit} className="flex flex-wrap items-center gap-2 pt-1">
+      <form
+        onSubmit={handleAssignSubmit}
+        className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center"
+      >
         <input
           type="text"
           list={datalistId}
           value={nameInput}
           onChange={(e) => setNameInput(e.target.value)}
           placeholder="Or assign a different name…"
-          className="input flex-1 min-w-[12rem] text-sm"
+          aria-label="Speaker name"
+          className="input w-full text-base sm:min-w-[12rem] sm:flex-1 sm:text-sm"
         />
         <button
           type="submit"
           disabled={busy || !nameInput.trim()}
-          className="btn btn-secondary btn-sm"
+          className="btn btn-secondary btn-sm min-h-11 justify-center sm:min-h-0"
         >
           Assign
         </button>
@@ -389,19 +510,19 @@ function UnknownGroupCard({
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-gray-900">
-              Unknown voice #{card.group_number} —{' '}
-              {pluralize(card.episode_count, 'episode')},{' '}
-              {pluralize(card.feed_count, 'show')}
+              Unknown voice #{card.group_number}
             </h3>
             <span className="inline-flex items-center rounded-full border border-gray-200 bg-gray-100 px-2 py-0.5 text-[11px] font-medium text-gray-600">
               {pluralize(card.voiceprint_ids.length, 'voiceprint')}
             </span>
           </div>
+          <ShowLine shows={showNames(card.appearances)} episodes={card.episode_count} />
           {card.appearances.length > 0 && (
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="mt-1 text-xs text-blue-600 hover:underline"
+              aria-expanded={expanded}
+              className="mt-1 min-h-11 text-xs text-blue-600 hover:underline sm:min-h-0"
             >
               {expanded ? 'Hide appearances' : 'Show appearances'}
             </button>
@@ -414,9 +535,9 @@ function UnknownGroupCard({
           {card.appearances.map((app) => (
             <li
               key={app.voiceprint_id}
-              className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
+              className="flex flex-col gap-0.5 px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2"
             >
-              <span className="text-gray-900">
+              <span className="break-words text-gray-900">
                 <span className="font-medium">{app.feed_title}</span> · {app.post_title}
               </span>
               <span className="tabular-nums text-gray-500">
@@ -430,19 +551,20 @@ function UnknownGroupCard({
 
       <ClipList cardId={card.card_id} clips={card.clips} player={player} />
 
-      <form onSubmit={handleSubmit} className="flex flex-wrap items-center gap-2 pt-1">
+      <form onSubmit={handleSubmit} className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center">
         <input
           type="text"
           list={datalistId}
           value={nameInput}
           onChange={(e) => setNameInput(e.target.value)}
           placeholder="Type speaker name (new or existing)…"
-          className="input flex-1 min-w-[14rem] text-sm"
+          aria-label="Speaker name"
+          className="input w-full text-base sm:min-w-[14rem] sm:flex-1 sm:text-sm"
         />
         <button
           type="submit"
           disabled={busy || !nameInput.trim()}
-          className="btn btn-primary btn-sm"
+          className="btn btn-primary btn-sm min-h-11 justify-center sm:min-h-0"
         >
           Assign &amp; Match
         </button>
@@ -602,47 +724,7 @@ function IdentityCatalogueCard({
           No verified or auto-matched appearances yet.
         </div>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-gray-200 text-sm">
-            <thead>
-              <tr className="bg-gray-50/50 text-left text-xs font-medium text-gray-600">
-                <th className="px-4 py-2">Show</th>
-                <th className="px-4 py-2">Episode</th>
-                <th className="px-4 py-2">Date</th>
-                <th className="px-4 py-2">Label</th>
-                <th className="px-4 py-2 text-right">Talk time</th>
-                <th className="px-4 py-2 text-right">Match</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-200">
-              {identity.appearances.map((app) => (
-                <tr key={app.voiceprint_id} className="hover:bg-gray-50">
-                  <td className="px-4 py-2 text-gray-700">{app.feed_title}</td>
-                  <td className="px-4 py-2 font-medium text-gray-900">
-                    {app.post_title}
-                  </td>
-                  <td className="px-4 py-2 whitespace-nowrap text-gray-600">
-                    {formatDate(app.release_date)}
-                  </td>
-                  <td className="px-4 py-2 font-mono text-xs text-gray-600">
-                    {app.speaker_label}
-                  </td>
-                  <td className="px-4 py-2 text-right tabular-nums text-gray-700">
-                    {formatSeconds(app.talk_seconds)}
-                  </td>
-                  <td className="px-4 py-2 text-right whitespace-nowrap">
-                    <span
-                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass(app.match_status)}`}
-                    >
-                      {app.match_status ?? 'unknown'}
-                      {app.match_score !== null ? ` · ${app.match_score.toFixed(2)}` : ''}
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <AppearanceRows rows={identity.appearances} lead="show" />
       )}
     </div>
   );
@@ -1115,51 +1197,7 @@ export default function VoicesPage() {
                         · {pluralize(group.rows.length, 'appearance')}
                       </p>
                     </div>
-                    <div className="overflow-x-auto">
-                      <table className="min-w-full divide-y divide-gray-200 text-sm">
-                        <thead>
-                          <tr className="bg-gray-50/50 text-left text-xs font-medium text-gray-600">
-                            <th className="px-4 py-2">Identity</th>
-                            <th className="px-4 py-2">Episode</th>
-                            <th className="px-4 py-2">Date</th>
-                            <th className="px-4 py-2">Label</th>
-                            <th className="px-4 py-2 text-right">Talk time</th>
-                            <th className="px-4 py-2 text-right">Match</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-gray-200">
-                          {group.rows.map((app) => (
-                            <tr key={app.voiceprint_id} className="hover:bg-gray-50">
-                              <td className="px-4 py-2 font-medium text-gray-900">
-                                {app.identity_name}
-                              </td>
-                              <td className="px-4 py-2 text-gray-800">
-                                {app.post_title}
-                              </td>
-                              <td className="px-4 py-2 whitespace-nowrap text-gray-600">
-                                {formatDate(app.release_date)}
-                              </td>
-                              <td className="px-4 py-2 font-mono text-xs text-gray-600">
-                                {app.speaker_label}
-                              </td>
-                              <td className="px-4 py-2 text-right tabular-nums text-gray-700">
-                                {formatSeconds(app.talk_seconds)}
-                              </td>
-                              <td className="px-4 py-2 text-right whitespace-nowrap">
-                                <span
-                                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass(app.match_status)}`}
-                                >
-                                  {app.match_status ?? 'unknown'}
-                                  {app.match_score !== null
-                                    ? ` · ${app.match_score.toFixed(2)}`
-                                    : ''}
-                                </span>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                    <AppearanceRows rows={group.rows} lead="identity" />
                   </div>
                 ))}
               </div>
