@@ -165,7 +165,18 @@ def _seed_post(
     return post
 
 
-def test_eligible_posts_skip_done_resume_and_filters(tmp_path):
+def test_eligible_posts_skip_done_resume_and_filters(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        backfill.runtime_config,
+        "whisper",
+        RemoteWhisperConfig(
+            api_key="k",
+            base_url="http://remote.invalid",
+            diarize=True,
+            speaker_embeddings=True,
+        ),
+        raising=False,
+    )
     app = _make_app(tmp_path)
     with app.app_context():
         db.create_all()
@@ -263,7 +274,12 @@ def test_backfill_post_processed_audio_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(
         backfill.runtime_config,
         "whisper",
-        RemoteWhisperConfig(api_key="k", base_url="http://remote.invalid"),
+        RemoteWhisperConfig(
+            api_key="k",
+            base_url="http://remote.invalid",
+            diarize=True,
+            speaker_embeddings=True,
+        ),
         raising=False,
     )
     with app.app_context():
@@ -291,7 +307,9 @@ def test_backfill_post_skips_missing_audio(tmp_path):
     app = _make_app(tmp_path)
     with app.app_context():
         db.create_all()
-        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        feed = Feed(
+            title="F", rss_url="https://example.com/f.xml", voiceprints_enabled=True
+        )
         db.session.add(feed)
         db.session.flush()
         post = _seed_post(feed, 1)
@@ -305,7 +323,9 @@ def test_cli_dry_run_makes_no_remote_calls_or_writes(tmp_path, monkeypatch):
     monkeypatch.setattr(backfill.writer_client, "action", lambda *a, **k: 1 / 0)
     with app.app_context():
         db.create_all()
-        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        feed = Feed(
+            title="F", rss_url="https://example.com/f.xml", voiceprints_enabled=True
+        )
         db.session.add(feed)
         db.session.flush()
         post = _seed_post(feed, 1)
@@ -443,7 +463,12 @@ def test_backfill_post_skips_write_when_episode_changed(tmp_path, monkeypatch):
     monkeypatch.setattr(
         backfill.runtime_config,
         "whisper",
-        RemoteWhisperConfig(api_key="k", base_url="http://remote.invalid"),
+        RemoteWhisperConfig(
+            api_key="k",
+            base_url="http://remote.invalid",
+            diarize=True,
+            speaker_embeddings=True,
+        ),
         raising=False,
     )
     with app.app_context():
@@ -507,7 +532,12 @@ def test_backfill_post_uses_diarization_route_when_available(tmp_path, monkeypat
     monkeypatch.setattr(
         backfill.runtime_config,
         "whisper",
-        RemoteWhisperConfig(api_key="k", base_url="http://remote.invalid"),
+        RemoteWhisperConfig(
+            api_key="k",
+            base_url="http://remote.invalid",
+            diarize=True,
+            speaker_embeddings=True,
+        ),
         raising=False,
     )
     with app.app_context():
@@ -524,3 +554,49 @@ def test_backfill_post_uses_diarization_route_when_available(tmp_path, monkeypat
     by_label = {i["speaker_label"]: i for i in writes[0]["items"]}
     assert set(by_label) == {"HOST", "GUEST"}
     assert by_label["HOST"]["space"] == "wespeaker-resnet34-lm"
+
+
+def test_backfill_only_covers_feeds_with_voiceprints_on(tmp_path, monkeypatch):
+    # Global default off: an allow list of feeds switched on.
+    monkeypatch.setattr(
+        backfill.runtime_config,
+        "whisper",
+        RemoteWhisperConfig(
+            api_key="k", base_url="http://remote.invalid", diarize=True
+        ),
+        raising=False,
+    )
+    app = _make_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        allowed = Feed(
+            title="A", rss_url="https://example.com/a.xml", voiceprints_enabled=True
+        )
+        inherit = Feed(title="I", rss_url="https://example.com/i.xml")
+        blocked = Feed(
+            title="B", rss_url="https://example.com/b.xml", voiceprints_enabled=False
+        )
+        db.session.add_all([allowed, inherit, blocked])
+        db.session.flush()
+        p_allowed = _seed_post(allowed, 1)
+        p_inherit = _seed_post(inherit, 2)
+        p_blocked = _seed_post(blocked, 3)
+        db.session.commit()
+
+        assert backfill.eligible_posts() == [p_allowed.id]
+        assert backfill.backfill_post(p_inherit.id) == "voiceprints_off"
+        assert backfill.backfill_post(p_blocked.id) == "voiceprints_off"
+
+        # Global default on: a block list.
+        monkeypatch.setattr(
+            backfill.runtime_config,
+            "whisper",
+            RemoteWhisperConfig(
+                api_key="k",
+                base_url="http://remote.invalid",
+                diarize=True,
+                speaker_embeddings=True,
+            ),
+            raising=False,
+        )
+        assert backfill.eligible_posts() == [p_allowed.id, p_inherit.id]

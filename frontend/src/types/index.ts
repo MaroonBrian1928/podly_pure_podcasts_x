@@ -17,6 +17,7 @@ export interface Feed {
   self_promo_action?: PromoAction | null;
   cross_promo_action?: PromoAction | null;
   ad_detection_hint?: string | null;
+  voiceprints_enabled?: boolean | null;
   auto_whitelist_new_episodes_override?: boolean | null;
   enable_profanity_bleeping?: boolean;
   confirm_whisperx_endpoint?: boolean;
@@ -32,6 +33,7 @@ export interface FeedSettingsUpdate {
   self_promo_action?: PromoAction | null;
   cross_promo_action?: PromoAction | null;
   ad_detection_hint?: string | null;
+  voiceprints_enabled?: boolean | null;
   auto_whitelist_new_episodes_override?: boolean | null;
   enable_profanity_bleeping?: boolean;
   confirm_whisperx_endpoint?: boolean;

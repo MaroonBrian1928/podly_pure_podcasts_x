@@ -106,6 +106,14 @@ VOICEPRINT_SAME_POST_DUPLICATE_THRESHOLD=0.85
 VOICEPRINT_UNKNOWN_GROUP_THRESHOLD=0.80
 ```
 
+Voiceprints can be limited to particular shows. `WHISPER_REMOTE_SPEAKER_EMBEDDINGS`
+is the default for every feed, and each feed's **Feed Settings → Speaker
+voiceprints** can override it with *On* or *Off*. Leave the global setting off
+and turn feeds on for an allow list, or turn it on and switch feeds off for a
+block list. Feeds that don't collect voiceprints don't request embeddings
+during transcription and are skipped by backfill. Embeddings need
+`WHISPER_REMOTE_DIARIZE=true`.
+
 Admins can also manage speakers in the web UI at **`/voices`** (the **Voices**
 nav tab):
 

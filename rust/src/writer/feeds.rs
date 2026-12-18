@@ -594,6 +594,7 @@ fn insert_feed(transaction: &Transaction<'_>, data: &Map<String, Value>) -> Resu
                 | "self_promo_action"
                 | "cross_promo_action"
                 | "ad_detection_hint"
+                | "voiceprints_enabled"
                 | "auto_whitelist_new_episodes_override"
                 | "enable_profanity_bleeping"
                 | "confirm_whisperx_endpoint"
@@ -852,6 +853,7 @@ fn update_feed_column(
             | "self_promo_action"
             | "cross_promo_action"
             | "ad_detection_hint"
+            | "voiceprints_enabled"
             | "auto_whitelist_new_episodes_override"
             | "enable_profanity_bleeping"
             | "confirm_whisperx_endpoint"
@@ -1134,6 +1136,7 @@ mod tests {
                     ad_detection_strategy TEXT NOT NULL,chapter_filter_strings TEXT,
                     enable_llm_chapter_fallback_tagging BOOLEAN,chapter_full_block_text BOOLEAN,
                     self_promo_action TEXT,cross_promo_action TEXT,ad_detection_hint TEXT,
+                    voiceprints_enabled BOOLEAN,
                     auto_whitelist_new_episodes_override BOOLEAN,
                     enable_profanity_bleeping BOOLEAN NOT NULL,
                     confirm_whisperx_endpoint BOOLEAN NOT NULL,last_changed_at DATETIME NOT NULL

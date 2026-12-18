@@ -17,7 +17,7 @@ from typing import Any
 from sqlalchemy import exists
 
 from app.extensions import db
-from app.models import Post, ProcessingJob, SpeakerVoiceprint, TranscriptSegment
+from app.models import Feed, Post, ProcessingJob, SpeakerVoiceprint, TranscriptSegment
 from app.routes.post_stats_utils import merge_time_windows
 from app.runtime_config import config as runtime_config
 from app.writer.actions.voiceprints import time_ms
@@ -26,6 +26,7 @@ from podcast_processor.transcribe import OpenAIWhisperTranscriber
 from podcast_processor.voiceprints import (
     canonical_space,
     encode_embedding_b64,
+    feed_voiceprints_enabled,
     run_matching_for_post,
 )
 from shared.config import RemoteWhisperConfig
@@ -152,6 +153,20 @@ def _write_status(app: Any, status: dict[str, Any]) -> None:
     os.replace(tmp_path, status_path)
 
 
+def _voiceprints_default() -> bool:
+    whisper = runtime_config.whisper
+    return isinstance(whisper, RemoteWhisperConfig) and bool(whisper.speaker_embeddings)
+
+
+def _enabled_feed_ids() -> list[int]:
+    default = _voiceprints_default()
+    return [
+        int(feed.id)
+        for feed in db.session.query(Feed).all()
+        if feed_voiceprints_enabled(feed, default)
+    ]
+
+
 def eligible_posts(
     *, feed_id: int | None = None, post_id: int | None = None, limit: int | None = None
 ) -> list[int]:
@@ -160,8 +175,14 @@ def eligible_posts(
         TranscriptSegment.speaker_label.isnot(None),
     )
     has_voiceprints = exists().where(SpeakerVoiceprint.post_id == Post.id)
+    enabled_feeds = _enabled_feed_ids()
+    if not enabled_feeds:
+        return []
     query = db.session.query(Post.id).filter(
-        Post.processed_audio_path.isnot(None), has_segments, ~has_voiceprints
+        Post.processed_audio_path.isnot(None),
+        Post.feed_id.in_(enabled_feeds),
+        has_segments,
+        ~has_voiceprints,
     )
     if feed_id is not None:
         query = query.filter(Post.feed_id == feed_id)
@@ -245,6 +266,8 @@ def backfill_post(post_id: int) -> str:
         or db.session.query(SpeakerVoiceprint.id).filter_by(post_id=post_id).first()
     ):
         return "already_done"
+    if not feed_voiceprints_enabled(post.feed, _voiceprints_default()):
+        return "voiceprints_off"
     segments = (
         db.session.query(TranscriptSegment)
         .filter(

@@ -108,6 +108,9 @@ class Feed(db.Model):  # type: ignore[name-defined, misc]
     cross_promo_action = db.Column(db.Text, nullable=True)
     # Free-text notes about the show, added to the ad-detection prompt.
     ad_detection_hint = db.Column(db.Text, nullable=True)
+    # Speaker voiceprints for this show; NULL inherits the global
+    # WHISPER_REMOTE_SPEAKER_EMBEDDINGS setting.
+    voiceprints_enabled = db.Column(db.Boolean, nullable=True)
     auto_whitelist_new_episodes_override = db.Column(db.Boolean, nullable=True)
     enable_profanity_bleeping = db.Column(db.Boolean, nullable=False, default=False)
     confirm_whisperx_endpoint = db.Column(db.Boolean, nullable=False, default=False)

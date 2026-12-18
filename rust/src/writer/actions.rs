@@ -589,6 +589,7 @@ fn model_spec(model: &str) -> Option<ModelSpec> {
         ("self_promo_action", ColumnKind::Text),
         ("cross_promo_action", ColumnKind::Text),
         ("ad_detection_hint", ColumnKind::Text),
+        ("voiceprints_enabled", ColumnKind::Boolean),
         ("auto_whitelist_new_episodes_override", ColumnKind::Boolean),
         ("enable_profanity_bleeping", ColumnKind::Boolean),
         ("confirm_whisperx_endpoint", ColumnKind::Boolean),

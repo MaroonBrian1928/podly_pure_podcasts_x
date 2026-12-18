@@ -1557,3 +1557,51 @@ def test_diarize_with_embeddings_parses_route_and_falls_back_on_404(
     }
 
     assert transcriber.diarize_with_embeddings(str(audio)) is None
+
+
+def test_transcription_requests_embeddings_per_feed_from_the_global_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from podcast_processor.voiceprints import feed_voiceprints_enabled
+
+    assert feed_voiceprints_enabled(SimpleNamespace(voiceprints_enabled=None), True)
+    assert not feed_voiceprints_enabled(
+        SimpleNamespace(voiceprints_enabled=False), True
+    )
+    assert feed_voiceprints_enabled(SimpleNamespace(voiceprints_enabled=True), False)
+
+    base = RemoteWhisperConfig(
+        api_key="k", base_url="http://remote.invalid", diarize=True
+    )
+    transcriber = OpenAIWhisperTranscriber(logging.getLogger("test"), base)
+    manager = TranscriptionManager(
+        logging.getLogger("test"),
+        _make_runtime_config(),
+        model_call_query=MagicMock(),
+        segment_query=MagicMock(),
+        db_session=MagicMock(),
+        transcriber=transcriber,
+    )
+    allowed = Post(
+        id=1,
+        feed=Feed(title="A", rss_url="https://a.invalid/rss", voiceprints_enabled=True),
+    )
+    inherit = Post(id=2, feed=Feed(title="I", rss_url="https://i.invalid/rss"))
+
+    manager._apply_feed_voiceprint_setting(allowed)
+    assert transcriber.config.speaker_embeddings is True
+    # The next show starts from the configured default, not the last show's value.
+    manager._apply_feed_voiceprint_setting(inherit)
+    assert transcriber.config.speaker_embeddings is False
+
+    saved: list[int] = []
+    monkeypatch.setattr(
+        "podcast_processor.transcription_manager.persist_and_match_server_voiceprints",
+        lambda post_id, **_: saved.append(post_id),
+    )
+    transcriber.last_speaker_embeddings = SpeakerEmbeddingPayload(
+        model="m", embeddings={"SPEAKER_00": [1.0, 0.0]}
+    )
+    manager._persist_and_match_speaker_voiceprints(inherit)
+    manager._persist_and_match_speaker_voiceprints(allowed)
+    assert saved == [1]

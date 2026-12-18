@@ -114,6 +114,12 @@ class ClipCandidate:
     text: str
 
 
+def feed_voiceprints_enabled(feed: Any, global_default: bool) -> bool:
+    """Whether a show collects voiceprints: its own setting, else the global one."""
+    override = getattr(feed, "voiceprints_enabled", None)
+    return global_default if override is None else bool(override)
+
+
 def default_unknown_group_threshold() -> float:
     return _read_env_float(
         "VOICEPRINT_UNKNOWN_GROUP_THRESHOLD", DEFAULT_UNKNOWN_GROUP_THRESHOLD

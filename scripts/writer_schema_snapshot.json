@@ -1,5 +1,5 @@
 {
-  "revision": "255eb394e496",
+  "revision": "15f9c7acf501",
   "tables": {
     "app_settings": {
       "id": {
@@ -327,6 +327,13 @@
       },
       "ad_detection_hint": {
         "type": "TEXT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "voiceprints_enabled": {
+        "type": "BOOLEAN",
         "nullable": true,
         "primary_key": false,
         "python_default": false,
