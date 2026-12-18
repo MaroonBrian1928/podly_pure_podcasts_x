@@ -237,10 +237,13 @@ class OpenAIWhisperTranscriber(Transcriber):
                 files={"file": (Path(audio_path).name, handle)},
                 timeout=max(self.config.timeout_sec, self._DIARIZATION_MIN_TIMEOUT_SEC),
             )
-        if response.status_code in (404, 405):
+        # 404/405: an older server without the route. 413: the server or a
+        # proxy refuses the whole file; chunked transcription still fits.
+        if response.status_code in (404, 405, 413):
             self.logger.info(
-                "[WHISPER_REMOTE] %s has no diarization-only route; using transcription",
+                "[WHISPER_REMOTE] %s answered %s for whole-file diarization; using chunked transcription",
                 self.config.base_url,
+                response.status_code,
             )
             return None
         response.raise_for_status()

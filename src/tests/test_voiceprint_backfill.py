@@ -487,6 +487,7 @@ def test_backfill_post_skips_write_when_episode_changed(tmp_path, monkeypatch):
     assert writes[0]["require_unchanged"] == {
         "post_id": post.id,
         "segments": expected,
+        "feed_voiceprints_enabled": None,
     }
     assert matched == []
 
@@ -600,3 +601,49 @@ def test_backfill_only_covers_feeds_with_voiceprints_on(tmp_path, monkeypatch):
             raising=False,
         )
         assert backfill.eligible_posts() == [p_allowed.id, p_inherit.id]
+
+
+def test_backfill_post_rechecks_the_show_after_waiting(tmp_path, monkeypatch):
+    app = _make_app(tmp_path)
+    audio = tmp_path / "processed.mp3"
+    audio.write_bytes(b"x")
+    uploads: list[str] = []
+
+    class FakeTranscriber:
+        def __init__(self, _logger, _config):
+            self.last_speaker_embeddings = None
+
+        def diarize_with_embeddings(self, path):
+            uploads.append(path)
+
+    monkeypatch.setattr(backfill, "OpenAIWhisperTranscriber", FakeTranscriber)
+    monkeypatch.setattr(
+        backfill.runtime_config,
+        "whisper",
+        RemoteWhisperConfig(
+            api_key="k", base_url="http://remote.invalid", diarize=True
+        ),
+        raising=False,
+    )
+    with app.app_context():
+        db.create_all()
+        feed = Feed(
+            title="F", rss_url="https://example.com/f.xml", voiceprints_enabled=True
+        )
+        db.session.add(feed)
+        db.session.flush()
+        post = _seed_post(
+            feed, 1, audio=audio, removed_ad_windows=[[18.2, 19.8]], duration=100
+        )
+        db.session.commit()
+        feed_id = feed.id
+
+        def admin_switches_show_off() -> None:
+            db.session.query(Feed).filter_by(id=feed_id).update(
+                {"voiceprints_enabled": False}
+            )
+            db.session.commit()
+
+        monkeypatch.setattr(backfill, "_wait_for_idle", admin_switches_show_off)
+        assert backfill.backfill_post(post.id) == "voiceprints_off"
+    assert uploads == []

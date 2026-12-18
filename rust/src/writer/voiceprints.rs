@@ -360,7 +360,37 @@ fn backfill_guard_holds(
     if has_voiceprints {
         return Ok(false);
     }
-    Ok(labeled_segments_now(transaction, post_id)? == expected)
+    if labeled_segments_now(transaction, post_id)? != expected {
+        return Ok(false);
+    }
+    if let Some(raw) = guard.get("feed_voiceprints_enabled") {
+        // The show's own setting when backfill started; switching it during
+        // the remote call cancels the write.
+        let expected_setting = match raw {
+            Value::Null => None,
+            Value::Bool(value) => Some(*value),
+            _ => {
+                return Err(error(
+                    "invalid_params",
+                    "require_unchanged.feed_voiceprints_enabled must be a boolean or null",
+                ))
+            }
+        };
+        let current_setting: Option<i64> = transaction
+            .query_row(
+                "SELECT f.voiceprints_enabled FROM feed f JOIN post p ON p.feed_id = f.id
+                 WHERE p.id = ?1",
+                [post_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map_err(database_error)?
+            .flatten();
+        if current_setting.map(|value| value != 0) != expected_setting {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn upsert_voiceprints_backfill(
@@ -1019,5 +1049,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rejections, 1);
+    }
+
+    #[test]
+    fn backfill_guard_cancels_when_the_show_setting_changed() {
+        let mut conn = test_db();
+        conn.execute_batch(
+            "CREATE TABLE feed(id INTEGER PRIMARY KEY, voiceprints_enabled BOOLEAN);
+             INSERT INTO feed VALUES (1, 0);
+             ALTER TABLE post ADD COLUMN feed_id INTEGER;
+             UPDATE post SET feed_id = 1;
+             CREATE TABLE transcript_segment(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL,
+                 sequence_num INTEGER, speaker_label TEXT, start_time REAL, end_time REAL);
+             INSERT INTO transcript_segment VALUES (40, 1, 0, 'SPEAKER_00', 0.0, 1.25);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let bytes: Vec<u8> = [1.0_f32, 0.0_f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let call = |setting: Value| {
+            json!({"items": [{"post_id": 1, "speaker_label": "SPEAKER_00", "model": "m",
+                              "space": "s", "dim": 2, "embedding_b64": STANDARD.encode(&bytes)}],
+                   "require_unchanged": {"post_id": 1,
+                                         "segments": [[40, 0, "SPEAKER_00", 0, 1250]],
+                                         "feed_voiceprints_enabled": setting}})
+        };
+        let changed =
+            upsert_voiceprints_backfill(&tx, call(json!(true)).as_object().unwrap()).unwrap();
+        assert_eq!(changed["skipped"], "changed");
+        let written =
+            upsert_voiceprints_backfill(&tx, call(json!(false)).as_object().unwrap()).unwrap();
+        assert_eq!(written["upserted"], 1);
     }
 }

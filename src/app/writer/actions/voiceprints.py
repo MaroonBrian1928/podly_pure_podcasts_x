@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from app.extensions import db
 from app.models import (
+    Feed,
     Post,
     SpeakerIdentity,
     SpeakerVoiceprint,
@@ -298,7 +299,25 @@ def _backfill_guard_holds(guard: Any) -> bool:
         is not None
     ):
         return False
-    return _labeled_segments_now(post_id) == [list(item) for item in expected]
+    if _labeled_segments_now(post_id) != [list(item) for item in expected]:
+        return False
+    if "feed_voiceprints_enabled" in guard:
+        # The show's own setting when backfill started; switching the show on
+        # or off during the remote call cancels the write.
+        expected_setting = guard["feed_voiceprints_enabled"]
+        if expected_setting is not None and not isinstance(expected_setting, bool):
+            raise ValueError(
+                "require_unchanged.feed_voiceprints_enabled must be a boolean or null"
+            )
+        current_setting = (
+            db.session.query(Feed.voiceprints_enabled)
+            .join(Post, Post.feed_id == Feed.id)
+            .filter(Post.id == post_id)
+            .scalar()
+        )
+        if current_setting != expected_setting:
+            return False
+    return True
 
 
 def upsert_voiceprints_backfill_action(params: dict[str, Any]) -> dict[str, Any]:

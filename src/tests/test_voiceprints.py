@@ -1655,3 +1655,119 @@ def test_delete_feed_voiceprints_removes_only_that_show(tmp_path: Path) -> None:
         assert result == {"deleted": 1}
         assert [vp.post_id for vp in SpeakerVoiceprint.query.all()] == [kept_post.id]
         assert SpeakerVoiceprintRejection.query.count() == 0
+
+
+def test_writer_skips_backfill_when_the_show_setting_changed(tmp_path: Path) -> None:
+    import base64
+
+    from app.writer.actions.voiceprints import upsert_voiceprints_backfill_action
+    from podcast_processor.voiceprint_backfill import labeled_transcript_fingerprint
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        (post,) = _seed_feed_and_posts(1)
+        post.feed.voiceprints_enabled = False
+        db.session.add(
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=0,
+                start_time=0.0,
+                end_time=1.25,
+                text="x",
+                speaker_label="SPEAKER_00",
+            )
+        )
+        db.session.commit()
+        blob, dim = pack_embedding((1.0, 0.0))
+        params = {
+            "items": [
+                {
+                    "post_id": post.id,
+                    "speaker_label": "SPEAKER_00",
+                    "model": "m",
+                    "space": "s",
+                    "dim": dim,
+                    "embedding_b64": base64.b64encode(blob).decode(),
+                }
+            ],
+            "require_unchanged": {
+                "post_id": post.id,
+                "segments": labeled_transcript_fingerprint(
+                    TranscriptSegment.query.all()
+                ),
+                # Backfill started while the show was switched on.
+                "feed_voiceprints_enabled": True,
+            },
+        }
+
+        assert upsert_voiceprints_backfill_action(params) == {
+            "upserted": 0,
+            "skipped": "changed",
+        }
+        params["require_unchanged"]["feed_voiceprints_enabled"] = False
+        assert upsert_voiceprints_backfill_action(params) == {"upserted": 1}
+
+
+def test_diarize_with_embeddings_falls_back_when_the_upload_is_too_large(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import requests
+
+    audio = tmp_path / "long.mp3"
+    audio.write_bytes(b"audio")
+
+    class TooLarge:
+        status_code = 413
+
+        def raise_for_status(self) -> None:
+            raise AssertionError("413 must fall back, not raise")
+
+    monkeypatch.setattr(requests, "post", lambda *a, **k: TooLarge())
+    transcriber = OpenAIWhisperTranscriber(
+        logging.getLogger("test"),
+        RemoteWhisperConfig(api_key="k", base_url="http://parakeet:7474/v1"),
+    )
+    assert transcriber.diarize_with_embeddings(str(audio)) is None
+
+
+def test_word_timestamp_recovery_honours_the_show_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = RemoteWhisperConfig(
+        api_key="k",
+        base_url="http://remote.invalid",
+        diarize=True,
+        speaker_embeddings=True,
+    )
+    transcriber = OpenAIWhisperTranscriber(logging.getLogger("test"), base)
+    seen: list[bool] = []
+
+    def fake_transcribe(path, **_kwargs):
+        seen.append(transcriber.config.speaker_embeddings)
+        return []
+
+    monkeypatch.setattr(transcriber, "transcribe", fake_transcribe)
+    manager = TranscriptionManager(
+        logging.getLogger("test"),
+        _make_runtime_config(),
+        model_call_query=MagicMock(),
+        segment_query=MagicMock(),
+        db_session=MagicMock(),
+        transcriber=transcriber,
+    )
+    monkeypatch.setattr(manager, "get_reusable_transcription", lambda post: [])
+    monkeypatch.setattr(manager, "_persist_transcript_word_timestamps", lambda *a: None)
+    post = Post(
+        id=5,
+        unprocessed_audio_path="/tmp/ep.mp3",
+        feed=Feed(
+            title="Off", rss_url="https://off.invalid/rss", voiceprints_enabled=False
+        ),
+    )
+
+    manager.transcribe_for_processing(post, include_word_timestamps=True)
+
+    # The global setting is on, but this show is off: the recovery request
+    # must not ask for embeddings.
+    assert seen == [False]

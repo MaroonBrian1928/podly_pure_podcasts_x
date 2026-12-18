@@ -259,6 +259,17 @@ def labeled_transcript_fingerprint(segments: Sequence[Any]) -> list[list[Any]]:
     )
 
 
+def _remote_speakers(transcriber: Any, audio_path: Path) -> tuple[Sequence[Any], Any]:
+    """Speaker turns and embeddings, from the diarization route when available."""
+    diarized = transcriber.diarize_with_embeddings(str(audio_path))
+    if diarized is not None:
+        return diarized
+    segments = transcriber.transcribe(
+        str(audio_path), progress_callback=lambda _n, _total: _wait_for_idle()
+    )
+    return segments, transcriber.last_speaker_embeddings
+
+
 def backfill_post(post_id: int) -> str:
     post = db.session.get(Post, post_id)
     if (
@@ -290,14 +301,13 @@ def backfill_post(post_id: int) -> str:
     config = whisper.model_copy(update={"diarize": True, "speaker_embeddings": True})
     transcriber = OpenAIWhisperTranscriber(logger, config)
     _wait_for_idle()
-    diarized = transcriber.diarize_with_embeddings(str(audio_path))
-    if diarized is not None:
-        remote_segments, payload = diarized
-    else:
-        remote_segments = transcriber.transcribe(
-            str(audio_path), progress_callback=lambda _n, _total: _wait_for_idle()
-        )
-        payload = transcriber.last_speaker_embeddings
+    # The wait can be long; a show switched off meanwhile must not be uploaded.
+    db.session.expire_all()
+    post = db.session.get(Post, post_id)
+    if post is None or not feed_voiceprints_enabled(post.feed, _voiceprints_default()):
+        return "voiceprints_off"
+    feed_override = post.feed.voiceprints_enabled if post.feed is not None else None
+    remote_segments, payload = _remote_speakers(transcriber, audio_path)
     if payload is None:
         return "no_embeddings"
     assignments = align_speakers(mapped, remote_segments, set(payload.embeddings))
@@ -324,6 +334,7 @@ def backfill_post(post_id: int) -> str:
             "require_unchanged": {
                 "post_id": post_id,
                 "segments": transcript_fingerprint,
+                "feed_voiceprints_enabled": feed_override,
             },
         },
         wait=True,

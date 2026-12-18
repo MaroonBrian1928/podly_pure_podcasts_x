@@ -411,6 +411,9 @@ class TranscriptionManager:
             f"Starting transcription process for post {post.id} using {self.transcriber.model_name}"
         )
 
+        # Before any transcription call, including the word-timestamp recovery
+        # below, so a show's voiceprint setting decides every request.
+        self._apply_feed_voiceprint_setting(post)
         existing_segments = self.get_reusable_transcription(post)
         if existing_segments is not None:
             rich_segments = None
@@ -463,7 +466,6 @@ class TranscriptionManager:
             self.logger.info(
                 f"[TRANSCRIBE_START] Calling transcriber {self.transcriber.model_name} for post {post.id}, audio: {post.unprocessed_audio_path}"
             )
-            self._apply_feed_voiceprint_setting(post)
             # Expire session state before long-running transcription to avoid stale locks
             self.db_session.expire_all()
 
