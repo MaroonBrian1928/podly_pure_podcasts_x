@@ -32,6 +32,7 @@
     "mark_auto_retry_attempted": {"parity_case": "action_mark_auto_retry_attempted"},
     "mark_cancelled": {"parity_case": "action_mark_cancelled"},
     "mark_classification_parse_error": {"parity_case": "action_mark_classification_parse_error"},
+    "delete_feed_voiceprints": {"parity_case": "voiceprints_delete_feed"},
     "mark_model_call_failed": {"parity_case": "processor_mark_model_call_failed_unicode"},
     "merge_speaker_identities": {"parity_case": "voiceprints_merge_identities"},
     "name_speaker_voiceprint": {"parity_case": "voiceprints_name_speaker"},

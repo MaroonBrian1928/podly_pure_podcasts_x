@@ -323,6 +323,19 @@ def register_cli(app: Any) -> None:
         summary = run_backfill(app, lock, feed_id=feed_id, post_id=post_id, limit=limit)
         click.echo(json.dumps(summary, indent=2))
 
+    @voiceprints_group.command("purge")
+    @click.option("--feed", "feed_id", type=int, required=True)
+    def purge_command(feed_id: int) -> None:
+        """Delete every voiceprint of one show."""
+        res = writer_client.action(
+            "delete_feed_voiceprints", {"feed_id": feed_id}, wait=True
+        )
+        if not res or not res.success:
+            raise click.ClickException(
+                getattr(res, "error", None) or "Failed to delete voiceprints"
+            )
+        click.echo(json.dumps({"feed_id": feed_id, **(res.data or {})}))
+
     @voiceprints_group.command("import")
     @click.argument(
         "jsonl_file", type=click.Path(exists=True, dir_okay=False, path_type=Path)

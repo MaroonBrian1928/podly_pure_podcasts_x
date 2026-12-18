@@ -8,6 +8,8 @@ import math
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import select
+
 from app.extensions import db
 from app.models import (
     Post,
@@ -558,3 +560,25 @@ def merge_speaker_identities_action(params: dict[str, Any]) -> dict[str, Any]:
         "target_identity_id": target_id,
         "reassigned": int(reassigned),
     }
+
+
+def delete_feed_voiceprints_action(params: dict[str, Any]) -> dict[str, Any]:
+    """Delete every voiceprint of a show, with its rejections."""
+    raw_feed_id = params.get("feed_id")
+    if raw_feed_id is None or isinstance(raw_feed_id, bool):
+        raise ValueError("feed_id is required")
+    feed_id = int(raw_feed_id)
+    feed_posts = select(Post.id).where(Post.feed_id == feed_id)
+    feed_voiceprints = select(SpeakerVoiceprint.id).where(
+        SpeakerVoiceprint.post_id.in_(feed_posts)
+    )
+    db.session.query(SpeakerVoiceprintRejection).filter(
+        SpeakerVoiceprintRejection.voiceprint_id.in_(feed_voiceprints)
+    ).delete(synchronize_session=False)
+    deleted = (
+        db.session.query(SpeakerVoiceprint)
+        .filter(SpeakerVoiceprint.post_id.in_(feed_posts))
+        .delete(synchronize_session=False)
+    )
+    db.session.flush()
+    return {"deleted": int(deleted)}

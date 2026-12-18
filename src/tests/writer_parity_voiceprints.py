@@ -78,6 +78,14 @@ WRITER_DIFFERENTIAL_CASES = (
         "owner": "merge_speaker_identities",
         "source": "src/app/writer/actions/voiceprints.py:merge_speaker_identities_action",
     },
+    {
+        "case_id": "voiceprints_delete_feed",
+        "operation": "action",
+        "action": "delete_feed_voiceprints",
+        "owner_group": "voiceprints",
+        "owner": "delete_feed_voiceprints",
+        "source": "src/app/writer/actions/voiceprints.py:delete_feed_voiceprints_action",
+    },
 )
 
 
@@ -158,6 +166,7 @@ def _seed_preconditions(pair: WriterParityPair, case_id: str) -> None:
         "voiceprints_reject_suggestion",
         "voiceprints_rename_identity",
         "voiceprints_merge_identities",
+        "voiceprints_delete_feed",
     ):
         _seed_both(
             pair,
@@ -228,6 +237,40 @@ def _seed_update_matches_rejection(pair: WriterParityPair) -> None:
     )
 
 
+def _seed_other_feed_voiceprint(pair: WriterParityPair) -> None:
+    # A rejection on the deleted show's voiceprint, and a voiceprint on the
+    # other show that must survive.
+    _seed_both(
+        pair,
+        "INSERT INTO speaker_voiceprint_rejection(voiceprint_id, identity_id) VALUES (?, ?)",
+        (911, 801),
+    )
+    _seed_both(
+        pair,
+        """
+        INSERT INTO speaker_voiceprint(
+            id, post_id, speaker_label, model, space, dim, embedding,
+            clean_seconds, source, identity_id, match_score, match_status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            913,
+            pair.manifest.post_ids[0],
+            "SPEAKER_00",
+            "pyannote/speaker-diarization-3.1:speaker-embeddings",
+            "wespeaker-resnet34-lm",
+            4,
+            _sample_embedding_bytes((1.0, 0.0, 0.0, 0.0)),
+            None,
+            "backfill",
+            None,
+            None,
+            None,
+            "2026-01-01 00:00:00.000000",
+        ),
+    )
+
+
 def build_writer_voiceprints_case(
     case_id: str, pair: WriterParityPair
 ) -> tuple[dict[str, Any], WriteCommand]:
@@ -237,6 +280,8 @@ def build_writer_voiceprints_case(
     _seed_preconditions(pair, case_id)
     if case_id == "voiceprints_update_matches":
         _seed_update_matches_rejection(pair)
+    if case_id == "voiceprints_delete_feed":
+        _seed_other_feed_voiceprint(pair)
     post_id = pair.manifest.post_ids[1]
 
     if case_id == "voiceprints_replace_server_voiceprints":
@@ -337,6 +382,8 @@ def build_writer_voiceprints_case(
             "identity_id": 801,
             "new_name": "Alice Renamed",
         }
+    elif case_id == "voiceprints_delete_feed":
+        params = {"feed_id": pair.manifest.feed_ids[1]}
     elif case_id == "voiceprints_merge_identities":
         params = {
             "source_identity_id": 802,

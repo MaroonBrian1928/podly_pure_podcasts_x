@@ -1605,3 +1605,53 @@ def test_transcription_requests_embeddings_per_feed_from_the_global_default(
     manager._persist_and_match_speaker_voiceprints(inherit)
     manager._persist_and_match_speaker_voiceprints(allowed)
     assert saved == [1]
+
+
+def test_delete_feed_voiceprints_removes_only_that_show(tmp_path: Path) -> None:
+    from app.writer.actions.voiceprints import delete_feed_voiceprints_action
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        kept_feed = Feed(title="Kept", rss_url="https://example.com/kept.xml")
+        db.session.add(kept_feed)
+        db.session.flush()
+        (purged_post,) = _seed_feed_and_posts(1)
+        kept_post = Post(
+            feed_id=kept_feed.id,
+            guid="kept-guid",
+            download_url="https://example.com/kept.mp3",
+            title="Kept",
+        )
+        db.session.add(kept_post)
+        identity = SpeakerIdentity(name="Someone")
+        db.session.add(identity)
+        db.session.flush()
+        blob, dim = pack_embedding((1.0, 0.0))
+        rows = [
+            SpeakerVoiceprint(
+                post_id=post.id,
+                speaker_label="SPEAKER_00",
+                model="m",
+                space="s",
+                dim=dim,
+                embedding=blob,
+                source="backfill",
+            )
+            for post in (purged_post, kept_post)
+        ]
+        db.session.add_all(rows)
+        db.session.flush()
+        db.session.add(
+            SpeakerVoiceprintRejection(
+                voiceprint_id=rows[0].id, identity_id=identity.id
+            )
+        )
+        db.session.commit()
+
+        result = delete_feed_voiceprints_action({"feed_id": purged_post.feed_id})
+        db.session.commit()
+
+        assert result == {"deleted": 1}
+        assert [vp.post_id for vp in SpeakerVoiceprint.query.all()] == [kept_post.id]
+        assert SpeakerVoiceprintRejection.query.count() == 0

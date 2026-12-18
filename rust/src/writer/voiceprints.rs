@@ -16,6 +16,7 @@ pub(super) const VOICEPRINT_ACTIONS: &[&str] = &[
     "reject_voiceprint_suggestion",
     "rename_speaker_identity",
     "merge_speaker_identities",
+    "delete_feed_voiceprints",
 ];
 
 pub fn is_voiceprint_action(action: &str) -> bool {
@@ -36,11 +37,35 @@ pub fn execute(
         "reject_voiceprint_suggestion" => reject_voiceprint_suggestion(transaction, params),
         "rename_speaker_identity" => rename_speaker_identity(transaction, params),
         "merge_speaker_identities" => merge_speaker_identities(transaction, params),
+        "delete_feed_voiceprints" => delete_feed_voiceprints(transaction, params),
         _ => Err(error(
             "unsupported_action",
             "writer action is not registered",
         )),
     }
+}
+
+/// Deletes every voiceprint of a show, with its rejections.
+fn delete_feed_voiceprints(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let feed_id = required_i64(params, "feed_id", "feed_id is required")?;
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN (
+                SELECT id FROM speaker_voiceprint
+                WHERE post_id IN (SELECT id FROM post WHERE feed_id = ?1))",
+            [feed_id],
+        )
+        .map_err(database_error)?;
+    let deleted = transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint WHERE post_id IN (SELECT id FROM post WHERE feed_id = ?1)",
+            [feed_id],
+        )
+        .map_err(database_error)?;
+    Ok(json!({"deleted": deleted}))
 }
 
 fn database_error(err: rusqlite::Error) -> RpcError {
@@ -958,5 +983,41 @@ mod tests {
         assert_eq!(rejected["updated"], 0);
         let accepted = update_voiceprint_matches(&tx, update(8).as_object().unwrap()).unwrap();
         assert_eq!(accepted["updated"], 1);
+    }
+
+    #[test]
+    fn delete_feed_voiceprints_removes_only_that_shows_rows() {
+        let mut conn = test_db();
+        conn.execute_batch(
+            "ALTER TABLE post ADD COLUMN feed_id INTEGER;
+             UPDATE post SET feed_id = 1;
+             INSERT INTO post(id, title, feed_id) VALUES (2, 'Other', 2);
+             INSERT INTO speaker_voiceprint(id, post_id, speaker_label, model, space, dim,
+                 embedding, source, created_at)
+             VALUES (1, 1, 'A', 'm', 's', 1, x'00000000', 'backfill', 'now'),
+                    (2, 2, 'A', 'm', 's', 1, x'00000000', 'backfill', 'now');
+             INSERT INTO speaker_voiceprint_rejection VALUES (1, 7), (2, 7);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let params = json!({"feed_id": 1});
+        let result = delete_feed_voiceprints(&tx, params.as_object().unwrap()).unwrap();
+        assert_eq!(result["deleted"], 1);
+        let remaining: Vec<i64> = tx
+            .prepare("SELECT id FROM speaker_voiceprint ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(remaining, vec![2]);
+        let rejections: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM speaker_voiceprint_rejection",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rejections, 1);
     }
 }

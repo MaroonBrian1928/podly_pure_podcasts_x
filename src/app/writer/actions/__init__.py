@@ -98,6 +98,9 @@ from .voiceprints import (
     assign_voiceprints_identity_action as assign_voiceprints_identity_action,
 )
 from .voiceprints import (
+    delete_feed_voiceprints_action as delete_feed_voiceprints_action,
+)
+from .voiceprints import (
     merge_speaker_identities_action as merge_speaker_identities_action,
 )
 from .voiceprints import (
