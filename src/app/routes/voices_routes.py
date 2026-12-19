@@ -615,6 +615,34 @@ def api_list_voices() -> flask.Response:
     if err is not None:
         return err
 
+    payload = _rust_voices_catalogue(feed_id_filter, identity_id_filter)
+    if payload is None:
+        payload = _voices_catalogue_python(feed_id_filter, identity_id_filter)
+    return flask.jsonify(payload)
+
+
+def _rust_voices_catalogue(
+    feed_id_filter: int | None, identity_id_filter: int | None
+) -> dict[str, Any] | None:
+    from shared.rust_sidecar import try_render_voices_catalogue
+
+    database = db.engine.url.database
+    if not database or database == ":memory:":
+        return None
+    return try_render_voices_catalogue(
+        db_path=Path(database),
+        request={
+            "feed_id": feed_id_filter,
+            "identity_id": identity_id_filter,
+            "threshold": default_unknown_group_threshold(),
+            "centroid_floor": default_unknown_group_centroid_floor(),
+        },
+    )
+
+
+def _voices_catalogue_python(
+    feed_id_filter: int | None, identity_id_filter: int | None
+) -> dict[str, Any]:
     rows = _load_voiceprint_rows()
     all_identities = (
         db.session.query(SpeakerIdentity).order_by(SpeakerIdentity.name.asc()).all()
@@ -693,19 +721,17 @@ def api_list_voices() -> flask.Response:
         for entry in sorted(feed_stats.values(), key=lambda f: f["title"].lower())
     ]
 
-    return flask.jsonify(
-        {
-            "identities": identities_payload,
-            "feeds": feeds_payload,
-            "summary": {
-                "identity_count": len(all_identities),
-                "review_count": review_count,
-                "held_count": held_count,
-                "unknown_group_count": len(unknown_groups),
-                "unknown_voiceprint_count": len(unknown_inputs),
-            },
-        }
-    )
+    return {
+        "identities": identities_payload,
+        "feeds": feeds_payload,
+        "summary": {
+            "identity_count": len(all_identities),
+            "review_count": review_count,
+            "held_count": held_count,
+            "unknown_group_count": len(unknown_groups),
+            "unknown_voiceprint_count": len(unknown_inputs),
+        },
+    }
 
 
 @voices_bp.route("/api/voices/review-queue", methods=["GET"])

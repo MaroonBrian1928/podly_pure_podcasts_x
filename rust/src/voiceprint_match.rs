@@ -351,6 +351,26 @@ fn decode_embedding(dim: i64, raw: &[u8]) -> Vec<f64> {
 pub fn run_group(args: GroupArgs) -> Result<Value> {
     let conn = Connection::open_with_flags(&args.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open voiceprint database {}", args.db.display()))?;
+    Ok(json!({
+        "groups": unknown_groups(&conn, args.threshold, args.centroid_floor)?,
+        "engine": "rust",
+    }))
+}
+
+/// Number of unknown groups the Voices routes would show.
+pub(crate) fn unknown_group_count(
+    conn: &Connection,
+    threshold: f64,
+    centroid_floor: f64,
+) -> Result<usize> {
+    Ok(unknown_groups(conn, threshold, centroid_floor)?.len())
+}
+
+fn unknown_groups(
+    conn: &Connection,
+    threshold: f64,
+    centroid_floor: f64,
+) -> Result<Vec<UnknownGroup>> {
     let mut stmt = conn.prepare(
         "SELECT sv.id, sv.post_id, sv.space, sv.dim, sv.embedding
          FROM speaker_voiceprint sv
@@ -376,9 +396,24 @@ pub fn run_group(args: GroupArgs) -> Result<Value> {
             nodes.push(node);
         }
     }
-    Ok(
-        json!({"groups": group_nodes(&nodes, args.threshold, args.centroid_floor), "engine": "rust"}),
-    )
+    Ok(group_nodes(&nodes, threshold, centroid_floor))
+}
+
+/// Slack covering f32 rounding in the screening dot product.
+const SCREEN_MARGIN: f64 = 1e-3;
+const PARALLEL_MIN_NODES: usize = 200;
+
+fn approx_dot(a: &[f32], b: &[f32]) -> f64 {
+    const LANES: usize = 8;
+    let mut acc = [0.0f32; LANES];
+    let ((ca, ta), (cb, tb)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    let tail: f32 = ta.iter().zip(tb).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.iter().zip(cb) {
+        for lane in 0..LANES {
+            acc[lane] += x[lane] * y[lane];
+        }
+    }
+    f64::from(acc.iter().sum::<f32>() + tail)
 }
 
 fn group_nodes(
@@ -416,6 +451,10 @@ fn group_nodes(
             }
         })
         .collect();
+    let approx: Vec<Vec<f32>> = units
+        .iter()
+        .map(|unit| unit.iter().map(|&x| x as f32).collect())
+        .collect();
     let mut members: Vec<Vec<usize>> = (0..nodes.len()).map(|i| vec![i]).collect();
     let mut posts: Vec<BTreeSet<i64>> = nodes.iter().map(|n| BTreeSet::from([n.1])).collect();
     let mut sums: Vec<Vec<f64>> = units.clone();
@@ -430,25 +469,68 @@ fn group_nodes(
             .push(idx);
     }
     for indices in by_space.values() {
-        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
-        for (pos, &a) in indices.iter().enumerate() {
-            for &b in &indices[pos + 1..] {
-                let dot = nodes[a]
-                    .4
-                    .iter()
-                    .zip(&nodes[b].4)
-                    .fold(0.0, |acc, (x, y)| acc + x * y);
-                let denom = norms[a] * norms[b];
-                let score = if denom <= 0.0 || !denom.is_finite() {
-                    -1.0
-                } else {
-                    (dot / denom).clamp(-1.0, 1.0)
-                };
-                if score >= threshold {
-                    pairs.push((score, a, b));
+        let scan = |range: std::ops::Range<usize>| {
+            let mut found: Vec<(f64, usize, usize)> = Vec::new();
+            for pos in range {
+                let a = indices[pos];
+                for &b in &indices[pos + 1..] {
+                    // Vectorised f32 screen; only pairs near the threshold pay for
+                    // the exact f64 score below, so the result is unchanged.
+                    if approx_dot(&approx[a], &approx[b]) < threshold - SCREEN_MARGIN {
+                        continue;
+                    }
+                    let dot = nodes[a]
+                        .4
+                        .iter()
+                        .zip(&nodes[b].4)
+                        .fold(0.0, |acc, (x, y)| acc + x * y);
+                    let denom = norms[a] * norms[b];
+                    let score = if denom <= 0.0 || !denom.is_finite() {
+                        -1.0
+                    } else {
+                        (dot / denom).clamp(-1.0, 1.0)
+                    };
+                    if score >= threshold {
+                        found.push((score, a, b));
+                    }
                 }
             }
-        }
+            found
+        };
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8);
+        let mut pairs: Vec<(f64, usize, usize)> =
+            if indices.len() < PARALLEL_MIN_NODES || workers < 2 {
+                scan(0..indices.len())
+            } else {
+                // Interleaved chunks balance the triangular workload.
+                let chunk = indices.len().div_ceil(workers * 4);
+                let ranges: Vec<_> = (0..indices.len())
+                    .step_by(chunk)
+                    .map(|start| start..(start + chunk).min(indices.len()))
+                    .collect();
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                let mut out = Vec::new();
+                                loop {
+                                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(range) = ranges.get(i) else { break };
+                                    out.extend(scan(range.clone()));
+                                }
+                                out
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap_or_default())
+                        .collect()
+                })
+            };
         pairs.sort_by(|x, y| {
             y.0.total_cmp(&x.0)
                 .then(nodes[x.1].0.cmp(&nodes[y.1].0))

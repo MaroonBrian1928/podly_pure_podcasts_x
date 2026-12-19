@@ -16,6 +16,7 @@ use std::sync::{Mutex, OnceLock};
 
 mod speaker_history;
 mod voiceprint_match;
+mod voices_catalogue;
 
 #[derive(Parser)]
 #[command(name = "podly_tools")]
@@ -58,6 +59,7 @@ struct VoicesCommand {
 enum VoicesSubcommand {
     Match(voiceprint_match::MatchArgs),
     Group(voiceprint_match::GroupArgs),
+    Catalogue(voices_catalogue::CatalogueArgs),
 }
 
 #[derive(Args)]
@@ -840,6 +842,7 @@ fn run() -> Result<()> {
         Commands::Voices(voices) => match voices.command {
             VoicesSubcommand::Match(args) => print_json(&voiceprint_match::run(args)?),
             VoicesSubcommand::Group(args) => print_json(&voiceprint_match::run_group(args)?),
+            VoicesSubcommand::Catalogue(args) => print_json(&voices_catalogue::run(args)?),
         },
         Commands::Audio(audio) => match audio.command {
             AudioSubcommand::Probe(args) => print_json(&probe_audio_path(&args.input)?),

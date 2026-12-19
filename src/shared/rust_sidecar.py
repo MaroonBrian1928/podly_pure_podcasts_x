@@ -30,6 +30,7 @@ RUST_REPEAT_AD_ENABLED_ENV = "PODLY_RUST_REPEAT_AD_ENABLED"
 RUST_VOICEPRINT_MATCH_ENABLED_ENV = "PODLY_RUST_VOICEPRINT_MATCH_ENABLED"
 RUST_VOICEPRINT_GROUP_ENABLED_ENV = "PODLY_RUST_VOICEPRINT_GROUP_ENABLED"
 RUST_SPEAKERS_ENABLED_ENV = "PODLY_RUST_SPEAKERS_ENABLED"
+RUST_VOICES_CATALOGUE_ENABLED_ENV = "PODLY_RUST_VOICES_CATALOGUE_ENABLED"
 
 # Audio operations (cut/bleep/split) re-encode the full episode and, for
 # profanity bleeping, run one ffmpeg pass per 96-window chunk serially -- an
@@ -266,6 +267,39 @@ def try_group_unknown_voiceprints(
         return groups
     except RustSidecarError:
         LOGGER.exception("Rust voiceprint grouping failed; falling back to Python")
+        return None
+
+
+def try_render_voices_catalogue(
+    *, db_path: Path, request: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Rust `GET /api/voices` payload; None means use the Python path."""
+    if not env_flag_enabled(RUST_VOICES_CATALOGUE_ENABLED_ENV, RUST_DEFAULT_ENABLED):
+        return None
+    try:
+        payload = run_podly_tools(
+            [
+                "voices",
+                "catalogue",
+                "--db",
+                str(db_path),
+                "--request-json",
+                json.dumps(request),
+            ]
+        )
+        if (
+            payload.pop("engine", None) != "rust"
+            or not {
+                "identities",
+                "feeds",
+                "summary",
+            }
+            <= payload.keys()
+        ):
+            raise RustSidecarError("voices catalogue returned an invalid payload")
+        return payload
+    except RustSidecarError:
+        LOGGER.exception("Rust voices catalogue failed; falling back to Python")
         return None
 
 
