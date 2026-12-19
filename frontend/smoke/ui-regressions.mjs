@@ -240,7 +240,7 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   await refreshed;
   check(queueCalls === 2 && !catalogueCalls, 'backfill refreshes only the queue on completion');
   await listen.first().click();
-  await page.getByText(/no ad-free clip long enough to play/).waitFor();
+  await page.getByText(/No playable clip for this speaker/).waitFor();
   check(clipCalls === 1, 'clips load on request');
   await page.route('**/api/voices/assign', (route) => route.fulfill({
     status: 409,
@@ -255,8 +255,8 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   const nameInput = page.getByRole('combobox', { name: 'Speaker name' }).first();
   await nameInput.fill('Manny');
   await page.getByRole('button', { name: 'Assign & Match' }).first().click();
-  await page.getByText('These episodes would have more than one Manny. Play each voice before you decide.').waitFor();
-  check(await page.getByLabel("They're all Manny").count() === 1, 'conflict panel offers a per-episode confirmation');
+  await page.getByText('Manny would have more than one voice in these episodes.').waitFor();
+  check(await page.getByLabel('Same person').count() === 1, 'conflict panel offers a per-episode confirmation');
   await page.getByRole('button', { name: 'Cancel' }).click();
   check(await nameInput.inputValue() === 'Manny', 'cancelling the conflict keeps the typed name');
   await page.getByRole('button', { name: 'Next', exact: true }).click();

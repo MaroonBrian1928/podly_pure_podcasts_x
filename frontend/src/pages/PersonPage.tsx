@@ -63,9 +63,9 @@ export default function PersonPage() {
             {totals.removed_share !== null && (
               <>
                 {' · '}
-                {formatPercent(totals.removed_share)} removed with ads
+                {formatPercent(totals.removed_share)} cut as ads
                 <span className="text-gray-500">
-                  {' '}({plural(totals.removed_known_episodes, 'episode')} measured)
+                  {' '}({plural(totals.removed_known_episodes, 'episode')})
                 </span>
               </>
             )}
@@ -75,7 +75,6 @@ export default function PersonPage() {
 
       <PersonSpeechSearch
         identityId={id}
-        name={data?.identity.name ?? 'This person'}
         onActiveChange={onSearchActive}
       />
 
@@ -95,9 +94,8 @@ export default function PersonPage() {
         <>
           {coverage && coverage.episodes_with_voices < coverage.processed_episodes && (
             <p className="text-xs text-gray-500">
-              Podly has voice data for {coverage.episodes_with_voices} of{' '}
-              {plural(coverage.processed_episodes, 'processed episode')}. These numbers leave out the
-              other {coverage.processed_episodes - coverage.episodes_with_voices}.
+              Voice data for {coverage.episodes_with_voices} of{' '}
+              {plural(coverage.processed_episodes, 'processed episode')}.
             </p>
           )}
 
@@ -135,7 +133,7 @@ export default function PersonPage() {
             <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-600">Episodes</h2>
             {data.appearances.length === 0 ? (
               <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-500">
-                No episodes with this much speaking time.
+                No episodes match this filter.
               </div>
             ) : (
               <ul className="space-y-2">

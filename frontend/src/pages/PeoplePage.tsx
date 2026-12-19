@@ -14,7 +14,7 @@ export default function PeoplePage() {
     <div className="space-y-4">
       <div>
         <h1 className="text-xl font-semibold text-gray-900">People</h1>
-        <p className="text-sm text-gray-600">People Podly has identified by voice in your shows.</p>
+        <p className="text-sm text-gray-600">Speakers identified in your shows.</p>
       </div>
       {isLoading && <p className="text-sm text-gray-500">Loading people…</p>}
       {isError && (
@@ -27,7 +27,7 @@ export default function PeoplePage() {
       )}
       {data && data.length === 0 && (
         <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-600">
-          Podly hasn't identified anyone in your shows yet.
+          No speakers identified yet.
         </div>
       )}
       {data && data.length > 0 && (
