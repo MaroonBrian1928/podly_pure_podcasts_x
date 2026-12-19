@@ -8,13 +8,13 @@ import threading
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from urllib.parse import quote
 
 import flask
 from flask import Blueprint, jsonify, request
 from sqlalchemy import func
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import defer, load_only
 
 from app.auth.guards import require_admin
 from app.cut_stats import rebuild_recorded_windows
@@ -142,13 +142,32 @@ def _serialize_appearance(
     }
 
 
-def _unknown_cluster_nodes(
-    rows: Sequence[tuple[SpeakerVoiceprint, Post, Feed, SpeakerIdentity | None]],
-) -> list[UnknownClusterNode]:
+class _UnknownInput(NamedTuple):
+    id: int
+    post_id: int
+    speaker_label: str
+    space: str
+    dim: int
+    embedding: bytes
+
+
+def _load_unknown_inputs() -> tuple[_UnknownInput, ...]:
+    vp = SpeakerVoiceprint
+    rows = (
+        db.session.query(
+            vp.id, vp.post_id, vp.speaker_label, vp.space, vp.dim, vp.embedding
+        )
+        .join(Post, vp.post_id == Post.id)
+        .join(Feed, Post.feed_id == Feed.id)
+        .filter((vp.match_status == "unknown") | vp.match_status.is_(None))
+        .order_by(vp.id)
+    )
+    return tuple(_UnknownInput(*row) for row in rows)
+
+
+def _unknown_cluster_nodes(rows: Sequence[_UnknownInput]) -> list[UnknownClusterNode]:
     nodes: list[UnknownClusterNode] = []
-    for vp, _post, _feed, _identity in rows:
-        if vp.match_status not in (None, "unknown"):
-            continue
+    for vp in rows:
         try:
             vec = unpack_embedding(vp.embedding, int(vp.dim))
         except ValueError:
@@ -167,33 +186,32 @@ def _unknown_cluster_nodes(
 
 
 def _group_unknown(
-    rows: Sequence[tuple[SpeakerVoiceprint, Post, Feed, SpeakerIdentity | None]],
+    rows: tuple[_UnknownInput, ...],
     threshold: float,
 ) -> list[UnknownVoiceGroup]:
     """Group unknown voiceprints, in the Rust sidecar when available."""
-    unknown = [
-        (int(vp.id), vp.created_at)
-        for vp, _post, _feed, _identity in rows
-        if vp.match_status in (None, "unknown")
-    ]
-    cache_key = (float(threshold), tuple(sorted(unknown, key=lambda item: item[0])))
+    cache_key = (threshold, rows)
+    # Concurrent first loads should only launch one sidecar for this snapshot.
     with _unknown_group_cache_lock:
         cached = _unknown_group_cache.get(cache_key)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            return cached
 
-    nodes = _unknown_cluster_nodes(rows)
-    groups = _rust_group_unknown(threshold)
-    # The sidecar reads the database separately; if a backfill changed the
-    # unknown set since `rows` were loaded, its groups could hold voiceprints
-    # this response never shows, so group the loaded rows instead.
-    loaded_ids = {node.voiceprint_id for node in nodes}
-    if (
-        groups is None
-        or {vp_id for group in groups for vp_id in group.voiceprint_ids} != loaded_ids
-    ):
-        groups = group_unknown_voiceprints(nodes, threshold=threshold)
-    with _unknown_group_cache_lock:
+        groups = _rust_group_unknown(threshold)
+        # The sidecar reads the database separately; if a backfill changed the
+        # unknown set since `rows` were loaded, its groups could hold voiceprints
+        # this response never shows, so group the loaded rows instead.
+        loaded_ids = {
+            vp.id for vp in rows if vp.dim > 0 and len(vp.embedding) == vp.dim * 4
+        }
+        if (
+            groups is None
+            or {vp_id for group in groups for vp_id in group.voiceprint_ids}
+            != loaded_ids
+        ):
+            groups = group_unknown_voiceprints(
+                _unknown_cluster_nodes(rows), threshold=threshold
+            )
         if len(_unknown_group_cache) >= _UNKNOWN_GROUP_CACHE_SIZE:
             _unknown_group_cache.pop(next(iter(_unknown_group_cache)))
         _unknown_group_cache[cache_key] = groups
@@ -245,22 +263,36 @@ def _appearance_voiceprint_ids(
     return {vp_id for _, vp_id in best.values()}
 
 
-def _load_voiceprint_rows() -> list[
-    tuple[SpeakerVoiceprint, Post, Feed, SpeakerIdentity | None]
-]:
-    rows = (
+def _load_voiceprint_rows(
+    *, ids: set[int] | None = None, with_clips: bool = False
+) -> list[tuple[SpeakerVoiceprint, Post, Feed, SpeakerIdentity | None]]:
+    query = (
         db.session.query(SpeakerVoiceprint, Post, Feed, SpeakerIdentity)
         .join(Post, SpeakerVoiceprint.post_id == Post.id)
         .join(Feed, Post.feed_id == Feed.id)
         .outerjoin(SpeakerIdentity, SpeakerVoiceprint.identity_id == SpeakerIdentity.id)
-        .options(defer(Post.transcript_word_timestamps))
+        .options(
+            defer(Post.transcript_word_timestamps)
+            if with_clips
+            else load_only(Post.id, Post.guid, Post.title, Post.release_date),
+            load_only(Feed.id, Feed.title),
+        )
         .order_by(
             Post.release_date.desc(),
             SpeakerVoiceprint.post_id.desc(),
             SpeakerVoiceprint.id.asc(),
         )
-        .all()
     )
+    if ids is None:
+        rows = query.filter(
+            SpeakerVoiceprint.match_status.in_(("verified", "auto"))
+        ).all()
+    else:
+        rows = [
+            row
+            for batch in _chunked_ints(ids)
+            for row in query.filter(SpeakerVoiceprint.id.in_(batch)).all()
+        ]
     return [(row[0], row[1], row[2], row[3]) for row in rows]
 
 
@@ -529,6 +561,19 @@ def _parse_threshold_arg() -> tuple[float, flask.Response | None]:
     return value, None
 
 
+def _review_ids() -> list[int]:
+    return [
+        vp_id
+        for (vp_id,) in (
+            db.session.query(SpeakerVoiceprint.id)
+            .join(Post, SpeakerVoiceprint.post_id == Post.id)
+            .join(Feed, Post.feed_id == Feed.id)
+            .filter(SpeakerVoiceprint.match_status == "review")
+            .order_by(Post.release_date.desc(), Post.id.desc(), SpeakerVoiceprint.id)
+        )
+    ]
+
+
 @voices_bp.route("/api/voices", methods=["GET"])
 def api_list_voices() -> flask.Response:
     """Catalogue view: every identity with its appearances, filterable by identity or feed."""
@@ -547,21 +592,22 @@ def api_list_voices() -> flask.Response:
     all_identities = (
         db.session.query(SpeakerIdentity).order_by(SpeakerIdentity.name.asc()).all()
     )
-    post_ids = {int(post.id) for _, post, _, _ in rows}
+    appearance_ids = _appearance_voiceprint_ids(rows)
+    post_ids = {
+        int(post.id)
+        for vp, post, feed, _ in rows
+        if vp.id in appearance_ids
+        and (feed_id_filter is None or feed.id == feed_id_filter)
+        and (identity_id_filter is None or vp.identity_id == identity_id_filter)
+    }
     talk_seconds_map = _talk_seconds_by_post_label(post_ids)
 
     appearances_by_identity: dict[int, list[dict[str, Any]]] = defaultdict(list)
     feed_stats: dict[int, dict[str, Any]] = {}
-    review_count = 0
-    unknown_vp_count = 0
-    appearance_ids = _appearance_voiceprint_ids(rows)
+    unknown_inputs = _load_unknown_inputs()
+    review_count = len(_review_ids())
 
     for vp, post, feed, identity in rows:
-        if vp.match_status == "review":
-            review_count += 1
-        elif vp.match_status in (None, "unknown"):
-            unknown_vp_count += 1
-
         if identity is None or int(vp.id) not in appearance_ids:
             continue
         if feed_id_filter is not None and int(feed.id) != feed_id_filter:
@@ -584,7 +630,7 @@ def api_list_voices() -> flask.Response:
         f_entry["voice_ids"].add(int(identity.id))
         f_entry["appearance_count"] += 1
 
-    unknown_groups = _group_unknown(rows, default_unknown_group_threshold())
+    unknown_groups = _group_unknown(unknown_inputs, default_unknown_group_threshold())
 
     identities_payload: list[dict[str, Any]] = []
     for identity in all_identities:
@@ -627,7 +673,7 @@ def api_list_voices() -> flask.Response:
                 "identity_count": len(all_identities),
                 "review_count": review_count,
                 "unknown_group_count": len(unknown_groups),
-                "unknown_voiceprint_count": unknown_vp_count,
+                "unknown_voiceprint_count": len(unknown_inputs),
             },
         }
     )
@@ -635,7 +681,7 @@ def api_list_voices() -> flask.Response:
 
 @voices_bp.route("/api/voices/review-queue", methods=["GET"])
 def api_voices_review_queue() -> flask.Response:
-    """Return 'review' cards and similarity-grouped 'unknown' cards with playable clips."""
+    """With limit, page suggestions then unknown groups and defer clips to /clips."""
     _, auth_error = require_admin("review speaker voices")
     if auth_error is not None:
         return auth_error
@@ -644,41 +690,74 @@ def api_voices_review_queue() -> flask.Response:
     if err is not None:
         return err
 
-    rows = _load_voiceprint_rows()
-    by_vp_id = {
-        int(vp.id): (vp, post, feed, identity) for vp, post, feed, identity in rows
-    }
+    limit, err = _parse_optional_int_arg("limit")
+    if err is not None:
+        return err
+    offset, err = _parse_optional_int_arg("offset")
+    if err is not None:
+        return err
+    offset = offset or 0
+    if (
+        (limit is not None and not 1 <= limit <= 100)
+        or offset < 0
+        or (offset and limit is None)
+    ):
+        return flask.make_response(
+            jsonify({"error": "Use limit 1–100 and a nonnegative offset."}), 400
+        )
 
-    review_rows = [
-        (vp, post, feed, identity)
-        for vp, post, feed, identity in rows
-        if vp.match_status == "review"
-    ]
-    unknown_groups = _group_unknown(rows, threshold)
+    review_ids = _review_ids()
+    unknown_inputs = _load_unknown_inputs()
+    unknown_groups = _group_unknown(unknown_inputs, threshold)
+    review_count = len(review_ids)
+    group_count = len(unknown_groups)
+    if limit is not None:
+        end = offset + limit
+        review_ids = review_ids[offset:end]
+        unknown_groups = unknown_groups[
+            max(0, offset - review_count) : max(0, end - review_count)
+        ]
 
-    needed_post_ids: set[int] = {int(post.id) for _, post, _, _ in review_rows}
+    ids = set(review_ids)
     for group in unknown_groups:
-        needed_post_ids.update(group.post_ids)
-
+        ids.update(group.voiceprint_ids)
+    rows = _load_voiceprint_rows(ids=ids, with_clips=limit is None)
+    by_vp_id = {int(row[0].id): row for row in rows}
+    if (
+        ids != by_vp_id.keys()
+        or any(by_vp_id[i][0].match_status != "review" for i in review_ids)
+        or any(
+            by_vp_id[i][0].match_status not in (None, "unknown")
+            for group in unknown_groups
+            for i in group.voiceprint_ids
+        )
+    ):
+        return flask.make_response(jsonify({"error": "Queue changed, retry."}), 409)
+    review_rows = [by_vp_id[i] for i in review_ids]
+    needed_post_ids = {int(post.id) for _, post, _, _ in rows}
     talk_seconds_map = _talk_seconds_by_post_label(needed_post_ids)
-    transcript_ends_by_post = _transcript_end_by_post(needed_post_ids)
-    removed_windows_cache: dict[int, list[tuple[float, float]]] = {}
-    audio_processor = AudioProcessor(
-        config=runtime_config,
-        logger=logger,
-        db_session=db.session,
-    )
+    if limit is None:
+        transcript_ends_by_post = _transcript_end_by_post(needed_post_ids)
+        removed_windows_cache: dict[int, list[tuple[float, float]]] = {}
+        audio_processor = AudioProcessor(
+            config=runtime_config, logger=logger, db_session=db.session
+        )
+
+    def card_clips(
+        items: list[tuple[SpeakerVoiceprint, Post, Feed]],
+    ) -> list[dict[str, Any]] | None:
+        if limit is not None:
+            return None
+        return _clips_for_group_appearances(
+            items,
+            transcript_ends_by_post,
+            removed_windows_cache,
+            audio_processor=audio_processor,
+        )
 
     review_cards: list[dict[str, Any]] = []
     for vp, post, feed, identity in review_rows:
         appearance = _serialize_appearance(vp, post, feed, talk_seconds_map)
-        clips = _clips_for_group_appearances(
-            [(vp, post, feed)],
-            transcript_ends_by_post,
-            removed_windows_cache,
-            max_clips=3,
-            audio_processor=audio_processor,
-        )
         review_cards.append(
             {
                 "card_id": f"review-{vp.id}",
@@ -695,7 +774,7 @@ def api_voices_review_queue() -> flask.Response:
                 "episode_count": 1,
                 "feed_count": 1,
                 "appearances": [appearance],
-                "clips": clips,
+                "clips": card_clips([(vp, post, feed)]),
             }
         )
 
@@ -705,21 +784,11 @@ def api_voices_review_queue() -> flask.Response:
         appearances: list[dict[str, Any]] = []
         feed_ids: set[int] = set()
         for vp_id in group.voiceprint_ids:
-            entry = by_vp_id.get(vp_id)
-            if entry is None:
-                continue
-            vp, post, feed, _ = entry
+            vp, post, feed, _ = by_vp_id[vp_id]
             group_tuples.append((vp, post, feed))
             appearances.append(_serialize_appearance(vp, post, feed, talk_seconds_map))
             feed_ids.add(int(feed.id))
 
-        clips = _clips_for_group_appearances(
-            group_tuples,
-            transcript_ends_by_post,
-            removed_windows_cache,
-            max_clips=3,
-            audio_processor=audio_processor,
-        )
         unknown_cards.append(
             {
                 "card_id": f"unknown-{group.group_number}",
@@ -730,7 +799,7 @@ def api_voices_review_queue() -> flask.Response:
                 "episode_count": len(group.post_ids),
                 "feed_count": len(feed_ids),
                 "appearances": appearances,
-                "clips": clips,
+                "clips": card_clips(group_tuples),
             }
         )
 
@@ -743,6 +812,12 @@ def api_voices_review_queue() -> flask.Response:
 
     return flask.jsonify(
         {
+            "summary": {
+                "identity_count": len(identities),
+                "review_count": review_count,
+                "unknown_group_count": group_count,
+                "unknown_voiceprint_count": len(unknown_inputs),
+            },
             "review_cards": review_cards,
             "unknown_groups": unknown_cards,
             "identities": identities,
@@ -812,6 +887,23 @@ def api_voices_reject() -> flask.Response:
     return flask.jsonify(res.data or {"updated": 0})
 
 
+@voices_bp.route("/api/voices/clips", methods=["POST"])
+def api_voice_card_clips() -> flask.Response:
+    """Sample the exact membership shown on the card, even during backfill."""
+    _, auth_error = require_admin("listen to speaker clips")
+    if auth_error is not None:
+        return auth_error
+    payload = request.get_json(silent=True)
+    ids = payload.get("voiceprint_ids") if isinstance(payload, dict) else None
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or any(type(i) is not int or not 0 < i < 2**63 for i in ids)
+    ):
+        return flask.make_response(jsonify({"error": "Invalid voiceprint_ids."}), 400)
+    return _voiceprint_clips(set(ids))
+
+
 @voices_bp.route("/api/voices/voiceprints/<int:voiceprint_id>/clips", methods=["GET"])
 def api_voiceprint_clips(voiceprint_id: int) -> flask.Response:
     """Playable clips for one appearance, so catalogue matches can be checked by ear."""
@@ -819,26 +911,36 @@ def api_voiceprint_clips(voiceprint_id: int) -> flask.Response:
     if auth_error is not None:
         return auth_error
 
-    row = (
-        db.session.query(SpeakerVoiceprint, Post, Feed)
-        .join(Post, SpeakerVoiceprint.post_id == Post.id)
-        .join(Feed, Post.feed_id == Feed.id)
-        .filter(SpeakerVoiceprint.id == voiceprint_id)
-        .first()
-    )
-    if row is None:
+    return _voiceprint_clips({voiceprint_id}, voiceprint_id=voiceprint_id)
+
+
+def _voiceprint_clips(ids: set[int], **metadata: int) -> flask.Response:
+    rows = [
+        (vp, post, feed)
+        for batch in _chunked_ints(ids)
+        for vp, post, feed in (
+            db.session.query(SpeakerVoiceprint, Post, Feed)
+            .join(Post, SpeakerVoiceprint.post_id == Post.id)
+            .join(Feed, Post.feed_id == Feed.id)
+            .options(
+                defer(Post.transcript_word_timestamps), load_only(Feed.id, Feed.title)
+            )
+            .filter(SpeakerVoiceprint.id.in_(batch))
+            .all()
+        )
+    ]
+    if len(rows) != len(ids):
         return flask.make_response(jsonify({"error": "Voiceprint not found."}), 404)
-    vp, post, feed = row
     clips = _clips_for_group_appearances(
-        [(vp, post, feed)],
-        _transcript_end_by_post({int(post.id)}),
+        rows,
+        _transcript_end_by_post({int(post.id) for _, post, _ in rows}),
         {},
         max_clips=3,
         audio_processor=AudioProcessor(
             config=runtime_config, logger=logger, db_session=db.session
         ),
     )
-    return flask.jsonify({"voiceprint_id": int(vp.id), "clips": clips})
+    return flask.jsonify({**metadata, "clips": clips})
 
 
 @voices_bp.route("/api/voices/guess-name", methods=["POST"])

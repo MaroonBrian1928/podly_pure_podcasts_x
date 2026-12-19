@@ -1433,7 +1433,7 @@ def test_writer_rejects_stale_backfill_and_rejected_match(tmp_path: Path) -> Non
 
 
 def test_rust_grouping_matches_python_on_same_database(tmp_path: Path) -> None:
-    from app.routes.voices_routes import _load_voiceprint_rows, _unknown_cluster_nodes
+    from app.routes.voices_routes import _load_unknown_inputs, _unknown_cluster_nodes
     from podcast_processor.voiceprints import group_unknown_voiceprints
     from shared.rust_sidecar import try_group_unknown_voiceprints
 
@@ -1470,7 +1470,7 @@ def test_rust_grouping_matches_python_on_same_database(tmp_path: Path) -> None:
         expected = [
             (g.group_number, g.space, list(g.voiceprint_ids), list(g.post_ids))
             for g in group_unknown_voiceprints(
-                _unknown_cluster_nodes(_load_voiceprint_rows()), threshold=0.8
+                _unknown_cluster_nodes(_load_unknown_inputs()), threshold=0.8
             )
         ]
         with patch.dict(

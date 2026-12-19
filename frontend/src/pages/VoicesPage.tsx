@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import NameAssignForm from '../components/NameAssignForm';
@@ -188,6 +188,30 @@ function useClipPlayer(): ClipPlayerState {
   );
 
   return { activeClipKey, isPlaying, progress, playClip, stopClip };
+}
+
+function CardClips({ card, player }: {
+  card: VoiceReviewCard | VoiceUnknownGroupCard;
+  player: ClipPlayerState;
+}) {
+  const [requested, setRequested] = useState(false);
+  const { data, isFetching, isError, refetch } = useQuery({
+    queryKey: ['voices', 'clips', card.voiceprint_ids],
+    queryFn: () => voicesApi.getCardClips(card.voiceprint_ids),
+    enabled: requested,
+  });
+  const clips = card.clips ?? data;
+  if (clips) return <ClipList cardId={card.card_id} clips={clips} player={player} />;
+  return (
+    <button
+      type="button"
+      className="text-sm font-medium text-blue-600 hover:underline disabled:opacity-50"
+      disabled={isFetching}
+      onClick={() => isError ? void refetch() : setRequested(true)}
+    >
+      {isFetching ? 'Loading clips…' : isError ? 'Retry loading clips' : 'Listen to clips'}
+    </button>
+  );
 }
 
 function ClipList({
@@ -495,6 +519,13 @@ function AppearanceTableRow({
   );
 }
 
+const desktopQuery = '(min-width: 40rem)';
+function subscribeDesktop(onChange: () => void) {
+  const query = window.matchMedia(desktopQuery);
+  query.addEventListener('change', onChange);
+  return () => query.removeEventListener('change', onChange);
+}
+
 function AppearanceRows({
   rows,
   lead,
@@ -504,51 +535,67 @@ function AppearanceRows({
   lead: 'show' | 'identity';
   check?: RowCheck;
 }) {
+  const desktop = useSyncExternalStore(subscribeDesktop, () => window.matchMedia(desktopQuery).matches);
+  const [expanded, setExpanded] = useState(false);
+  const visibleRows = expanded ? rows : rows.slice(0, 10);
   const leadLabel = lead === 'show' ? 'Show' : 'Identity';
   const leadValue = (row: AppearanceRow) =>
     lead === 'show' ? row.feed_title : row.identity_name ?? '';
   return (
     <>
-      <ul className="divide-y divide-gray-200 sm:hidden">
-        {rows.map((row) => (
-          <AppearanceListItem
-            key={row.voiceprint_id}
-            row={row}
-            lead={leadValue(row)}
-            check={check}
-          />
-        ))}
-      </ul>
-      <div className="hidden overflow-x-auto sm:block">
-        <table className="min-w-full divide-y divide-gray-200 text-sm">
-          <thead>
-            <tr className="bg-gray-50/50 text-left text-xs font-medium text-gray-600">
-              <th className="px-4 py-2">{leadLabel}</th>
-              <th className="px-4 py-2">Episode</th>
-              <th className="px-4 py-2">Date</th>
-              <th className="px-4 py-2">Label</th>
-              <th className="px-4 py-2 text-right">Talk time</th>
-              <th className="px-4 py-2 text-right">Match</th>
-              {check && (
-                <th className="px-4 py-2 text-right">
-                  <span className="sr-only">Listen</span>
-                </th>
-              )}
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-200">
-            {rows.map((row) => (
-              <AppearanceTableRow
-                key={row.voiceprint_id}
-                row={row}
-                lead={leadValue(row)}
-                leadIsShow={lead === 'show'}
-                check={check}
-              />
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {!desktop ? (
+        <ul className="divide-y divide-gray-200">
+          {visibleRows.map((row) => (
+            <AppearanceListItem
+              key={row.voiceprint_id}
+              row={row}
+              lead={leadValue(row)}
+              check={check}
+            />
+          ))}
+        </ul>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-gray-200 text-sm">
+            <thead>
+              <tr className="bg-gray-50/50 text-left text-xs font-medium text-gray-600">
+                <th className="px-4 py-2">{leadLabel}</th>
+                <th className="px-4 py-2">Episode</th>
+                <th className="px-4 py-2">Date</th>
+                <th className="px-4 py-2">Label</th>
+                <th className="px-4 py-2 text-right">Talk time</th>
+                <th className="px-4 py-2 text-right">Match</th>
+                {check && (
+                  <th className="px-4 py-2 text-right">
+                    <span className="sr-only">Listen</span>
+                  </th>
+                )}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-200">
+              {visibleRows.map((row) => (
+                <AppearanceTableRow
+                  key={row.voiceprint_id}
+                  row={row}
+                  lead={leadValue(row)}
+                  leadIsShow={lead === 'show'}
+                  check={check}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {rows.length > 10 && (
+        <button
+          type="button"
+          className="px-4 py-2 text-sm font-medium text-blue-600 hover:underline"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? 'Show fewer' : `Show all ${rows.length} appearances`}
+        </button>
+      )}
     </>
   );
 }
@@ -621,7 +668,7 @@ function ReviewVoiceCard({
         </div>
       </div>
 
-      <ClipList cardId={card.card_id} clips={card.clips} player={player} />
+      <CardClips card={card} player={player} />
 
       <NameAssignForm
         identities={identities}
@@ -696,7 +743,7 @@ function UnknownGroupCard({
         </ul>
       )}
 
-      <ClipList cardId={card.card_id} clips={card.clips} player={player} />
+      <CardClips card={card} player={player} />
 
       <NameAssignForm
         identities={identities}
@@ -876,9 +923,19 @@ function IdentityCatalogueCard({
   );
 }
 
+const PAGE_SIZE = 20;
+
 export default function VoicesPage() {
   const queryClient = useQueryClient();
   const player = useClipPlayer();
+  const [offset, setOffset] = useState(0);
+  const queueTop = useRef<HTMLDivElement>(null);
+  function changePage(nextOffset: number) {
+    player.stopClip();
+    queueTop.current?.scrollIntoView({ block: 'start' });
+    setOffset(nextOffset);
+  }
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('review');
   const [catalogueView, setCatalogueView] = useState<CatalogueView>('identity');
   const [selectedFeedId, setSelectedFeedId] = useState<string>('');
@@ -891,6 +948,7 @@ export default function VoicesPage() {
   } = useQuery({
     queryKey: ['voices', 'catalogue'],
     queryFn: () => voicesApi.getCatalogue(),
+    enabled: activeTab === 'catalogue',
   });
 
   const {
@@ -898,8 +956,9 @@ export default function VoicesPage() {
     isLoading: queueLoading,
     error: queueError,
   } = useQuery({
-    queryKey: ['voices', 'review-queue'],
-    queryFn: () => voicesApi.getReviewQueue(),
+    queryKey: ['voices', 'review-queue', offset],
+    queryFn: () => voicesApi.getReviewQueue({ limit: PAGE_SIZE, offset }),
+    enabled: activeTab === 'review',
   });
 
   const { data: backfillStatus } = useQuery({
@@ -912,8 +971,7 @@ export default function VoicesPage() {
     void queryClient.invalidateQueries({ queryKey: ['voices'] });
   }, [queryClient]);
 
-  // Backfill writes voiceprints in the background; reload the catalogue and
-  // queue whenever its progress moves, including runs that finish between polls.
+  // Refresh once on completion, including runs that finish between polls.
   const backfillProgressKey = backfillStatus
     ? `${backfillStatus.running}:${backfillStatus.done}:${backfillStatus.failed}:${backfillStatus.total ?? ''}`
     : null;
@@ -922,11 +980,11 @@ export default function VoicesPage() {
     if (backfillProgressKey === null) return;
     const previous = lastBackfillProgressKey.current;
     lastBackfillProgressKey.current = backfillProgressKey;
-    if (previous !== null && previous !== backfillProgressKey) {
+    if (!backfillStatus?.running && previous !== null && previous !== backfillProgressKey) {
       void queryClient.invalidateQueries({ queryKey: ['voices', 'catalogue'] });
       void queryClient.invalidateQueries({ queryKey: ['voices', 'review-queue'] });
     }
-  }, [backfillProgressKey, queryClient]);
+  }, [backfillProgressKey, backfillStatus?.running, queryClient]);
 
   const assignMutation = useMutation({
     mutationFn: voicesApi.assignIdentity,
@@ -1050,9 +1108,10 @@ export default function VoicesPage() {
     );
   }, [filteredIdentities]);
 
-  const queueCount =
-    (reviewQueue?.review_cards.length ?? catalogue?.summary.review_count ?? 0) +
-    (reviewQueue?.unknown_groups.length ?? catalogue?.summary.unknown_group_count ?? 0);
+  const summary = activeTab === 'catalogue'
+    ? catalogue?.summary ?? reviewQueue?.summary
+    : reviewQueue?.summary ?? catalogue?.summary;
+  const queueCount = (summary?.review_count ?? 0) + (summary?.unknown_group_count ?? 0);
 
   const identities = reviewQueue?.identities ?? catalogue?.identities ?? [];
 
@@ -1094,30 +1153,30 @@ export default function VoicesPage() {
         </p>
       )}
 
-      {catalogue?.summary && (
+      {summary && (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <div className="rounded-lg border border-gray-200 bg-surface px-4 py-3">
             <div className="text-xs text-gray-500">Known voices</div>
             <div className="mt-1 text-lg font-semibold tabular-nums text-gray-900">
-              {catalogue.summary.identity_count}
+              {summary.identity_count}
             </div>
           </div>
           <div className="rounded-lg border border-gray-200 bg-surface px-4 py-3">
             <div className="text-xs text-gray-500">Review suggestions</div>
             <div className="mt-1 text-lg font-semibold tabular-nums text-gray-900">
-              {catalogue.summary.review_count}
+              {summary.review_count}
             </div>
           </div>
           <div className="rounded-lg border border-gray-200 bg-surface px-4 py-3">
             <div className="text-xs text-gray-500">Unknown voice groups</div>
             <div className="mt-1 text-lg font-semibold tabular-nums text-gray-900">
-              {catalogue.summary.unknown_group_count}
+              {summary.unknown_group_count}
             </div>
           </div>
           <div className="rounded-lg border border-gray-200 bg-surface px-4 py-3">
             <div className="text-xs text-gray-500">Unmatched voiceprints</div>
             <div className="mt-1 text-lg font-semibold tabular-nums text-gray-900">
-              {catalogue.summary.unknown_voiceprint_count}
+              {summary.unknown_voiceprint_count}
             </div>
           </div>
         </div>
@@ -1145,12 +1204,12 @@ export default function VoicesPage() {
           }`}
         >
           Catalogue
-          {catalogue ? ` (${catalogue.identities.length})` : ''}
+          {summary ? ` (${summary.identity_count})` : ''}
         </button>
       </div>
 
       {activeTab === 'review' && (
-        <div className="space-y-6">
+        <div ref={queueTop} className="space-y-6">
           {queueLoading && (
             <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-500">
               Loading review queue…
@@ -1163,6 +1222,7 @@ export default function VoicesPage() {
           )}
 
           {reviewQueue &&
+            offset === 0 &&
             reviewQueue.review_cards.length === 0 &&
             reviewQueue.unknown_groups.length === 0 && (
               <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-600">
@@ -1173,7 +1233,7 @@ export default function VoicesPage() {
           {reviewQueue && reviewQueue.review_cards.length > 0 && (
             <section className="space-y-3">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-600">
-                Review suggestions ({reviewQueue.review_cards.length})
+                Review suggestions ({reviewQueue.summary.review_count})
               </h2>
               <div className="space-y-3">
                 {reviewQueue.review_cards.map((card) => (
@@ -1198,7 +1258,7 @@ export default function VoicesPage() {
           {reviewQueue && reviewQueue.unknown_groups.length > 0 && (
             <section className="space-y-3">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-600">
-                Unknown voices ({reviewQueue.unknown_groups.length})
+                Unknown voices ({reviewQueue.summary.unknown_group_count})
               </h2>
               <div className="space-y-3">
                 {reviewQueue.unknown_groups.map((card) => (
@@ -1217,6 +1277,29 @@ export default function VoicesPage() {
                 ))}
               </div>
             </section>
+          )}
+          {(offset > 0 || queueCount > PAGE_SIZE) && (
+            <nav aria-label="Review queue pages" className="flex items-center justify-between text-sm">
+              <button
+                type="button"
+                className="text-blue-600 disabled:text-gray-400"
+                disabled={!offset}
+                onClick={() => changePage(Math.max(0, offset - PAGE_SIZE))}
+              >
+                Previous
+              </button>
+              {reviewQueue && (offset >= queueCount
+                ? 'No more voices on this page'
+                : `${offset + 1}–${Math.min(offset + PAGE_SIZE, queueCount)} of ${queueCount}`)}
+              <button
+                type="button"
+                className="text-blue-600 disabled:text-gray-400"
+                disabled={!reviewQueue || offset + PAGE_SIZE >= queueCount}
+                onClick={() => changePage(offset + PAGE_SIZE)}
+              >
+                Next
+              </button>
+            </nav>
           )}
         </div>
       )}
