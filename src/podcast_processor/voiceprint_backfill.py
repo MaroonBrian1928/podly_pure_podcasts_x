@@ -188,7 +188,8 @@ def eligible_posts(
         query = query.filter(Post.feed_id == feed_id)
     if post_id is not None:
         query = query.filter(Post.id == post_id)
-    query = query.order_by(Post.id)
+    # Newest episodes first: they are the ones people open soonest.
+    query = query.order_by(Post.release_date.desc().nullslast(), Post.id.desc())
     if limit is not None:
         query = query.limit(limit)
     return [int(row[0]) for row in query.all()]

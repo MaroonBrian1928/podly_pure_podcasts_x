@@ -199,10 +199,10 @@ def test_eligible_posts_skip_done_resume_and_filters(tmp_path, monkeypatch):
             )
         )
         db.session.commit()
-        assert backfill.eligible_posts() == [p2.id, p3.id]
+        assert backfill.eligible_posts() == [p3.id, p2.id]
         assert backfill.eligible_posts(feed_id=feed.id) == [p2.id]
         assert backfill.eligible_posts(post_id=p3.id) == [p3.id]
-        assert backfill.eligible_posts(limit=1) == [p2.id]
+        assert backfill.eligible_posts(limit=1) == [p3.id]
         assert backfill.backfill_post(p1.id) == "already_done"
 
 
@@ -647,3 +647,27 @@ def test_backfill_post_rechecks_the_show_after_waiting(tmp_path, monkeypatch):
         monkeypatch.setattr(backfill, "_wait_for_idle", admin_switches_show_off)
         assert backfill.backfill_post(post.id) == "voiceprints_off"
     assert uploads == []
+
+
+def test_eligible_posts_are_newest_release_first(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.setattr(
+        backfill.runtime_config,
+        "whisper",
+        RemoteWhisperConfig(api_key="k", base_url="http://remote.invalid", diarize=True),
+        raising=False,
+    )
+    app = _make_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="F", rss_url="https://example.com/f.xml", voiceprints_enabled=True)
+        db.session.add(feed)
+        db.session.flush()
+        old = _seed_post(feed, 1, release_date=datetime(2026, 1, 1))
+        undated = _seed_post(feed, 2)
+        new = _seed_post(feed, 3, release_date=datetime(2026, 12, 1))
+        middle = _seed_post(feed, 4, release_date=datetime(2026, 6, 1))
+        db.session.commit()
+
+        assert backfill.eligible_posts() == [new.id, middle.id, old.id, undated.id]
