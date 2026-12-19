@@ -162,7 +162,7 @@ export default function PersonSpeechSearch({ identityId }: { identityId: number 
                         </button>
                       ) : (
                         <span className="min-w-[5.5rem] flex-shrink-0 text-xs text-gray-500">
-                          Cut from the episode
+                          {result.cut ? 'Cut from the episode' : 'Timing not available'}
                         </span>
                       )}
                       <div className="min-w-0 flex-1">

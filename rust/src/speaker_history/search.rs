@@ -103,6 +103,22 @@ fn processed_range(post: &PostRow, start: f64, end: f64) -> Option<Interval> {
     map_original_range_to_processed(start, end, &windows)
 }
 
+/// True only when known cut windows remove the whole span from the processed audio.
+fn is_cut(post: &PostRow, start: f64, end: f64) -> bool {
+    if post
+        .processed_audio_path
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    parse_cut_windows(
+        post.removed_ad_windows.as_deref(),
+        post.original_duration_seconds,
+    )
+    .is_some_and(|windows| map_original_range_to_processed(start, end, &windows).is_none())
+}
+
 pub(crate) fn run(conn: &Connection, request: &Value) -> Result<Value> {
     let identity_id = request_i64(request, "identity_id")?;
     let feed_ids = request_feed_ids(request)?;
@@ -177,6 +193,7 @@ pub(crate) fn run(conn: &Connection, request: &Value) -> Result<Value> {
                     "original_end": json_f64(round3(end)),
                     "processed_start": processed.map(|p| json_f64(p.0)),
                     "processed_end": processed.map(|p| json_f64(p.1)),
+                    "cut": processed.is_none() && is_cut(post, start, end),
                     "audio_url": processed.map(|_| format!(
                         "/api/posts/{}/audio?feed_id={}",
                         quote_path(&post.guid),

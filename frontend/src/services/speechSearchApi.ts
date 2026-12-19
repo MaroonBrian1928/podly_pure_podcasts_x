@@ -13,6 +13,8 @@ export interface SpeechSearchResult {
   original_end: number;
   processed_start: number | null;
   processed_end: number | null;
+  /** Whole line removed with an ad; false when timing is just unavailable. */
+  cut: boolean;
   audio_url: string | null;
 }
 

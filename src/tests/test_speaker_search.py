@@ -98,12 +98,15 @@ def test_processed_times(ids: dict[str, int]) -> None:
     before = by_key[(ids["post_a"], 0.0)]
     assert (before["processed_start"], before["processed_end"]) == (0.0, 40.0)
     assert before["audio_url"] == "/api/posts/a/audio?feed_id=1"
+    assert before["cut"] is False
     after = by_key[(ids["post_a"], 75.0)]
     assert (after["processed_start"], after["processed_end"]) == (55.0, 80.0)
     cut = by_key[(ids["post_a"], 52.0)]
     assert cut["processed_start"] is None and cut["audio_url"] is None
+    assert cut["cut"] is True
     no_audio = by_key[(ids["post_b"], 0.0)]
     assert no_audio["processed_start"] is None and no_audio["audio_url"] is None
+    assert no_audio["cut"] is False
     merged_cut = by_key[(ids["post_d"], 0.0)]
     assert (merged_cut["processed_start"], merged_cut["processed_end"]) == (0.0, 60.0)
 
@@ -116,6 +119,7 @@ def test_unknown_cuts_give_no_processed_time(ids: dict[str, int]) -> None:
     assert len(rows) == 1
     assert rows[0]["processed_start"] is None
     assert rows[0]["audio_url"] is None
+    assert rows[0]["cut"] is False
 
 
 def test_audio_url_quotes_guid() -> None:

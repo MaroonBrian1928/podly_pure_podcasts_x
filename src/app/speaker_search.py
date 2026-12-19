@@ -32,6 +32,18 @@ def audio_url(guid: str, feed_id: int) -> str:
     return f"/api/posts/{quote(guid, safe='/')}/audio?feed_id={feed_id}"
 
 
+def _is_cut(post: Post, start: float, end: float) -> bool:
+    """True only when known cut windows remove the whole span from the processed audio."""
+    from podcast_processor.voiceprints import map_original_range_to_processed
+
+    if not post.processed_audio_path:
+        return False
+    cut = stored_cut_windows(post)
+    return (
+        cut is not None and map_original_range_to_processed(start, end, cut[0]) is None
+    )
+
+
 def _processed_range(
     post: Post, start: float, end: float
 ) -> tuple[float, float] | None:
@@ -119,6 +131,7 @@ def _search_python(
                         "original_end": round3(end),
                         "processed_start": processed[0] if processed else None,
                         "processed_end": processed[1] if processed else None,
+                        "cut": processed is None and _is_cut(post, start, end),
                         "audio_url": (
                             audio_url(post.guid, int(post.feed_id))
                             if processed
