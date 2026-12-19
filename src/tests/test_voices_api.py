@@ -498,6 +498,7 @@ def test_voices_api_enforces_admin_auth(tmp_path: Path) -> None:
         == 403
     )
     assert client.post("/api/voices/match", json={}).status_code == 403
+    assert client.get("/api/voices/voiceprints/1/clips").status_code == 403
 
     # Admin user -> 200
     active_user["current"] = AuthenticatedUser(
@@ -988,3 +989,76 @@ def test_grouping_ignores_rust_groups_from_a_different_snapshot(
             voices_routes._load_voiceprint_rows(), 0.8
         )
         assert [g.voiceprint_ids for g in groups] == [(int(vp.id),)]
+
+
+def test_voiceprint_clips_maps_one_appearance_to_processed_audio(
+    tmp_path: Path,
+) -> None:
+    app = _make_voices_app(tmp_path, require_auth=False)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="Catalogue Feed", rss_url="https://example.com/cat.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = Post(
+            feed_id=feed.id,
+            guid="guid-cat-1",
+            download_url="https://example.com/cat.mp3",
+            title="Catalogue Episode",
+            whitelisted=True,
+            removed_ad_windows=[[20.0, 30.0]],
+        )
+        db.session.add(post)
+        db.session.flush()
+        for seq, (start, end, label, text) in enumerate(
+            [
+                (0.0, 8.0, "SPEAKER_00", "Opening words from our host today."),
+                (8.0, 16.0, "SPEAKER_01", "Somebody else is talking here."),
+                (35.0, 43.0, "SPEAKER_00", "And we are back after the break."),
+            ]
+        ):
+            db.session.add(
+                TranscriptSegment(
+                    post_id=post.id,
+                    sequence_num=seq,
+                    start_time=start,
+                    end_time=end,
+                    text=text,
+                    speaker_label=label,
+                )
+            )
+        blob, dim = pack_embedding([1.0, 0.0, 0.0, 0.0])
+        vp = SpeakerVoiceprint(
+            post_id=post.id,
+            speaker_label="SPEAKER_00",
+            model="m",
+            space=CANONICAL_WESPEAKER_SPACE,
+            dim=dim,
+            embedding=blob,
+            source="server",
+            match_status="auto",
+        )
+        db.session.add(vp)
+        db.session.commit()
+        vp_id = vp.id
+        feed_id = feed.id
+
+        client = app.test_client()
+        res = client.get(f"/api/voices/voiceprints/{vp_id}/clips")
+        missing = client.get("/api/voices/voiceprints/999999/clips")
+
+    assert missing.status_code == 404
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["voiceprint_id"] == vp_id
+    by_text = {clip["text"]: clip for clip in data["clips"]}
+    assert set(by_text) == {
+        "Opening words from our host today.",
+        "And we are back after the break.",
+    }
+    after_break = by_text["And we are back after the break."]
+    assert (after_break["processed_start"], after_break["processed_end"]) == (
+        25.0,
+        33.0,
+    )
+    assert after_break["audio_url"] == f"/api/posts/guid-cat-1/audio?feed_id={feed_id}"

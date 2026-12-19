@@ -71,6 +71,14 @@ interface ClipPlayerState {
   stopClip: () => void;
 }
 
+const NOOP_PLAYER: ClipPlayerState = {
+  activeClipKey: null,
+  isPlaying: false,
+  progress: 0,
+  playClip: () => {},
+  stopClip: () => {},
+};
+
 function useClipPlayer(): ClipPlayerState {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeBoundsRef = useRef<{ start: number; end: number } | null>(null);
@@ -301,7 +309,201 @@ interface AppearanceRow {
 
 // A table from sm up; on phones a stacked list, so the episode, its show and
 // the match stay visible together instead of scrolling sideways.
-function AppearanceRows({ rows, lead }: { rows: AppearanceRow[]; lead: 'show' | 'identity' }) {
+interface RowCheck {
+  player: ClipPlayerState;
+  busy: boolean;
+  onReject: (voiceprintIds: number[]) => void;
+}
+
+// Clips load on first play so a long catalogue costs nothing until it's used.
+function useAppearanceClips(voiceprintId: number, player: ClipPlayerState) {
+  const [clips, setClips] = useState<VoiceClip[] | null>(null);
+  const [index, setIndex] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const clipKey = (i: number) => `appearance-${voiceprintId}-${i}`;
+  const playing = clips !== null && player.activeClipKey === clipKey(index) && player.isPlaying;
+
+  const play = async (step = 0) => {
+    let list = clips;
+    if (list === null) {
+      setLoading(true);
+      try {
+        list = (await voicesApi.getVoiceprintClips(voiceprintId)).clips;
+        setClips(list);
+      } catch {
+        toast.error('Could not load clips for this appearance');
+        return;
+      } finally {
+        setLoading(false);
+      }
+    }
+    if (list.length === 0) {
+      toast.error('No clean clip found for this speaker in the processed audio');
+      return;
+    }
+    const next = (index + step) % list.length;
+    setIndex(next);
+    player.playClip(clipKey(next), list[next]);
+  };
+
+  return { clips, index, loading, playing, play };
+}
+
+function CheckControls({
+  row,
+  check,
+  clipState,
+}: {
+  row: AppearanceRow;
+  check: RowCheck;
+  clipState: ReturnType<typeof useAppearanceClips>;
+}) {
+  const { clips, loading, playing, play } = clipState;
+  const label = loading ? 'Loading…' : playing ? 'Pause' : 'Play';
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-1.5">
+      <button
+        type="button"
+        onClick={() => void play()}
+        disabled={loading}
+        aria-label={`${label} ${row.speaker_label} in ${row.post_title}`}
+        className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
+      >
+        {label}
+      </button>
+      {clips !== null && clips.length > 1 && (
+        <button
+          type="button"
+          onClick={() => void play(1)}
+          aria-label={`Next clip from ${row.post_title}`}
+          className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
+        >
+          Next
+        </button>
+      )}
+      {row.match_status === 'auto' && (
+        <button
+          type="button"
+          disabled={check.busy}
+          onClick={() => {
+            check.player.stopClip();
+            check.onReject([row.voiceprint_id]);
+          }}
+          className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
+        >
+          Not this person
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ClipQuote({ clipState }: { clipState: ReturnType<typeof useAppearanceClips> }) {
+  const { clips, index } = clipState;
+  if (!clips || clips.length === 0) return null;
+  return (
+    <p className="mt-1 break-words text-xs text-gray-500">
+      “{clips[index].text}”
+      {clips.length > 1 && (
+        <span className="tabular-nums"> · {index + 1}/{clips.length}</span>
+      )}
+    </p>
+  );
+}
+
+function AppearanceListItem({
+  row,
+  lead,
+  check,
+}: {
+  row: AppearanceRow;
+  lead: string;
+  check?: RowCheck;
+}) {
+  const clipState = useAppearanceClips(row.voiceprint_id, check?.player ?? NOOP_PLAYER);
+  return (
+    <li className="px-4 py-3">
+      <p className="break-words text-sm font-medium text-gray-900">{row.post_title}</p>
+      <p className="mt-0.5 text-xs text-gray-500">
+        <span className="font-medium text-gray-800">{lead}</span>
+        {' · '}
+        {formatDate(row.release_date)}
+      </p>
+      <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-gray-500">
+        <span className="tabular-nums">
+          {row.speaker_label} · {formatSeconds(row.talk_seconds)}
+        </span>
+        <MatchChip status={row.match_status} score={row.match_score} />
+      </div>
+      {check && (
+        <>
+          <ClipQuote clipState={clipState} />
+          <div className="mt-2">
+            <CheckControls row={row} check={check} clipState={clipState} />
+          </div>
+        </>
+      )}
+    </li>
+  );
+}
+
+function AppearanceTableRow({
+  row,
+  lead,
+  leadIsShow,
+  check,
+}: {
+  row: AppearanceRow;
+  lead: string;
+  leadIsShow: boolean;
+  check?: RowCheck;
+}) {
+  const clipState = useAppearanceClips(row.voiceprint_id, check?.player ?? NOOP_PLAYER);
+  return (
+    <tr className="align-top hover:bg-gray-50">
+      <td
+        className={
+          leadIsShow ? 'px-4 py-2 text-gray-700' : 'px-4 py-2 font-medium text-gray-900'
+        }
+      >
+        {lead}
+      </td>
+      <td
+        className={
+          leadIsShow ? 'px-4 py-2 font-medium text-gray-900' : 'px-4 py-2 text-gray-800'
+        }
+      >
+        {row.post_title}
+        {check && <ClipQuote clipState={clipState} />}
+      </td>
+      <td className="whitespace-nowrap px-4 py-2 text-gray-600">
+        {formatDate(row.release_date)}
+      </td>
+      <td className="px-4 py-2 font-mono text-xs text-gray-600">{row.speaker_label}</td>
+      <td className="px-4 py-2 text-right tabular-nums text-gray-700">
+        {formatSeconds(row.talk_seconds)}
+      </td>
+      <td className="px-4 py-2 text-right">
+        <MatchChip status={row.match_status} score={row.match_score} />
+      </td>
+      {check && (
+        <td className="px-4 py-2">
+          <CheckControls row={row} check={check} clipState={clipState} />
+        </td>
+      )}
+    </tr>
+  );
+}
+
+function AppearanceRows({
+  rows,
+  lead,
+  check,
+}: {
+  rows: AppearanceRow[];
+  lead: 'show' | 'identity';
+  check?: RowCheck;
+}) {
   const leadLabel = lead === 'show' ? 'Show' : 'Identity';
   const leadValue = (row: AppearanceRow) =>
     lead === 'show' ? row.feed_title : row.identity_name ?? '';
@@ -309,20 +511,12 @@ function AppearanceRows({ rows, lead }: { rows: AppearanceRow[]; lead: 'show' | 
     <>
       <ul className="divide-y divide-gray-200 sm:hidden">
         {rows.map((row) => (
-          <li key={row.voiceprint_id} className="px-4 py-3">
-            <p className="break-words text-sm font-medium text-gray-900">{row.post_title}</p>
-            <p className="mt-0.5 text-xs text-gray-500">
-              <span className="font-medium text-gray-800">{leadValue(row)}</span>
-              {' · '}
-              {formatDate(row.release_date)}
-            </p>
-            <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-gray-500">
-              <span className="tabular-nums">
-                {row.speaker_label} · {formatSeconds(row.talk_seconds)}
-              </span>
-              <MatchChip status={row.match_status} score={row.match_score} />
-            </div>
-          </li>
+          <AppearanceListItem
+            key={row.voiceprint_id}
+            row={row}
+            lead={leadValue(row)}
+            check={check}
+          />
         ))}
       </ul>
       <div className="hidden overflow-x-auto sm:block">
@@ -335,40 +529,22 @@ function AppearanceRows({ rows, lead }: { rows: AppearanceRow[]; lead: 'show' | 
               <th className="px-4 py-2">Label</th>
               <th className="px-4 py-2 text-right">Talk time</th>
               <th className="px-4 py-2 text-right">Match</th>
+              {check && (
+                <th className="px-4 py-2 text-right">
+                  <span className="sr-only">Listen</span>
+                </th>
+              )}
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-200">
             {rows.map((row) => (
-              <tr key={row.voiceprint_id} className="hover:bg-gray-50">
-                <td
-                  className={
-                    lead === 'show'
-                      ? 'px-4 py-2 text-gray-700'
-                      : 'px-4 py-2 font-medium text-gray-900'
-                  }
-                >
-                  {leadValue(row)}
-                </td>
-                <td
-                  className={
-                    lead === 'show'
-                      ? 'px-4 py-2 font-medium text-gray-900'
-                      : 'px-4 py-2 text-gray-800'
-                  }
-                >
-                  {row.post_title}
-                </td>
-                <td className="whitespace-nowrap px-4 py-2 text-gray-600">
-                  {formatDate(row.release_date)}
-                </td>
-                <td className="px-4 py-2 font-mono text-xs text-gray-600">{row.speaker_label}</td>
-                <td className="px-4 py-2 text-right tabular-nums text-gray-700">
-                  {formatSeconds(row.talk_seconds)}
-                </td>
-                <td className="px-4 py-2 text-right">
-                  <MatchChip status={row.match_status} score={row.match_score} />
-                </td>
-              </tr>
+              <AppearanceTableRow
+                key={row.voiceprint_id}
+                row={row}
+                lead={leadValue(row)}
+                leadIsShow={lead === 'show'}
+                check={check}
+              />
             ))}
           </tbody>
         </table>
@@ -539,12 +715,16 @@ function IdentityCatalogueCard({
   identity,
   allIdentities,
   busy,
+  player,
+  onReject,
   onRename,
   onMerge,
 }: {
   identity: VoiceIdentityEntry;
   allIdentities: VoiceIdentityEntry[];
   busy: boolean;
+  player: ClipPlayerState;
+  onReject: (voiceprintIds: number[]) => void;
   onRename: (identityId: number, newName: string) => void;
   onMerge: (sourceId: number, targetId: number) => void;
 }) {
@@ -686,7 +866,11 @@ function IdentityCatalogueCard({
           No verified or auto-matched appearances yet.
         </div>
       ) : (
-        <AppearanceRows rows={identity.appearances} lead="show" />
+        <AppearanceRows
+          rows={identity.appearances}
+          lead="show"
+          check={{ player, busy, onReject }}
+        />
       )}
     </div>
   );
@@ -1114,6 +1298,8 @@ export default function VoicesPage() {
                     identity={identity}
                     allIdentities={catalogue?.identities ?? []}
                     busy={anyBusy}
+                    player={player}
+                    onReject={(ids) => rejectMutation.mutate({ voiceprint_ids: ids })}
                     onRename={(identityId, name) =>
                       renameMutation.mutate({ identityId, name })
                     }
@@ -1153,7 +1339,15 @@ export default function VoicesPage() {
                         · {pluralize(group.rows.length, 'appearance')}
                       </p>
                     </div>
-                    <AppearanceRows rows={group.rows} lead="identity" />
+                    <AppearanceRows
+                      rows={group.rows}
+                      lead="identity"
+                      check={{
+                        player,
+                        busy: anyBusy,
+                        onReject: (ids) => rejectMutation.mutate({ voiceprint_ids: ids }),
+                      }}
+                    />
                   </div>
                 ))}
               </div>

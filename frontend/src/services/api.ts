@@ -1118,6 +1118,12 @@ export const voicesApi = {
     const response = await api.post('/api/voices/match', { all });
     return response.data;
   },
+  getVoiceprintClips: async (
+    voiceprintId: number
+  ): Promise<{ voiceprint_id: number; clips: VoiceClip[] }> => {
+    const response = await api.get(`/api/voices/voiceprints/${voiceprintId}/clips`);
+    return response.data;
+  },
   guessName: async (payload: {
     voiceprint_ids: number[];
   }): Promise<{

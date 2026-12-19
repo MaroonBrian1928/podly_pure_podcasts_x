@@ -812,6 +812,35 @@ def api_voices_reject() -> flask.Response:
     return flask.jsonify(res.data or {"updated": 0})
 
 
+@voices_bp.route("/api/voices/voiceprints/<int:voiceprint_id>/clips", methods=["GET"])
+def api_voiceprint_clips(voiceprint_id: int) -> flask.Response:
+    """Playable clips for one appearance, so catalogue matches can be checked by ear."""
+    _, auth_error = require_admin("listen to speaker clips")
+    if auth_error is not None:
+        return auth_error
+
+    row = (
+        db.session.query(SpeakerVoiceprint, Post, Feed)
+        .join(Post, SpeakerVoiceprint.post_id == Post.id)
+        .join(Feed, Post.feed_id == Feed.id)
+        .filter(SpeakerVoiceprint.id == voiceprint_id)
+        .first()
+    )
+    if row is None:
+        return flask.make_response(jsonify({"error": "Voiceprint not found."}), 404)
+    vp, post, feed = row
+    clips = _clips_for_group_appearances(
+        [(vp, post, feed)],
+        _transcript_end_by_post({int(post.id)}),
+        {},
+        max_clips=3,
+        audio_processor=AudioProcessor(
+            config=runtime_config, logger=logger, db_session=db.session
+        ),
+    )
+    return flask.jsonify({"voiceprint_id": int(vp.id), "clips": clips})
+
+
 @voices_bp.route("/api/voices/guess-name", methods=["POST"])
 def api_voices_guess_name() -> flask.Response:
     """Ask the chat model who a voice is, from its episodes' transcripts. Writes nothing."""
