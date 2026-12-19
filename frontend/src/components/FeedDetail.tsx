@@ -1274,6 +1274,14 @@ export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = fa
         }
         selfPromoGlobalDefault={configResponse?.config?.llm?.self_promo_action}
         crossPromoGlobalDefault={configResponse?.config?.llm?.cross_promo_action}
+        voiceprintsGlobalDefault={
+          configResponse?.config?.whisper?.whisper_type === 'remote'
+            ? Boolean(
+                configResponse.config.whisper.diarize &&
+                  configResponse.config.whisper.speaker_embeddings
+              )
+            : undefined
+        }
         whisperType={configResponse?.config?.whisper?.whisper_type}
         episodeDescriptionView={episodeDescriptionView}
         onEpisodeDescriptionViewChange={handleEpisodeDescriptionViewChange}

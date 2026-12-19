@@ -441,6 +441,19 @@ fn delete_feed_cascade(
         )
         .map_err(database_error)?;
     transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN
+             (SELECT id FROM speaker_voiceprint WHERE post_id IN (SELECT id FROM post WHERE feed_id=?1))",
+            [feed_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint WHERE post_id IN (SELECT id FROM post WHERE feed_id=?1)",
+            [feed_id],
+        )
+        .map_err(database_error)?;
+    transaction
         .execute("DELETE FROM post WHERE feed_id=?1", [feed_id])
         .map_err(database_error)?;
     transaction
@@ -581,6 +594,7 @@ fn insert_feed(transaction: &Transaction<'_>, data: &Map<String, Value>) -> Resu
                 | "self_promo_action"
                 | "cross_promo_action"
                 | "ad_detection_hint"
+                | "voiceprints_enabled"
                 | "auto_whitelist_new_episodes_override"
                 | "enable_profanity_bleeping"
                 | "confirm_whisperx_endpoint"
@@ -839,6 +853,7 @@ fn update_feed_column(
             | "self_promo_action"
             | "cross_promo_action"
             | "ad_detection_hint"
+            | "voiceprints_enabled"
             | "auto_whitelist_new_episodes_override"
             | "enable_profanity_bleeping"
             | "confirm_whisperx_endpoint"
@@ -1121,6 +1136,7 @@ mod tests {
                     ad_detection_strategy TEXT NOT NULL,chapter_filter_strings TEXT,
                     enable_llm_chapter_fallback_tagging BOOLEAN,chapter_full_block_text BOOLEAN,
                     self_promo_action TEXT,cross_promo_action TEXT,ad_detection_hint TEXT,
+                    voiceprints_enabled BOOLEAN,
                     auto_whitelist_new_episodes_override BOOLEAN,
                     enable_profanity_bleeping BOOLEAN NOT NULL,
                     confirm_whisperx_endpoint BOOLEAN NOT NULL,last_changed_at DATETIME NOT NULL
@@ -1165,6 +1181,10 @@ mod tests {
                  CREATE TABLE identification(id INTEGER PRIMARY KEY,transcript_segment_id INTEGER NOT NULL);
                  CREATE TABLE model_call(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL);
                  CREATE TABLE audio_segment(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL,model_call_id INTEGER);
+                 CREATE TABLE speaker_voiceprint(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL);
+                 CREATE TABLE speaker_voiceprint_rejection(
+                    voiceprint_id INTEGER NOT NULL, identity_id INTEGER NOT NULL,
+                    PRIMARY KEY(voiceprint_id, identity_id));
                 ",
             )
             .unwrap();

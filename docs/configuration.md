@@ -84,6 +84,84 @@ WHISPER_REMOTE_SPEAKER_EMBEDDINGS=false
 `WHISPER_REMOTE_SPEAKER_EMBEDDINGS=true` adds speaker embeddings and needs
 diarization on.
 
+### Speaker voiceprints
+
+When both `WHISPER_REMOTE_DIARIZE=true` and `WHISPER_REMOTE_SPEAKER_EMBEDDINGS=true`
+are enabled with a backend that returns per-speaker embeddings (such as
+[ParakeetX](https://github.com/MaroonBrian1928/parakeetX) PR #23+), Podly stores
+each episode's L2-normalised float32 embeddings in `speaker_voiceprint` and
+automatically matches them against named `speaker_identity` profiles in the same
+embedding space (WeSpeaker ResNet34-LM variants such as pyannote 3.1,
+`community-1`, and `speakrs` all map to the canonical `wespeaker-resnet34-lm`
+space). Older servers that omit `speaker_embeddings` continue to work without
+error.
+
+Matching thresholds can be overridden via environment variables:
+
+```env
+VOICEPRINT_AUTO_THRESHOLD=0.80
+VOICEPRINT_REVIEW_THRESHOLD=0.60
+VOICEPRINT_MIN_MARGIN=0.10
+VOICEPRINT_SAME_POST_DUPLICATE_THRESHOLD=0.85
+VOICEPRINT_UNKNOWN_GROUP_THRESHOLD=0.80
+```
+
+Voiceprints can be limited to particular shows. `WHISPER_REMOTE_SPEAKER_EMBEDDINGS`
+is the default for every feed, and each feed's **Feed Settings → Speaker
+voiceprints** can override it with *On* or *Off*. Leave the global setting off
+and turn feeds on for an allow list, or turn it on and switch feeds off for a
+block list. Feeds that don't collect voiceprints don't request embeddings
+during transcription and are skipped by backfill. Embeddings need
+`WHISPER_REMOTE_DIARIZE=true`.
+
+Admins can also manage speakers in the web UI at **`/voices`** (the **Voices**
+nav tab):
+
+- **Review Queue:** lists `review` suggestions and similarity-grouped `unknown`
+  voices (connected components at `VOICEPRINT_UNKNOWN_GROUP_THRESHOLD`, default
+  `0.80`), with 2–3 playable 6–10s processed-audio clips and transcript quotes
+  per card. Assign a new or existing name (with autocomplete) to verify the
+  group and re-run matching across episodes, confirm a review suggestion, or
+  dismiss it with *Not this person*.
+- **Catalogue:** browse every speaker identity by identity or by show, inspect
+  appearances (show, episode, date, speaker label, talk time, match score and
+  status), and rename or merge identities.
+
+Use the `voiceprints` Flask CLI group to manage identities and backfill
+historical embeddings:
+
+```bash
+flask --app app voiceprints import backfills.jsonl
+flask --app app voiceprints name <post_id> SPEAKER_00 "Host Name"
+flask --app app voiceprints match [--all]
+flask --app app voiceprints list [--identity "Host Name"]
+```
+
+Each line of the JSONL import file has the shape:
+
+```json
+{"post_id": 42, "speaker_label": "SPEAKER_00", "model": "pyannote/speaker-diarization-3.1:speaker-embeddings", "embedding": [0.1, -0.2, "..."], "clean_seconds": 38.5, "identity": "Host Name", "status": "verified", "removed_ad_windows": [[12.5, 48.0]]}
+```
+
+`post_guid` may be supplied instead of `post_id`; `clean_seconds`, `identity`,
+`status` (`"verified"`, `"auto"`, or `"review"`), and `removed_ad_windows` are
+optional. Importing with `"status": "review"` and an `"identity"` creates the
+identity and stores the voiceprint as a review suggestion (excluded from
+matching centroids) so it appears in the Voices review queue for confirmation.
+When `removed_ad_windows` is provided and the post has no stored cut windows
+yet, Podly stores it on the post with `cut_stats_source="backfill"`. After
+importing backfill rows, Podly automatically runs matching for rows without an
+assigned identity.
+
+Episodes processed before speaker embeddings were enabled can also be
+backfilled from the remote server: the **Backfill missing voices** button on
+the Voices page, or `flask --app app voiceprints backfill [--feed ID] [--post ID]
+[--limit N] [--dry-run]`. It waits until no processing jobs are queued, sends
+each episode's stored audio (the kept original, or the processed file with
+times mapped across the ad cuts) to ParakeetX's `/v1/audio/diarization`
+route, and falls back to a diarized transcription on servers without that
+route. It never re-downloads episodes and doesn't change transcripts or audio.
+
 ### INA audio segmentation
 
 A transcript holds only words, so the LLM can't hear the music stings and

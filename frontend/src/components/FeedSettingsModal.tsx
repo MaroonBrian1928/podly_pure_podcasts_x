@@ -14,6 +14,7 @@ interface FeedSettingsModalProps {
   chapterFullBlockTextGlobalDefault?: boolean;
   selfPromoGlobalDefault?: PromoAction;
   crossPromoGlobalDefault?: PromoAction;
+  voiceprintsGlobalDefault?: boolean;
   whisperType?: WhisperConfig['whisper_type'];
   episodeDescriptionView?: 'source' | 'podly';
   onEpisodeDescriptionViewChange?: (view: 'source' | 'podly') => void;
@@ -27,6 +28,9 @@ type PromoOverride = 'inherit' | PromoAction;
 const promoOverride = (value: PromoAction | null | undefined): PromoOverride =>
   value ?? 'inherit';
 
+const boolOverride = (value: boolean | null | undefined): 'inherit' | 'on' | 'off' =>
+  value === true ? 'on' : value === false ? 'off' : 'inherit';
+
 const promoDefaultLabel = (value: PromoAction | undefined) =>
   value === undefined ? 'Unknown' : value === 'cut' ? 'Cut' : 'Keep';
 
@@ -39,6 +43,7 @@ export default function FeedSettingsModal({
   chapterFullBlockTextGlobalDefault,
   selfPromoGlobalDefault,
   crossPromoGlobalDefault,
+  voiceprintsGlobalDefault,
   whisperType,
   episodeDescriptionView = 'source',
   onEpisodeDescriptionViewChange,
@@ -83,6 +88,9 @@ export default function FeedSettingsModal({
         ? 'off'
         : 'inherit'
   );
+  const [voiceprintsOverride, setVoiceprintsOverride] = useState<'inherit' | 'on' | 'off'>(
+    boolOverride(feed.voiceprints_enabled)
+  );
   const [profanityBleepingEnabled, setProfanityBleepingEnabled] = useState(
     !!feed.enable_profanity_bleeping
   );
@@ -117,6 +125,7 @@ export default function FeedSettingsModal({
           ? 'off'
           : 'inherit'
     );
+    setVoiceprintsOverride(boolOverride(feed.voiceprints_enabled));
     setProfanityBleepingEnabled(!!feed.enable_profanity_bleeping);
     setConfirmWhisperxEndpoint(!!feed.confirm_whisperx_endpoint);
   }, [feed, llmChapterFallbackGlobalDefault]);
@@ -211,6 +220,11 @@ export default function FeedSettingsModal({
     if (autoWhitelistOverride !== currentAutoWhitelistOverride) {
       settings.auto_whitelist_new_episodes_override =
         autoWhitelistOverride === 'inherit' ? null : autoWhitelistOverride === 'on';
+    }
+
+    if (voiceprintsOverride !== boolOverride(feed.voiceprints_enabled)) {
+      settings.voiceprints_enabled =
+        voiceprintsOverride === 'inherit' ? null : voiceprintsOverride === 'on';
     }
 
     if (profanityBleepingEnabled !== currentProfanityBleepingEnabled) {
@@ -463,6 +477,41 @@ export default function FeedSettingsModal({
               Overrides the global setting for this feed.
             </p>
           </div>
+
+          {whisperType === 'remote' && (
+            <div>
+              <label
+                htmlFor="feed-voiceprints"
+                className="block text-sm font-medium text-gray-700 mb-2"
+              >
+                Speaker voiceprints
+              </label>
+              <select
+                id="feed-voiceprints"
+                value={voiceprintsOverride}
+                onChange={(e) =>
+                  setVoiceprintsOverride(e.target.value as 'inherit' | 'on' | 'off')
+                }
+                className="w-full rounded-lg border border-gray-300 bg-surface px-3 py-2 text-sm text-gray-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-200"
+              >
+                <option value="inherit">
+                  Use global setting (
+                  {voiceprintsGlobalDefault === undefined
+                    ? 'Unknown'
+                    : voiceprintsGlobalDefault
+                      ? 'On'
+                      : 'Off'}
+                  )
+                </option>
+                <option value="on">On</option>
+                <option value="off">Off</option>
+              </select>
+              <p className="text-xs text-gray-500 mt-1">
+                Stores a voice embedding per speaker so the Voices page can recognise
+                people across episodes. Needs diarization on the remote transcriber.
+              </p>
+            </div>
+          )}
 
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-2">

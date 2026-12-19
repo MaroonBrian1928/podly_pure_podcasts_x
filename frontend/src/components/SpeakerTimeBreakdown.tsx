@@ -1,9 +1,24 @@
 interface SpeakerBreakdownEntry {
   speaker_label?: string | null;
+  speaker_identity?: string | null;
+  speaker_identity_status?: string | null;
   speaking_time_seconds: number;
   speaking_percentage: number;
   segment_count: number;
 }
+
+const getIdentityStatusBadgeClass = (status: string) => {
+  switch (status) {
+    case 'verified':
+      return 'border-green-200 bg-green-50 text-green-700';
+    case 'auto':
+      return 'border-blue-200 bg-blue-50 text-blue-700';
+    case 'review':
+      return 'border-amber-200 bg-amber-50 text-amber-700';
+    default:
+      return 'border-gray-200 bg-gray-100 text-gray-600';
+  }
+};
 
 interface SpeakerTimeBreakdownProps {
   speakerBreakdown?: SpeakerBreakdownEntry[];
@@ -69,18 +84,36 @@ export default function SpeakerTimeBreakdown({
             </thead>
             <tbody className="divide-y divide-gray-200 bg-surface">
               {speakerBreakdown.map((speaker) => {
-                const label = speaker.speaker_label || 'Unlabeled speaker';
+                const displayName =
+                  speaker.speaker_identity || speaker.speaker_label || 'Unlabeled speaker';
+                const showRawLabel = Boolean(
+                  speaker.speaker_identity &&
+                  speaker.speaker_label &&
+                  speaker.speaker_identity !== speaker.speaker_label
+                );
 
                 return (
                   <tr key={speaker.speaker_label || 'unlabeled-speaker'} className="hover:bg-gray-50">
                     <td className="px-4 py-3 text-sm text-gray-900">
-                      <span className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium ${
-                        speaker.speaker_label
-                          ? 'border-gray-200 bg-gray-100 text-gray-700'
-                          : 'border-gray-200 bg-gray-100 text-gray-700'
-                      }`}>
-                        {label}
-                      </span>
+                      <div className="inline-flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center rounded-full border border-gray-200 bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">
+                          {displayName}
+                        </span>
+                        {showRawLabel && (
+                          <span className="text-xs text-gray-500">
+                            {speaker.speaker_label}
+                          </span>
+                        )}
+                        {speaker.speaker_identity_status && (
+                          <span
+                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${getIdentityStatusBadgeClass(
+                              speaker.speaker_identity_status
+                            )}`}
+                          >
+                            {speaker.speaker_identity_status}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-right text-sm font-medium tabular-nums text-gray-900">
                       {formatSpeakingTime(speaker.speaking_time_seconds)}

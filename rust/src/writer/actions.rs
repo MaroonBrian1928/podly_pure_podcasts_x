@@ -29,6 +29,7 @@ impl ActionRegistry {
             super::jobs::JOB_ACTIONS,
             super::processor::PROCESSOR_ACTIONS,
             super::cleanup::CLEANUP_ACTIONS,
+            super::voiceprints::VOICEPRINT_ACTIONS,
             &[
                 "ensure_active_run",
                 "update_discord_settings",
@@ -118,6 +119,15 @@ impl ActionRegistry {
                         | "prepare_post_for_auto_retry"
                         | "cleanup_processed_post"
                         | "cleanup_processed_post_files_only"
+                        | "replace_server_voiceprints"
+                        | "upsert_voiceprints_backfill"
+                        | "name_speaker_voiceprint"
+                        | "update_voiceprint_matches"
+                        | "assign_voiceprints_identity"
+                        | "reject_voiceprint_suggestion"
+                        | "rename_speaker_identity"
+                        | "merge_speaker_identities"
+                        | "delete_feed_voiceprints"
                 ) =>
             {
                 Ok(())
@@ -227,6 +237,8 @@ impl ActionRegistry {
                     super::processor::execute(transaction, action, params)
                 } else if super::cleanup::is_cleanup_action(action) {
                     super::cleanup::execute(transaction, action, params)
+                } else if super::voiceprints::is_voiceprint_action(action) {
+                    super::voiceprints::execute(transaction, action, params)
                 } else {
                     super::system::execute(transaction, action, params)
                 }
@@ -578,6 +590,7 @@ fn model_spec(model: &str) -> Option<ModelSpec> {
         ("self_promo_action", ColumnKind::Text),
         ("cross_promo_action", ColumnKind::Text),
         ("ad_detection_hint", ColumnKind::Text),
+        ("voiceprints_enabled", ColumnKind::Boolean),
         ("auto_whitelist_new_episodes_override", ColumnKind::Boolean),
         ("enable_profanity_bleeping", ColumnKind::Boolean),
         ("confirm_whisperx_endpoint", ColumnKind::Boolean),

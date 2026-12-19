@@ -265,6 +265,21 @@ def explain_failure(
     ``system_prompt`` / ``user_preamble`` let callers reuse this for non-episode
     failures (e.g. Rust sidecar fallbacks) with an appropriate framing.
     """
+    preamble = user_preamble or (
+        "Here is the raw application log around the failure for this episode:"
+    )
+    return complete_chat(
+        system_prompt or TROUBLESHOOT_SYSTEM_PROMPT,
+        f"{preamble}\n\n{context_text}",
+        config,
+        max_tokens=TROUBLESHOOT_MAX_TOKENS,
+    )
+
+
+def complete_chat(
+    system_prompt: str, user_content: str, config: Any, *, max_tokens: int
+) -> str:
+    """One chat completion against the configured ``llm_model``; returns its text."""
     import litellm
 
     from app.litellm_silencer import apply_litellm_suppress_debug_info
@@ -283,12 +298,9 @@ def explain_failure(
     if base_url:
         litellm.api_base = base_url
 
-    preamble = user_preamble or (
-        "Here is the raw application log around the failure for this episode:"
-    )
     messages = [
-        {"role": "system", "content": system_prompt or TROUBLESHOOT_SYSTEM_PROMPT},
-        {"role": "user", "content": f"{preamble}\n\n{context_text}"},
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
     ]
 
     completion_kwargs: dict[str, Any] = {
@@ -297,9 +309,9 @@ def explain_failure(
         "timeout": timeout,
     }
     if model_uses_max_completion_tokens(model):
-        completion_kwargs["max_completion_tokens"] = TROUBLESHOOT_MAX_TOKENS
+        completion_kwargs["max_completion_tokens"] = max_tokens
     else:
-        completion_kwargs["max_tokens"] = TROUBLESHOOT_MAX_TOKENS
+        completion_kwargs["max_tokens"] = max_tokens
 
     response = litellm.completion(**completion_kwargs)
     return extract_litellm_content(response).strip()

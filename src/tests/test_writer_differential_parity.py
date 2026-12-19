@@ -99,6 +99,13 @@ from tests.writer_parity_users import (
     assert_writer_user_parity,
     build_writer_user_case,
 )
+from tests.writer_parity_voiceprints import (
+    WRITER_DIFFERENTIAL_CASES as VOICEPRINT_WRITER_DIFFERENTIAL_CASES,
+)
+from tests.writer_parity_voiceprints import (
+    assert_writer_voiceprints_parity,
+    build_writer_voiceprints_case,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 AUTH_KEY = "synthetic-writer-parity-auth-key"
@@ -111,6 +118,7 @@ WRITER_DIFFERENTIAL_CASES = (
     *SYSTEM_WRITER_DIFFERENTIAL_CASES,
     *CLEANUP_WRITER_DIFFERENTIAL_CASES,
     *TRANSACTION_WRITER_DIFFERENTIAL_CASES,
+    *VOICEPRINT_WRITER_DIFFERENTIAL_CASES,
 )
 
 
@@ -602,6 +610,7 @@ def test_writer_differential_parity(
         "system": build_writer_system_case,
         "cleanup": build_writer_cleanup_case,
         "transaction": build_writer_transaction_case,
+        "voiceprints": build_writer_voiceprints_case,
     }
     if isinstance(owner_group, str) and owner_group in builders:
         built = builders[owner_group](case["case_id"], pair)
@@ -707,6 +716,7 @@ def test_writer_differential_parity(
         "system": assert_writer_system_parity,
         "cleanup": assert_writer_cleanup_parity,
         "transaction": assert_writer_transaction_parity,
+        "voiceprints": assert_writer_voiceprints_parity,
     }
     comparator = comparators.get(owner_group) if isinstance(owner_group, str) else None
     if comparator is not None:

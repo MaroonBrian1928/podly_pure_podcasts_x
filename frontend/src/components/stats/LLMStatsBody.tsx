@@ -791,10 +791,24 @@ export default function LLMStatsBody({ episodeGuid, onClose }: LLMStatsBodyProps
                                     </td>
                                     {hasSpeakerLabels && (
                                       <td className="px-4 py-3 text-sm text-gray-600">
-                                        {segment.speaker_label ? (
-                                          <span className="inline-flex items-center rounded-full bg-gray-100 border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-700">
-                                            {segment.speaker_label}
-                                          </span>
+                                        {segment.speaker_identity || segment.speaker_label ? (
+                                          <div className="inline-flex flex-wrap items-center gap-1.5">
+                                            <span
+                                              className="inline-flex items-center rounded-full bg-gray-100 border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-700"
+                                              title={
+                                                segment.speaker_identity && segment.speaker_label
+                                                  ? `${segment.speaker_identity} (${segment.speaker_label})`
+                                                  : undefined
+                                              }
+                                            >
+                                              {segment.speaker_identity || segment.speaker_label}
+                                            </span>
+                                            {segment.speaker_identity_status && (
+                                              <span className="inline-flex items-center rounded-full border border-gray-200 bg-gray-50 px-1.5 py-0.5 text-[10px] font-medium text-gray-600">
+                                                {segment.speaker_identity_status}
+                                              </span>
+                                            )}
+                                          </div>
                                         ) : (
                                           <span className="text-gray-400">-</span>
                                         )}

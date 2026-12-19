@@ -5,7 +5,7 @@ import logging
 import secrets
 from dataclasses import dataclass
 
-from flask import g
+from flask import g, has_request_context, request
 
 from app.auth.service import AuthenticatedUser
 from app.extensions import db
@@ -220,4 +220,11 @@ def find_post_for_request(guid: str) -> Post | None:
     resource_feed_id = getattr(token_result, "resource_feed_id", None)
     if resource_feed_id is not None:
         query = query.filter_by(feed_id=resource_feed_id)
+    # GUIDs are unique per feed, not globally; callers that know the feed
+    # (Voices review clips) pass it so a shared GUID resolves to their episode.
+    requested_feed_id = (
+        request.args.get("feed_id", type=int) if has_request_context() else None
+    )
+    if requested_feed_id is not None:
+        query = query.filter_by(feed_id=requested_feed_id)
     return query.order_by(Post.id).first()

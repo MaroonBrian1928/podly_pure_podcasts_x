@@ -385,3 +385,24 @@ def test_update_feed_settings_rejects_overlong_hint(app):
 
     assert response.status_code == 400
     mock_writer.update.assert_not_called()
+
+
+def test_update_feed_settings_sets_voiceprints_override(app):
+    response, _ = _patch_feed_settings(app, {"voiceprints_enabled": True})
+    assert response.status_code == 200
+    assert response.get_json()["voiceprints_enabled"] is True
+
+
+def test_update_feed_settings_clears_voiceprints_override(app):
+    response, _ = _patch_feed_settings(
+        app, {"voiceprints_enabled": None}, voiceprints_enabled=True
+    )
+    assert response.status_code == 200
+    assert response.get_json()["voiceprints_enabled"] is None
+
+
+def test_update_feed_settings_rejects_non_boolean_voiceprints_override(app):
+    response, mock_writer = _patch_feed_settings(app, {"voiceprints_enabled": "yes"})
+
+    assert response.status_code == 400
+    mock_writer.update.assert_not_called()

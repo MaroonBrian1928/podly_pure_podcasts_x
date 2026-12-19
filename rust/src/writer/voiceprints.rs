@@ -1,0 +1,1086 @@
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use chrono::Utc;
+use rusqlite::{OptionalExtension, Transaction};
+use serde_json::{json, Map, Value};
+
+use super::actions::{error, RpcActionResult};
+use super::protocol::RpcError;
+
+pub(super) const VOICEPRINT_ACTIONS: &[&str] = &[
+    "replace_server_voiceprints",
+    "upsert_voiceprints_backfill",
+    "name_speaker_voiceprint",
+    "update_voiceprint_matches",
+    "assign_voiceprints_identity",
+    "reject_voiceprint_suggestion",
+    "rename_speaker_identity",
+    "merge_speaker_identities",
+    "delete_feed_voiceprints",
+];
+
+pub fn is_voiceprint_action(action: &str) -> bool {
+    VOICEPRINT_ACTIONS.contains(&action)
+}
+
+pub fn execute(
+    transaction: &Transaction<'_>,
+    action: &str,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    match action {
+        "replace_server_voiceprints" => replace_server_voiceprints(transaction, params),
+        "upsert_voiceprints_backfill" => upsert_voiceprints_backfill(transaction, params),
+        "name_speaker_voiceprint" => name_speaker_voiceprint(transaction, params),
+        "update_voiceprint_matches" => update_voiceprint_matches(transaction, params),
+        "assign_voiceprints_identity" => assign_voiceprints_identity(transaction, params),
+        "reject_voiceprint_suggestion" => reject_voiceprint_suggestion(transaction, params),
+        "rename_speaker_identity" => rename_speaker_identity(transaction, params),
+        "merge_speaker_identities" => merge_speaker_identities(transaction, params),
+        "delete_feed_voiceprints" => delete_feed_voiceprints(transaction, params),
+        _ => Err(error(
+            "unsupported_action",
+            "writer action is not registered",
+        )),
+    }
+}
+
+/// Deletes every voiceprint of a show, with its rejections.
+fn delete_feed_voiceprints(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let feed_id = required_i64(params, "feed_id", "feed_id is required")?;
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN (
+                SELECT id FROM speaker_voiceprint
+                WHERE post_id IN (SELECT id FROM post WHERE feed_id = ?1))",
+            [feed_id],
+        )
+        .map_err(database_error)?;
+    let deleted = transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint WHERE post_id IN (SELECT id FROM post WHERE feed_id = ?1)",
+            [feed_id],
+        )
+        .map_err(database_error)?;
+    Ok(json!({"deleted": deleted}))
+}
+
+fn database_error(err: rusqlite::Error) -> RpcError {
+    error("database_error", &err.to_string())
+}
+
+fn utc_now_naive() -> String {
+    Utc::now()
+        .naive_utc()
+        .format("%Y-%m-%d %H:%M:%S%.6f")
+        .to_string()
+}
+
+fn required_i64(map: &Map<String, Value>, key: &str, msg: &str) -> Result<i64, RpcError> {
+    let value = map.get(key).ok_or_else(|| error("invalid_params", msg))?;
+    parse_i64(value).ok_or_else(|| error("invalid_params", msg))
+}
+
+fn parse_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(num) => num.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn required_non_empty_str<'a>(
+    map: &'a Map<String, Value>,
+    key: &str,
+    msg: &str,
+) -> Result<&'a str, RpcError> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| error("invalid_params", msg))
+}
+
+fn optional_finite_f64(
+    map: &Map<String, Value>,
+    key: &str,
+    field_name: &str,
+) -> Result<Option<f64>, RpcError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => {
+            let parsed = num
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| error("invalid_params", &format!("{field_name} must be finite")))?;
+            Ok(Some(parsed))
+        }
+        _ => Err(error(
+            "invalid_params",
+            &format!("{field_name} must be a finite number or null"),
+        )),
+    }
+}
+
+fn decode_embedding_bytes(raw: Option<&Value>, dim: i64) -> Result<Vec<u8>, RpcError> {
+    let encoded = raw
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            error(
+                "invalid_params",
+                "embedding_b64 must be a non-empty base64 string",
+            )
+        })?;
+    if dim <= 0 {
+        return Err(error("invalid_params", "dim must be a positive integer"));
+    }
+    let blob = STANDARD
+        .decode(encoded.as_bytes())
+        .map_err(|exc| error("invalid_params", &format!("invalid embedding_b64: {exc}")))?;
+    let expected_len = usize::try_from(dim)
+        .ok()
+        .and_then(|d| d.checked_mul(4))
+        .ok_or_else(|| error("invalid_params", "dim is out of range"))?;
+    if blob.len() != expected_len {
+        return Err(error(
+            "invalid_params",
+            &format!(
+                "embedding byte length {} does not match dim {} ({} bytes)",
+                blob.len(),
+                dim,
+                expected_len
+            ),
+        ));
+    }
+    Ok(blob)
+}
+
+fn post_exists(transaction: &Transaction<'_>, post_id: i64) -> Result<bool, RpcError> {
+    transaction
+        .query_row("SELECT 1 FROM post WHERE id=?1", [post_id], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .map_err(database_error)
+        .map(|row| row.is_some())
+}
+
+fn get_or_create_identity(
+    transaction: &Transaction<'_>,
+    name: &str,
+    now: &str,
+) -> Result<i64, RpcError> {
+    if let Some(existing) = transaction
+        .query_row(
+            "SELECT id FROM speaker_identity WHERE name=?1",
+            [name],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(database_error)?
+    {
+        return Ok(existing);
+    }
+    transaction
+        .execute(
+            "INSERT INTO speaker_identity(name, created_at) VALUES (?1, ?2)",
+            rusqlite::params![name, now],
+        )
+        .map_err(database_error)?;
+    Ok(transaction.last_insert_rowid())
+}
+
+fn replace_server_voiceprints(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let post_id = required_i64(params, "post_id", "post_id is required")?;
+    let model = required_non_empty_str(params, "model", "model must be a non-empty string")?;
+    let space = required_non_empty_str(params, "space", "space must be a non-empty string")?;
+    let voiceprints = params
+        .get("voiceprints")
+        .and_then(Value::as_array)
+        .ok_or_else(|| error("invalid_params", "voiceprints must be a list"))?;
+
+    if !post_exists(transaction, post_id)? {
+        return Err(error(
+            "invalid_params",
+            &format!("Post {post_id} not found"),
+        ));
+    }
+
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN
+             (SELECT id FROM speaker_voiceprint WHERE post_id=?1 AND source='server')",
+            [post_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint WHERE post_id=?1 AND source='server'",
+            [post_id],
+        )
+        .map_err(database_error)?;
+
+    let now = utc_now_naive();
+    let mut replaced: i64 = 0;
+    for item in voiceprints {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| error("invalid_params", "each voiceprint must be an object"))?;
+        let label = required_non_empty_str(
+            obj,
+            "speaker_label",
+            "speaker_label must be a non-empty string",
+        )?;
+        let dim = required_i64(obj, "dim", "dim must be a positive integer")?;
+        let blob = decode_embedding_bytes(obj.get("embedding_b64"), dim)?;
+        let clean_seconds = optional_finite_f64(obj, "clean_seconds", "clean_seconds")?;
+
+        transaction
+            .execute(
+                "INSERT INTO speaker_voiceprint(
+                    post_id, speaker_label, model, space, dim, embedding,
+                    clean_seconds, source, identity_id, match_score, match_status, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'server', NULL, NULL, NULL, ?8)
+                ON CONFLICT(post_id, speaker_label, model) DO UPDATE SET
+                    space=excluded.space,
+                    dim=excluded.dim,
+                    embedding=excluded.embedding,
+                    clean_seconds=excluded.clean_seconds,
+                    source='server',
+                    identity_id=NULL,
+                    match_score=NULL,
+                    match_status=NULL,
+                    created_at=excluded.created_at",
+                rusqlite::params![post_id, label, model, space, dim, blob, clean_seconds, now],
+            )
+            .map_err(database_error)?;
+        replaced += 1;
+    }
+
+    Ok(json!({"post_id": post_id, "replaced": replaced}))
+}
+
+/// Whole milliseconds, rounded half up; mirrors `time_ms` in the Python writer.
+fn time_ms(seconds: f64) -> i64 {
+    (seconds * 1000.0 + 0.5).floor() as i64
+}
+
+type LabeledLine = (i64, i64, String, i64, i64);
+
+fn labeled_segments_now(
+    transaction: &Transaction<'_>,
+    post_id: i64,
+) -> Result<Vec<LabeledLine>, RpcError> {
+    let number = |value: rusqlite::types::ValueRef<'_>| match value {
+        rusqlite::types::ValueRef::Integer(v) => v as f64,
+        rusqlite::types::ValueRef::Real(v) => v,
+        _ => 0.0,
+    };
+    let mut stmt = transaction
+        .prepare(
+            "SELECT id, sequence_num, speaker_label, start_time, end_time
+             FROM transcript_segment WHERE post_id=?1 AND speaker_label IS NOT NULL",
+        )
+        .map_err(database_error)?;
+    let mut lines = stmt
+        .query_map([post_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                number(row.get_ref(1)?) as i64,
+                row.get::<_, String>(2)?,
+                time_ms(number(row.get_ref(3)?)),
+                time_ms(number(row.get_ref(4)?)),
+            ))
+        })
+        .map_err(database_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(database_error)?;
+    lines.sort();
+    Ok(lines)
+}
+
+fn parse_labeled_line(value: &Value) -> Option<LabeledLine> {
+    let items = value.as_array()?;
+    if items.len() != 5 {
+        return None;
+    }
+    Some((
+        items[0].as_i64()?,
+        items[1].as_i64()?,
+        items[2].as_str()?.to_owned(),
+        items[3].as_i64()?,
+        items[4].as_i64()?,
+    ))
+}
+
+/// True when the post still has no voiceprints and the same labelled lines.
+/// Mirrors `_backfill_guard_holds` in the Python writer.
+fn backfill_guard_holds(
+    transaction: &Transaction<'_>,
+    guard: Option<&Value>,
+) -> Result<bool, RpcError> {
+    let guard = match guard {
+        None | Some(Value::Null) => return Ok(true),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(error(
+                "invalid_params",
+                "require_unchanged must be an object",
+            ))
+        }
+    };
+    let post_id = required_i64(guard, "post_id", "require_unchanged.post_id is required")?;
+    let invalid = || {
+        error(
+            "invalid_params",
+            "require_unchanged.segments must be a list",
+        )
+    };
+    let expected: Vec<LabeledLine> = guard
+        .get("segments")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|item| parse_labeled_line(item).ok_or_else(invalid))
+        .collect::<Result<_, _>>()?;
+    let has_voiceprints: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM speaker_voiceprint WHERE post_id=?1)",
+            [post_id],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if has_voiceprints {
+        return Ok(false);
+    }
+    if labeled_segments_now(transaction, post_id)? != expected {
+        return Ok(false);
+    }
+    if let Some(raw) = guard.get("feed_voiceprints_enabled") {
+        // The show's own setting when backfill started; switching it during
+        // the remote call cancels the write.
+        let expected_setting = match raw {
+            Value::Null => None,
+            Value::Bool(value) => Some(*value),
+            _ => {
+                return Err(error(
+                    "invalid_params",
+                    "require_unchanged.feed_voiceprints_enabled must be a boolean or null",
+                ))
+            }
+        };
+        let current_setting: Option<i64> = transaction
+            .query_row(
+                "SELECT f.voiceprints_enabled FROM feed f JOIN post p ON p.feed_id = f.id
+                 WHERE p.id = ?1",
+                [post_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map_err(database_error)?
+            .flatten();
+        if current_setting.map(|value| value != 0) != expected_setting {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn upsert_voiceprints_backfill(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let items = params
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| error("invalid_params", "items must be a list"))?;
+    if !backfill_guard_holds(transaction, params.get("require_unchanged"))? {
+        return Ok(json!({"upserted": 0, "skipped": "changed"}));
+    }
+
+    let now = utc_now_naive();
+    let mut upserted: i64 = 0;
+    for item in items {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| error("invalid_params", "each backfill item must be an object"))?;
+        let post_id = required_i64(obj, "post_id", "post_id is required")?;
+        if !post_exists(transaction, post_id)? {
+            return Err(error(
+                "invalid_params",
+                &format!("Post {post_id} not found"),
+            ));
+        }
+        let label = required_non_empty_str(
+            obj,
+            "speaker_label",
+            "speaker_label must be a non-empty string",
+        )?;
+        let model = required_non_empty_str(obj, "model", "model must be a non-empty string")?;
+        let space = required_non_empty_str(obj, "space", "space must be a non-empty string")?;
+        let dim = required_i64(obj, "dim", "dim must be a positive integer")?;
+        let blob = decode_embedding_bytes(obj.get("embedding_b64"), dim)?;
+        let clean_seconds = optional_finite_f64(obj, "clean_seconds", "clean_seconds")?;
+
+        let raw_identity_name = obj.get("identity_name");
+        let raw_status = obj.get("match_status");
+        let (identity_id, resolved_status): (Option<i64>, Option<&str>) = match raw_identity_name {
+            None | Some(Value::Null) => {
+                if raw_status.is_some_and(|v| !v.is_null()) {
+                    return Err(error(
+                        "invalid_params",
+                        "match_status cannot be set without identity_name",
+                    ));
+                }
+                (None, None)
+            }
+            Some(Value::String(name_raw)) => {
+                let name = name_raw.trim();
+                if name.is_empty() {
+                    return Err(error(
+                        "invalid_params",
+                        "identity_name must be a non-empty string or null",
+                    ));
+                }
+                let id = get_or_create_identity(transaction, name, &now)?;
+                let status = match raw_status {
+                    None | Some(Value::Null) => "verified",
+                    Some(Value::String(s))
+                        if matches!(s.as_str(), "verified" | "auto" | "review") =>
+                    {
+                        s.as_str()
+                    }
+                    _ => return Err(error(
+                        "invalid_params",
+                        "match_status for named backfill must be 'verified', 'auto', or 'review'",
+                    )),
+                };
+                (Some(id), Some(status))
+            }
+            _ => {
+                return Err(error(
+                    "invalid_params",
+                    "identity_name must be a non-empty string or null",
+                ))
+            }
+        };
+
+        transaction
+            .execute(
+                "INSERT INTO speaker_voiceprint(
+                    post_id, speaker_label, model, space, dim, embedding,
+                    clean_seconds, source, identity_id, match_score, match_status, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'backfill', ?8, NULL, ?9, ?10)
+                ON CONFLICT(post_id, speaker_label, model) DO UPDATE SET
+                    space=excluded.space,
+                    dim=excluded.dim,
+                    embedding=excluded.embedding,
+                    clean_seconds=excluded.clean_seconds,
+                    source='backfill',
+                    identity_id=excluded.identity_id,
+                    match_score=NULL,
+                    match_status=excluded.match_status,
+                    created_at=excluded.created_at",
+                rusqlite::params![
+                    post_id,
+                    label,
+                    model,
+                    space,
+                    dim,
+                    blob,
+                    clean_seconds,
+                    identity_id,
+                    resolved_status,
+                    now
+                ],
+            )
+            .map_err(database_error)?;
+        upserted += 1;
+    }
+
+    Ok(json!({"upserted": upserted}))
+}
+
+fn name_speaker_voiceprint(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let post_id = required_i64(params, "post_id", "post_id is required")?;
+    let label = required_non_empty_str(
+        params,
+        "speaker_label",
+        "speaker_label must be a non-empty string",
+    )?;
+    let name = required_non_empty_str(
+        params,
+        "identity_name",
+        "identity_name must be a non-empty string",
+    )?;
+    let model = match params.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+        _ => {
+            return Err(error(
+                "invalid_params",
+                "model must be a non-empty string or null",
+            ))
+        }
+    };
+
+    let matching_count: i64 = match model {
+        Some(model_name) => transaction
+            .query_row(
+                "SELECT COUNT(*) FROM speaker_voiceprint WHERE post_id=?1 AND speaker_label=?2 AND model=?3",
+                rusqlite::params![post_id, label, model_name],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?,
+        None => transaction
+            .query_row(
+                "SELECT COUNT(*) FROM speaker_voiceprint WHERE post_id=?1 AND speaker_label=?2",
+                rusqlite::params![post_id, label],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?,
+    };
+
+    if matching_count == 0 {
+        return Err(error(
+            "invalid_params",
+            &format!("No voiceprint found for post {post_id} and speaker_label '{label}'"),
+        ));
+    }
+
+    let now = utc_now_naive();
+    let identity_id = get_or_create_identity(transaction, name, &now)?;
+    let updated = match model {
+        Some(model_name) => transaction
+            .execute(
+                "UPDATE speaker_voiceprint
+                 SET identity_id=?1, match_status='verified', match_score=NULL
+                 WHERE post_id=?2 AND speaker_label=?3 AND model=?4",
+                rusqlite::params![identity_id, post_id, label, model_name],
+            )
+            .map_err(database_error)?,
+        None => transaction
+            .execute(
+                "UPDATE speaker_voiceprint
+                 SET identity_id=?1, match_status='verified', match_score=NULL
+                 WHERE post_id=?2 AND speaker_label=?3",
+                rusqlite::params![identity_id, post_id, label],
+            )
+            .map_err(database_error)?,
+    };
+
+    Ok(json!({
+        "identity_id": identity_id,
+        "identity_name": name,
+        "updated": updated,
+    }))
+}
+
+fn update_voiceprint_matches(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let updates = params
+        .get("updates")
+        .and_then(Value::as_array)
+        .ok_or_else(|| error("invalid_params", "updates must be a list"))?;
+
+    let mut updated: usize = 0;
+    for item in updates {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| error("invalid_params", "each match update must be an object"))?;
+        let vp_id = required_i64(obj, "id", "id is required")?;
+        let identity_id = match obj.get("identity_id") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(parse_i64(val).ok_or_else(|| {
+                error("invalid_params", "identity_id must be an integer or null")
+            })?),
+        };
+        let match_score = optional_finite_f64(obj, "match_score", "match_score")?;
+        let match_status = match obj.get("match_status") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s))
+                if matches!(s.as_str(), "auto" | "verified" | "review" | "unknown") =>
+            {
+                Some(s.as_str())
+            }
+            _ => return Err(error("invalid_params", "invalid match_status")),
+        };
+
+        // Decisions are computed before this transaction; a rejection made
+        // meanwhile must win.
+        let changed = transaction
+            .execute(
+                "UPDATE speaker_voiceprint
+                 SET identity_id=?1, match_score=?2, match_status=?3
+                 WHERE id=?4 AND COALESCE(match_status, '') != 'verified'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM speaker_voiceprint_rejection
+                     WHERE voiceprint_id=?4 AND identity_id=?1)",
+                rusqlite::params![identity_id, match_score, match_status, vp_id],
+            )
+            .map_err(database_error)?;
+        updated += changed;
+    }
+
+    Ok(json!({"updated": updated}))
+}
+
+fn parse_voiceprint_id_list(params: &Map<String, Value>) -> Result<Vec<i64>, RpcError> {
+    let raw = params
+        .get("voiceprint_ids")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .ok_or_else(|| {
+            error(
+                "invalid_params",
+                "voiceprint_ids must be a non-empty list of integers",
+            )
+        })?;
+    let mut ids = Vec::with_capacity(raw.len());
+    for item in raw {
+        let id = parse_i64(item)
+            .ok_or_else(|| error("invalid_params", "voiceprint_ids must contain integers"))?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+fn assign_voiceprints_identity(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let vp_ids = parse_voiceprint_id_list(params)?;
+    let name = required_non_empty_str(
+        params,
+        "identity_name",
+        "identity_name must be a non-empty string",
+    )?;
+
+    let mut existing_count: i64 = 0;
+    for vp_id in &vp_ids {
+        let exists: Option<i64> = transaction
+            .query_row(
+                "SELECT 1 FROM speaker_voiceprint WHERE id=?1",
+                [vp_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        if exists.is_some() {
+            existing_count += 1;
+        }
+    }
+    if existing_count == 0 {
+        return Err(error("invalid_params", "No matching voiceprints found"));
+    }
+
+    let now = utc_now_naive();
+    let identity_id = get_or_create_identity(transaction, name, &now)?;
+    let mut updated: usize = 0;
+    for vp_id in &vp_ids {
+        updated += transaction
+            .execute(
+                "UPDATE speaker_voiceprint
+                 SET identity_id=?1, match_status='verified', match_score=NULL
+                 WHERE id=?2",
+                rusqlite::params![identity_id, vp_id],
+            )
+            .map_err(database_error)?;
+    }
+
+    Ok(json!({
+        "identity_id": identity_id,
+        "identity_name": name,
+        "updated": updated,
+    }))
+}
+
+fn reject_voiceprint_suggestion(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let vp_ids = parse_voiceprint_id_list(params)?;
+    let mut updated: usize = 0;
+    for vp_id in &vp_ids {
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO speaker_voiceprint_rejection(voiceprint_id, identity_id)
+                 SELECT id, identity_id FROM speaker_voiceprint
+                 WHERE id=?1 AND identity_id IS NOT NULL
+                   AND COALESCE(match_status, '') != 'verified'",
+                [vp_id],
+            )
+            .map_err(database_error)?;
+        updated += transaction
+            .execute(
+                "UPDATE speaker_voiceprint
+                 SET identity_id=NULL, match_score=NULL, match_status='unknown'
+                 WHERE id=?1 AND COALESCE(match_status, '') != 'verified'",
+                [vp_id],
+            )
+            .map_err(database_error)?;
+    }
+    Ok(json!({"updated": updated}))
+}
+
+fn rename_speaker_identity(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let identity_id = required_i64(params, "identity_id", "identity_id is required")?;
+    let new_name =
+        required_non_empty_str(params, "new_name", "new_name must be a non-empty string")?;
+
+    let exists: Option<i64> = transaction
+        .query_row(
+            "SELECT 1 FROM speaker_identity WHERE id=?1",
+            [identity_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if exists.is_none() {
+        return Err(error(
+            "invalid_params",
+            &format!("Identity {identity_id} not found"),
+        ));
+    }
+
+    let conflict: Option<i64> = transaction
+        .query_row(
+            "SELECT id FROM speaker_identity WHERE name=?1 AND id!=?2",
+            rusqlite::params![new_name, identity_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if conflict.is_some() {
+        return Err(error(
+            "invalid_params",
+            &format!("Identity name '{new_name}' already exists"),
+        ));
+    }
+
+    transaction
+        .execute(
+            "UPDATE speaker_identity SET name=?1 WHERE id=?2",
+            rusqlite::params![new_name, identity_id],
+        )
+        .map_err(database_error)?;
+
+    Ok(json!({"identity_id": identity_id, "name": new_name}))
+}
+
+fn merge_speaker_identities(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let source_id = required_i64(
+        params,
+        "source_identity_id",
+        "source_identity_id is required",
+    )?;
+    let target_id = required_i64(
+        params,
+        "target_identity_id",
+        "target_identity_id is required",
+    )?;
+    if source_id == target_id {
+        return Err(error(
+            "invalid_params",
+            "source_identity_id and target_identity_id must differ",
+        ));
+    }
+
+    let source_exists: Option<i64> = transaction
+        .query_row(
+            "SELECT 1 FROM speaker_identity WHERE id=?1",
+            [source_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if source_exists.is_none() {
+        return Err(error(
+            "invalid_params",
+            &format!("Source identity {source_id} not found"),
+        ));
+    }
+
+    let target_exists: Option<i64> = transaction
+        .query_row(
+            "SELECT 1 FROM speaker_identity WHERE id=?1",
+            [target_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if target_exists.is_none() {
+        return Err(error(
+            "invalid_params",
+            &format!("Target identity {target_id} not found"),
+        ));
+    }
+
+    let reassigned = transaction
+        .execute(
+            "UPDATE speaker_voiceprint SET identity_id=?1 WHERE identity_id=?2",
+            rusqlite::params![target_id, source_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO speaker_voiceprint_rejection(voiceprint_id, identity_id)
+             SELECT voiceprint_id, ?1 FROM speaker_voiceprint_rejection WHERE identity_id=?2",
+            rusqlite::params![target_id, source_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE identity_id=?1",
+            [source_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute("DELETE FROM speaker_identity WHERE id=?1", [source_id])
+        .map_err(database_error)?;
+
+    Ok(json!({
+        "source_identity_id": source_id,
+        "target_identity_id": target_id,
+        "reassigned": reassigned,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    use super::*;
+
+    fn test_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE post(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);
+             CREATE TABLE speaker_identity(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name TEXT NOT NULL UNIQUE,
+                 created_at DATETIME NOT NULL
+             );
+             CREATE TABLE speaker_voiceprint(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 post_id INTEGER NOT NULL,
+                 speaker_label TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 space TEXT NOT NULL,
+                 dim INTEGER NOT NULL,
+                 embedding BLOB NOT NULL,
+                 clean_seconds REAL,
+                 source VARCHAR(16) NOT NULL,
+                 identity_id INTEGER,
+                 match_score REAL,
+                 match_status VARCHAR(16),
+                 created_at DATETIME NOT NULL,
+                 UNIQUE(post_id, speaker_label, model)
+             );
+             CREATE TABLE speaker_voiceprint_rejection(
+                 voiceprint_id INTEGER NOT NULL, identity_id INTEGER NOT NULL,
+                 PRIMARY KEY(voiceprint_id, identity_id)
+             );
+             INSERT INTO post(id, title) VALUES (1, 'Ep 1');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn voiceprint_actions_round_trip() {
+        let mut conn = test_db();
+        let vec_bytes: Vec<u8> = [1.0_f32, 0.0_f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let b64 = STANDARD.encode(&vec_bytes);
+
+        let tx = conn.transaction().unwrap();
+        let res = replace_server_voiceprints(
+            &tx,
+            json!({
+                "post_id": 1,
+                "model": "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                "space": "wespeaker-resnet34-lm",
+                "voiceprints": [{
+                    "speaker_label": "SPEAKER_00",
+                    "dim": 2,
+                    "embedding_b64": b64,
+                    "clean_seconds": null
+                }]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["replaced"], 1);
+
+        let named = name_speaker_voiceprint(
+            &tx,
+            json!({
+                "post_id": 1,
+                "speaker_label": "SPEAKER_00",
+                "identity_name": "Host Alice"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(named["updated"], 1);
+        assert_eq!(named["identity_name"], "Host Alice");
+
+        // Verified rows must not be overwritten by update_voiceprint_matches.
+        let vp_id: i64 = tx
+            .query_row("SELECT id FROM speaker_voiceprint", [], |r| r.get(0))
+            .unwrap();
+        let updated = update_voiceprint_matches(
+            &tx,
+            json!({
+                "updates": [{
+                    "id": vp_id,
+                    "identity_id": null,
+                    "match_score": 0.1,
+                    "match_status": "unknown"
+                }]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated["updated"], 0);
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn backfill_guard_and_rejections_are_checked_in_the_transaction() {
+        let mut conn = test_db();
+        conn.execute_batch(
+            "CREATE TABLE transcript_segment(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL,
+                 sequence_num INTEGER, speaker_label TEXT, start_time REAL, end_time REAL);
+             INSERT INTO transcript_segment VALUES (40, 1, 0, 'SPEAKER_00', 0.0, 1.25),
+                                                   (41, 1, 1, NULL, 1.5, 2.0);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let bytes: Vec<u8> = [1.0_f32, 0.0_f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let item = json!({"post_id": 1, "speaker_label": "SPEAKER_00", "model": "m",
+                          "space": "s", "dim": 2, "embedding_b64": STANDARD.encode(&bytes)});
+        let call = |end_ms: i64| {
+            json!({"items": [item.clone()],
+                   "require_unchanged": {"post_id": 1,
+                                         "segments": [[40, 0, "SPEAKER_00", 0, end_ms]]}})
+        };
+
+        let replaced = upsert_voiceprints_backfill(&tx, call(1300).as_object().unwrap()).unwrap();
+        assert_eq!(replaced["skipped"], "changed");
+        let written = upsert_voiceprints_backfill(&tx, call(1250).as_object().unwrap()).unwrap();
+        assert_eq!(written["upserted"], 1);
+        let again = upsert_voiceprints_backfill(&tx, call(1250).as_object().unwrap()).unwrap();
+        assert_eq!(again["skipped"], "changed");
+
+        tx.execute("INSERT INTO speaker_voiceprint_rejection VALUES (1, 7)", [])
+            .unwrap();
+        let update = |identity: i64| {
+            json!({"updates": [{"id": 1, "identity_id": identity,
+                                "match_score": 0.9, "match_status": "auto"}]})
+        };
+        let rejected = update_voiceprint_matches(&tx, update(7).as_object().unwrap()).unwrap();
+        assert_eq!(rejected["updated"], 0);
+        let accepted = update_voiceprint_matches(&tx, update(8).as_object().unwrap()).unwrap();
+        assert_eq!(accepted["updated"], 1);
+    }
+
+    #[test]
+    fn delete_feed_voiceprints_removes_only_that_shows_rows() {
+        let mut conn = test_db();
+        conn.execute_batch(
+            "ALTER TABLE post ADD COLUMN feed_id INTEGER;
+             UPDATE post SET feed_id = 1;
+             INSERT INTO post(id, title, feed_id) VALUES (2, 'Other', 2);
+             INSERT INTO speaker_voiceprint(id, post_id, speaker_label, model, space, dim,
+                 embedding, source, created_at)
+             VALUES (1, 1, 'A', 'm', 's', 1, x'00000000', 'backfill', 'now'),
+                    (2, 2, 'A', 'm', 's', 1, x'00000000', 'backfill', 'now');
+             INSERT INTO speaker_voiceprint_rejection VALUES (1, 7), (2, 7);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let params = json!({"feed_id": 1});
+        let result = delete_feed_voiceprints(&tx, params.as_object().unwrap()).unwrap();
+        assert_eq!(result["deleted"], 1);
+        let remaining: Vec<i64> = tx
+            .prepare("SELECT id FROM speaker_voiceprint ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(remaining, vec![2]);
+        let rejections: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM speaker_voiceprint_rejection",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rejections, 1);
+    }
+
+    #[test]
+    fn backfill_guard_cancels_when_the_show_setting_changed() {
+        let mut conn = test_db();
+        conn.execute_batch(
+            "CREATE TABLE feed(id INTEGER PRIMARY KEY, voiceprints_enabled BOOLEAN);
+             INSERT INTO feed VALUES (1, 0);
+             ALTER TABLE post ADD COLUMN feed_id INTEGER;
+             UPDATE post SET feed_id = 1;
+             CREATE TABLE transcript_segment(id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL,
+                 sequence_num INTEGER, speaker_label TEXT, start_time REAL, end_time REAL);
+             INSERT INTO transcript_segment VALUES (40, 1, 0, 'SPEAKER_00', 0.0, 1.25);",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let bytes: Vec<u8> = [1.0_f32, 0.0_f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let call = |setting: Value| {
+            json!({"items": [{"post_id": 1, "speaker_label": "SPEAKER_00", "model": "m",
+                              "space": "s", "dim": 2, "embedding_b64": STANDARD.encode(&bytes)}],
+                   "require_unchanged": {"post_id": 1,
+                                         "segments": [[40, 0, "SPEAKER_00", 0, 1250]],
+                                         "feed_voiceprints_enabled": setting}})
+        };
+        let changed =
+            upsert_voiceprints_backfill(&tx, call(json!(true)).as_object().unwrap()).unwrap();
+        assert_eq!(changed["skipped"], "changed");
+        let written =
+            upsert_voiceprints_backfill(&tx, call(json!(false)).as_object().unwrap()).unwrap();
+        assert_eq!(written["upserted"], 1);
+    }
+}

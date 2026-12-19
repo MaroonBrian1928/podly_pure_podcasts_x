@@ -815,6 +815,9 @@ def test_existing_transcript_without_words_is_retranscribed_only_when_words_are_
         persist = mocker.patch.object(
             TranscriptionManager, "_persist_transcript_word_timestamps"
         )
+        persist_voiceprints = mocker.patch.object(
+            TranscriptionManager, "_persist_and_match_speaker_voiceprints"
+        )
         manager = TranscriptionManager(
             test_logger, test_config, db_session=db.session, transcriber=transcriber
         )
@@ -826,5 +829,6 @@ def test_existing_transcript_without_words_is_retranscribed_only_when_words_are_
         assert len(db_segments) == 1
         assert transcribe.called is (not words_optional)
         assert persist.called is (not words_optional)
+        persist_voiceprints.assert_not_called()
         if words_optional:
             assert rich_segments is None

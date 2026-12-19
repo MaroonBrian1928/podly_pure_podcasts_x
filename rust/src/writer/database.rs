@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
-pub const EXPECTED_SCHEMA_REVISION: &str = "abd0c65c51a8";
+pub const EXPECTED_SCHEMA_REVISION: &str = "15f9c7acf501";
 
 pub fn open_existing(path: &Path) -> Result<Connection> {
     let metadata = path
