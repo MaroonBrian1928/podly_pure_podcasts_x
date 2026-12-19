@@ -1105,10 +1105,6 @@ export const voicesApi = {
     const response = await api.get('/api/voices', { params });
     return response.data;
   },
-  getCardClips: async (voiceprintIds: number[]): Promise<VoiceClip[]> => {
-    const response = await api.post('/api/voices/clips', { voiceprint_ids: voiceprintIds });
-    return response.data.clips;
-  },
   getReviewQueue: async (params?: {
     limit?: number;
     offset?: number;

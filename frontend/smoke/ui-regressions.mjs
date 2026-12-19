@@ -226,12 +226,12 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
     }));
     return route.fulfill({ json: { summary, identities, unknown_groups, review_cards: [] } });
   });
-  await page.route('**/api/voices/clips', (route) => {
+  await page.route('**/api/voices/voiceprints/*/clips', (route) => {
     clipCalls++;
-    return route.fulfill({ json: { clips: [] } });
+    return route.fulfill({ json: { voiceprint_id: 1, clips: [] } });
   });
   await page.goto(`${base}/voices`);
-  const listen = page.getByRole('button', { name: 'Listen to clips' });
+  const listen = page.getByRole('button', { name: /^Play Host in / });
   await listen.first().waitFor();
   check(await listen.count() === 20 && !clipCalls && !catalogueCalls, 'only the first page loads');
   await page.getByText(/Backfill: 2\/3 done/).waitFor();
@@ -240,17 +240,16 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   await refreshed;
   check(queueCalls === 2 && !catalogueCalls, 'backfill refreshes only the queue on completion');
   await listen.first().click();
-  await page.getByText(/No non-ad transcript clips/).waitFor();
+  await page.getByText(/No clean clip of this speaker/).waitFor();
   check(clipCalls === 1, 'clips load on request');
   await page.getByRole('button', { name: 'Next', exact: true }).click();
   await page.getByText('Unknown voice #21', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Catalogue (1)' }).click();
   await page.getByText('Show all 30 appearances').waitFor();
-  check(await page.locator('tbody tr').count() === 10, 'catalogue starts collapsed');
+  check(await listen.count() === 10, 'catalogue starts collapsed');
   await page.getByText('Show all 30 appearances').click();
-  check(await page.locator('tbody tr').count() === 30, 'all appearances expand');
+  check(await listen.count() === 30, 'all appearances expand');
   await page.setViewportSize({ width: 390, height: 700 });
-  await page.locator('tbody').waitFor({ state: 'detached' });
   check(await page.getByText('Episode 30', { exact: true }).count() === 1, 'phone mounts one list');
 });
 

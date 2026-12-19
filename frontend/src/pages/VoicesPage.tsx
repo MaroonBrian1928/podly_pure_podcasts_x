@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import NameAssignForm from '../components/NameAssignForm';
-import { NOOP_PLAYER, useClipPlayer, type ClipPlayerState } from '../hooks/useClipPlayer';
+import { useClipPlayer, type ClipPlayerState } from '../hooks/useClipPlayer';
 import {
   voicesApi,
   type VoiceAppearance,
@@ -23,17 +23,6 @@ function formatSeconds(seconds: number): string {
   const secs = Math.round(seconds % 60);
   if (hours > 0) return `${hours}h ${mins}m`;
   return `${mins}m ${secs}s`;
-}
-
-function formatTimestamp(seconds: number): string {
-  const total = Math.max(0, Math.floor(seconds));
-  const hrs = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  if (hrs > 0) {
-    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-  return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
 function formatDate(iso: string | null): string {
@@ -64,109 +53,6 @@ function statusBadgeClass(status: string | null): string {
   }
 }
 
-
-function CardClips({ card, player }: {
-  card: VoiceReviewCard | VoiceUnknownGroupCard;
-  player: ClipPlayerState;
-}) {
-  const [requested, setRequested] = useState(false);
-  const { data, isFetching, isError, refetch } = useQuery({
-    queryKey: ['voices', 'clips', card.voiceprint_ids],
-    queryFn: () => voicesApi.getCardClips(card.voiceprint_ids),
-    enabled: requested,
-  });
-  const clips = card.clips ?? data;
-  if (clips) return <ClipList cardId={card.card_id} clips={clips} player={player} />;
-  return (
-    <button
-      type="button"
-      className="text-sm font-medium text-blue-600 hover:underline disabled:opacity-50"
-      disabled={isFetching}
-      onClick={() => isError ? void refetch() : setRequested(true)}
-    >
-      {isFetching ? 'Loading clips…' : isError ? 'Retry loading clips' : 'Listen to clips'}
-    </button>
-  );
-}
-
-function ClipList({
-  cardId,
-  clips,
-  player,
-}: {
-  cardId: string;
-  clips: VoiceClip[];
-  player: ClipPlayerState;
-}) {
-  if (clips.length === 0) {
-    return (
-      <div className="rounded-md border border-dashed border-gray-200 px-3 py-2 text-xs text-gray-500">
-        No non-ad transcript clips available for this speaker yet.
-      </div>
-    );
-  }
-
-  return (
-    <ul className="divide-y divide-gray-200 border-y border-gray-200">
-      {clips.map((clip, idx) => {
-        const clipKey = `${cardId}-clip-${idx}`;
-        const isCurrent = player.activeClipKey === clipKey;
-        const playing = isCurrent && player.isPlaying;
-        const pct = isCurrent ? Math.round(player.progress * 100) : 0;
-
-        return (
-          <li key={clipKey} className="space-y-2 py-3">
-            <div className="flex items-start gap-3">
-              <button
-                type="button"
-                disabled={!clip.audio_available}
-                onClick={() => player.playClip(clipKey, clip)}
-                className="btn btn-secondary btn-sm min-h-11 min-w-[5.5rem] flex-shrink-0 justify-center sm:min-h-0 disabled:opacity-50"
-                title={
-                  clip.audio_available
-                    ? 'Play clip from processed episode audio'
-                    : 'Processed audio file is not on disk'
-                }
-              >
-                {playing ? 'Pause' : 'Play'}{' '}
-                <span className="tabular-nums">
-                  ({Math.round(clip.duration_seconds)}s)
-                </span>
-              </button>
-              <div className="min-w-0 flex-1">
-                <p className="line-clamp-2 break-words text-sm font-medium text-gray-900">
-                  {clip.post_title}
-                </p>
-                <p className="mt-0.5 text-xs text-gray-500">
-                  <span className="font-medium text-gray-800">{clip.feed_title}</span>
-                  {' · '}
-                  {clip.speaker_label}
-                  {' · '}
-                  <span className="tabular-nums">
-                    {formatTimestamp(clip.processed_start)}–
-                    {formatTimestamp(clip.processed_end)}
-                  </span>
-                  {!clip.audio_available && ' · audio unavailable'}
-                </p>
-              </div>
-            </div>
-            {isCurrent && (
-              <div className="h-1 w-full overflow-hidden rounded-full bg-gray-200">
-                <div
-                  className="h-full bg-blue-600 transition-all duration-150"
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
-            )}
-            <p className="text-sm leading-relaxed text-gray-700 sm:text-xs">
-              “{clip.text}”
-            </p>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
 
 function showNames(items: { feed_title: string }[]): string[] {
   return [...new Set(items.map((item) => item.feed_title).filter(Boolean))];
@@ -214,13 +100,14 @@ interface RowCheck {
   onReject: (voiceprintIds: number[]) => void;
 }
 
-// Clips load on first play so a long catalogue costs nothing until it's used.
+// Clips load on first play, so a long list costs nothing until it's used.
 function useAppearanceClips(voiceprintId: number, player: ClipPlayerState) {
   const [clips, setClips] = useState<VoiceClip[] | null>(null);
   const [index, setIndex] = useState(0);
   const [loading, setLoading] = useState(false);
   const clipKey = (i: number) => `appearance-${voiceprintId}-${i}`;
-  const playing = clips !== null && player.activeClipKey === clipKey(index) && player.isPlaying;
+  const current = clips !== null && player.activeClipKey === clipKey(index);
+  const playing = current && player.isPlaying;
 
   const play = async (step = 0) => {
     let list = clips;
@@ -237,7 +124,7 @@ function useAppearanceClips(voiceprintId: number, player: ClipPlayerState) {
       }
     }
     if (list.length === 0) {
-      toast.error('No clean clip found for this speaker in the processed audio');
+      toast.error('No clean clip of this speaker in the processed audio');
       return;
     }
     const next = (index + step) % list.length;
@@ -245,233 +132,154 @@ function useAppearanceClips(voiceprintId: number, player: ClipPlayerState) {
     player.playClip(clipKey(next), list[next]);
   };
 
-  return { clips, index, loading, playing, play };
+  return { clips, index, loading, current, playing, play };
 }
 
-function CheckControls({
-  row,
-  check,
-  clipState,
-}: {
-  row: AppearanceRow;
-  check: RowCheck;
-  clipState: ReturnType<typeof useAppearanceClips>;
-}) {
-  const { clips, loading, playing, play } = clipState;
-  const label = loading ? 'Loading…' : playing ? 'Pause' : 'Play';
-  return (
-    <div className="flex flex-wrap items-center justify-end gap-1.5">
-      <button
-        type="button"
-        onClick={() => void play()}
-        disabled={loading}
-        aria-label={`${label} ${row.speaker_label} in ${row.post_title}`}
-        className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
-      >
-        {label}
-      </button>
-      {clips !== null && clips.length > 1 && (
-        <button
-          type="button"
-          onClick={() => void play(1)}
-          aria-label={`Next clip from ${row.post_title}`}
-          className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
-        >
-          Next
-        </button>
-      )}
-      {row.match_status === 'auto' && (
-        <button
-          type="button"
-          disabled={check.busy}
-          onClick={() => {
-            check.player.stopClip();
-            check.onReject([row.voiceprint_id]);
-          }}
-          className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
-        >
-          Not this person
-        </button>
-      )}
-    </div>
-  );
-}
-
-function ClipQuote({ clipState }: { clipState: ReturnType<typeof useAppearanceClips> }) {
-  const { clips, index } = clipState;
-  if (!clips || clips.length === 0) return null;
-  return (
-    <p className="mt-1 break-words text-xs text-gray-500">
-      “{clips[index].text}”
-      {clips.length > 1 && (
-        <span className="tabular-nums"> · {index + 1}/{clips.length}</span>
-      )}
-    </p>
-  );
-}
-
-function AppearanceListItem({
+/**
+ * One episode a voice appears in, with its own listen control. The quote and
+ * progress unfold under the row once it has been played.
+ */
+function AppearanceItem({
   row,
   lead,
   check,
 }: {
   row: AppearanceRow;
-  lead: string;
-  check?: RowCheck;
+  lead?: string;
+  check: RowCheck;
 }) {
-  const clipState = useAppearanceClips(row.voiceprint_id, check?.player ?? NOOP_PLAYER);
+  const clip = useAppearanceClips(row.voiceprint_id, check.player);
+  const { clips, index, loading, current, playing, play } = clip;
+  const quote = clips && clips.length > 0 ? clips[index] : null;
+  const canReject = row.match_status === 'auto';
+  const label = playing ? 'Pause' : 'Play';
+  const chip = row.match_status && row.match_status !== 'unknown' ? (
+    <MatchChip status={row.match_status} score={row.match_score} />
+  ) : null;
+
   return (
-    <li className="px-4 py-3">
-      <p className="break-words text-sm font-medium text-gray-900">{row.post_title}</p>
-      <p className="mt-0.5 text-xs text-gray-500">
-        <span className="font-medium text-gray-800">{lead}</span>
-        {' · '}
-        {formatDate(row.release_date)}
-      </p>
-      <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-gray-500">
-        <span className="tabular-nums">
-          {row.speaker_label} · {formatSeconds(row.talk_seconds)}
-        </span>
-        <MatchChip status={row.match_status} score={row.match_score} />
+    <li className="py-3">
+      <div className="flex items-start gap-3">
+        <button
+          type="button"
+          onClick={() => void play()}
+          disabled={loading}
+          aria-busy={loading}
+          aria-label={`${label} ${row.speaker_label} in ${row.post_title}`}
+          className="btn btn-secondary btn-sm w-[4.75rem] shrink-0 justify-center gap-1.5"
+        >
+          {loading && (
+            <span
+              aria-hidden="true"
+              className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
+            />
+          )}
+          {loading ? 'Load' : label}
+        </button>
+        <div className="min-w-0 flex-1">
+          <p className="line-clamp-2 break-words text-sm font-medium text-gray-900">
+            {row.post_title}
+          </p>
+          <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500">
+            {[
+              lead ? <span className="font-medium text-gray-800">{lead}</span> : null,
+              formatDate(row.release_date),
+              <span className="font-mono">{row.speaker_label}</span>,
+              <span className="tabular-nums">{formatSeconds(row.talk_seconds)}</span>,
+            ]
+              .filter(Boolean)
+              .map((part, i) => (
+                <span key={i} className="whitespace-nowrap">
+                  {part}
+                </span>
+              ))}
+            {chip && <span className="sm:hidden">{chip}</span>}
+          </p>
+        </div>
+        {chip && <div className="hidden shrink-0 pt-0.5 sm:block">{chip}</div>}
       </div>
-      {check && (
-        <>
-          <ClipQuote clipState={clipState} />
-          <div className="mt-2">
-            <CheckControls row={row} check={check} clipState={clipState} />
+
+      {(quote || canReject) && (
+        <div className="mt-2 space-y-2 sm:pl-[5.5rem]">
+          {quote && current && (
+            <div className="h-1 w-full overflow-hidden rounded-full bg-gray-200">
+              <div
+                className="h-full bg-blue-600 transition-[width] duration-150 motion-reduce:transition-none"
+                style={{ width: `${Math.round(check.player.progress * 100)}%` }}
+              />
+            </div>
+          )}
+          {quote && (
+            <p className="break-words text-sm leading-relaxed text-gray-700">“{quote.text}”</p>
+          )}
+          <div className="-ml-2.5 flex flex-wrap items-center gap-2">
+            {clips && clips.length > 1 && (
+              <button
+                type="button"
+                onClick={() => void play(1)}
+                className="btn btn-ghost btn-sm"
+              >
+                Next clip
+                <span className="tabular-nums text-gray-500">
+                  {index + 1}/{clips.length}
+                </span>
+              </button>
+            )}
+            {canReject && (
+              <button
+                type="button"
+                disabled={check.busy}
+                onClick={() => {
+                  check.player.stopClip();
+                  check.onReject([row.voiceprint_id]);
+                }}
+                className="btn btn-ghost btn-sm"
+              >
+                Not this person
+              </button>
+            )}
           </div>
-        </>
+        </div>
       )}
     </li>
   );
 }
 
-function AppearanceTableRow({
-  row,
-  lead,
-  leadIsShow,
-  check,
-}: {
-  row: AppearanceRow;
-  lead: string;
-  leadIsShow: boolean;
-  check?: RowCheck;
-}) {
-  const clipState = useAppearanceClips(row.voiceprint_id, check?.player ?? NOOP_PLAYER);
-  return (
-    <tr className="align-top hover:bg-gray-50">
-      <td
-        className={
-          leadIsShow ? 'px-4 py-2 text-gray-700' : 'px-4 py-2 font-medium text-gray-900'
-        }
-      >
-        {lead}
-      </td>
-      <td
-        className={
-          leadIsShow ? 'px-4 py-2 font-medium text-gray-900' : 'px-4 py-2 text-gray-800'
-        }
-      >
-        {row.post_title}
-        {check && <ClipQuote clipState={clipState} />}
-      </td>
-      <td className="whitespace-nowrap px-4 py-2 text-gray-600">
-        {formatDate(row.release_date)}
-      </td>
-      <td className="px-4 py-2 font-mono text-xs text-gray-600">{row.speaker_label}</td>
-      <td className="px-4 py-2 text-right tabular-nums text-gray-700">
-        {formatSeconds(row.talk_seconds)}
-      </td>
-      <td className="px-4 py-2 text-right">
-        <MatchChip status={row.match_status} score={row.match_score} />
-      </td>
-      {check && (
-        <td className="px-4 py-2">
-          <CheckControls row={row} check={check} clipState={clipState} />
-        </td>
-      )}
-    </tr>
-  );
-}
-
-const desktopQuery = '(min-width: 40rem)';
-function subscribeDesktop(onChange: () => void) {
-  const query = window.matchMedia(desktopQuery);
-  query.addEventListener('change', onChange);
-  return () => query.removeEventListener('change', onChange);
-}
-
-function AppearanceRows({
+function AppearanceList({
   rows,
-  lead,
   check,
+  leadFor,
+  initial,
+  noun = 'episode',
+  inset = false,
 }: {
   rows: AppearanceRow[];
-  lead: 'show' | 'identity';
-  check?: RowCheck;
+  check: RowCheck;
+  leadFor?: (row: AppearanceRow) => string | undefined;
+  initial: number;
+  noun?: string;
+  inset?: boolean;
 }) {
-  const desktop = useSyncExternalStore(subscribeDesktop, () => window.matchMedia(desktopQuery).matches);
   const [expanded, setExpanded] = useState(false);
-  const visibleRows = expanded ? rows : rows.slice(0, 10);
-  const leadLabel = lead === 'show' ? 'Show' : 'Identity';
-  const leadValue = (row: AppearanceRow) =>
-    lead === 'show' ? row.feed_title : row.identity_name ?? '';
+  const visible = expanded ? rows : rows.slice(0, initial);
   return (
-    <>
-      {!desktop ? (
-        <ul className="divide-y divide-gray-200">
-          {visibleRows.map((row) => (
-            <AppearanceListItem
-              key={row.voiceprint_id}
-              row={row}
-              lead={leadValue(row)}
-              check={check}
-            />
-          ))}
-        </ul>
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-gray-200 text-sm">
-            <thead>
-              <tr className="bg-gray-50/50 text-left text-xs font-medium text-gray-600">
-                <th className="px-4 py-2">{leadLabel}</th>
-                <th className="px-4 py-2">Episode</th>
-                <th className="px-4 py-2">Date</th>
-                <th className="px-4 py-2">Label</th>
-                <th className="px-4 py-2 text-right">Talk time</th>
-                <th className="px-4 py-2 text-right">Match</th>
-                {check && (
-                  <th className="px-4 py-2 text-right">
-                    <span className="sr-only">Listen</span>
-                  </th>
-                )}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-200">
-              {visibleRows.map((row) => (
-                <AppearanceTableRow
-                  key={row.voiceprint_id}
-                  row={row}
-                  lead={leadValue(row)}
-                  leadIsShow={lead === 'show'}
-                  check={check}
-                />
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {rows.length > 10 && (
+    <div>
+      <ul className={`divide-y divide-gray-200 ${inset ? 'px-4' : 'border-y border-gray-200'}`}>
+        {visible.map((row) => (
+          <AppearanceItem key={row.voiceprint_id} row={row} lead={leadFor?.(row)} check={check} />
+        ))}
+      </ul>
+      {rows.length > initial && (
         <button
           type="button"
-          className="px-4 py-2 text-sm font-medium text-blue-600 hover:underline"
           aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
+          className={`btn btn-ghost btn-sm mt-2 ${inset ? 'mx-1.5 mb-2' : '-ml-2.5'}`}
         >
-          {expanded ? 'Show fewer' : `Show all ${rows.length} appearances`}
+          {expanded ? 'Show fewer' : `Show all ${rows.length} ${noun}s`}
         </button>
       )}
-    </>
+    </div>
   );
 }
 
@@ -512,10 +320,6 @@ function ReviewVoiceCard({
           {appearance && (
             <>
               <ShowLine shows={showNames(card.appearances)} episodes={card.appearances.length} />
-              <p className="mt-0.5 break-words text-xs text-gray-500">
-                {appearance.post_title} · {appearance.speaker_label} ·{' '}
-                <span className="tabular-nums">{formatSeconds(appearance.talk_seconds)}</span>
-              </p>
             </>
           )}
         </div>
@@ -543,7 +347,7 @@ function ReviewVoiceCard({
         </div>
       </div>
 
-      <CardClips card={card} player={player} />
+      <AppearanceList rows={card.appearances} check={{ player, busy, onReject }} initial={1} />
 
       <NameAssignForm
         identities={identities}
@@ -571,7 +375,10 @@ function UnknownGroupCard({
   busy: boolean;
   onAssign: (voiceprintIds: number[], name: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const rows = useMemo(
+    () => [...card.appearances].sort((a, b) => b.talk_seconds - a.talk_seconds),
+    [card.appearances]
+  );
 
   return (
     <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
@@ -586,39 +393,14 @@ function UnknownGroupCard({
             </span>
           </div>
           <ShowLine shows={showNames(card.appearances)} episodes={card.episode_count} />
-          {card.appearances.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              aria-expanded={expanded}
-              className="mt-1 min-h-11 text-xs text-blue-600 hover:underline sm:min-h-0"
-            >
-              {expanded ? 'Hide appearances' : 'Show appearances'}
-            </button>
-          )}
         </div>
       </div>
 
-      {expanded && (
-        <ul className="divide-y divide-gray-100 rounded-md border border-gray-200 text-xs">
-          {card.appearances.map((app) => (
-            <li
-              key={app.voiceprint_id}
-              className="flex flex-col gap-0.5 px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2"
-            >
-              <span className="break-words text-gray-900">
-                <span className="font-medium">{app.feed_title}</span> · {app.post_title}
-              </span>
-              <span className="tabular-nums text-gray-500">
-                {app.speaker_label} · {formatSeconds(app.talk_seconds)} ·{' '}
-                {formatDate(app.release_date)}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      <CardClips card={card} player={player} />
+      <AppearanceList
+        rows={rows}
+        check={{ player, busy, onReject: () => {} }}
+        initial={3}
+      />
 
       <NameAssignForm
         identities={identities}
@@ -788,10 +570,13 @@ function IdentityCatalogueCard({
           No verified or auto-matched appearances yet.
         </div>
       ) : (
-        <AppearanceRows
+        <AppearanceList
           rows={identity.appearances}
-          lead="show"
           check={{ player, busy, onReject }}
+          leadFor={(row) => row.feed_title}
+          initial={10}
+          noun="appearance"
+          inset
         />
       )}
     </div>
@@ -1297,14 +1082,17 @@ export default function VoicesPage() {
                         · {pluralize(group.rows.length, 'appearance')}
                       </p>
                     </div>
-                    <AppearanceRows
+                    <AppearanceList
                       rows={group.rows}
-                      lead="identity"
                       check={{
                         player,
                         busy: anyBusy,
                         onReject: (ids) => rejectMutation.mutate({ voiceprint_ids: ids }),
                       }}
+                      leadFor={(row) => row.identity_name}
+                      initial={10}
+                      noun="appearance"
+                      inset
                     />
                   </div>
                 ))}
