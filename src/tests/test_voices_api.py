@@ -6,7 +6,9 @@ import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
+import pytest
 from flask import Flask, g
 
 from app.auth import AuthSettings
@@ -1419,3 +1421,65 @@ def test_rust_group_with_two_voiceprints_of_one_post_is_rejected(
         )
         groups = voices_routes._group_unknown(voices_routes._load_unknown_inputs(), 0.8)
         assert sorted(g.voiceprint_ids for g in groups) == [(ids[1],), (ids[2],)]
+
+
+def test_catalogue_is_cached_until_a_voiceprint_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.routes import voices_routes
+
+    app = _make_voices_app(tmp_path, require_auth=False)
+    calls = {"n": 0}
+    real = voices_routes._voices_catalogue_python
+
+    def counting(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(voices_routes, "_rust_voices_catalogue", lambda *a: None)
+    monkeypatch.setattr(voices_routes, "_voices_catalogue_python", counting)
+    voices_routes._catalogue_cache.clear()
+
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="Cache Feed", rss_url="https://example.com/cache.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = Post(
+            feed_id=feed.id,
+            guid="guid-cache",
+            download_url="https://example.com/cache.mp3",
+            title="Cache Episode",
+            whitelisted=True,
+        )
+        db.session.add(post)
+        db.session.flush()
+        blob, dim = pack_embedding([1.0, 0.0, 0.0, 0.0])
+        vp = SpeakerVoiceprint(
+            post_id=post.id,
+            speaker_label="SPEAKER_00",
+            model="m",
+            space=CANONICAL_WESPEAKER_SPACE,
+            dim=dim,
+            embedding=blob,
+            source="server",
+            match_status="unknown",
+        )
+        db.session.add(vp)
+        db.session.commit()
+
+        client = app.test_client()
+        first = client.get("/api/voices").get_json()
+        second = client.get("/api/voices").get_json()
+        assert calls["n"] == 1
+        assert first == second
+
+        vp.match_status = "review"
+        db.session.commit()
+        client.get("/api/voices")
+        assert calls["n"] == 2
+
+        db.session.add(SpeakerIdentity(name="New Person"))
+        db.session.commit()
+        client.get("/api/voices")
+        assert calls["n"] == 3

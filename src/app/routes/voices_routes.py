@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import flask
 from flask import Blueprint, jsonify, request
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.orm import defer, load_only
 
 from app.auth.guards import require_admin
@@ -615,10 +615,48 @@ def api_list_voices() -> flask.Response:
     if err is not None:
         return err
 
-    payload = _rust_voices_catalogue(feed_id_filter, identity_id_filter)
-    if payload is None:
-        payload = _voices_catalogue_python(feed_id_filter, identity_id_filter)
-    return flask.jsonify(payload)
+    key = (
+        feed_id_filter,
+        identity_id_filter,
+        default_unknown_group_threshold(),
+        default_unknown_group_centroid_floor(),
+        _catalogue_fingerprint(),
+    )
+    with _catalogue_cache_lock:
+        body = _catalogue_cache.get(key)
+    if body is None:
+        payload = _rust_voices_catalogue(feed_id_filter, identity_id_filter)
+        if payload is None:
+            payload = _voices_catalogue_python(feed_id_filter, identity_id_filter)
+        body = flask.jsonify(payload).get_data()
+        with _catalogue_cache_lock:
+            if len(_catalogue_cache) >= _CATALOGUE_CACHE_SIZE:
+                _catalogue_cache.pop(next(iter(_catalogue_cache)))
+            _catalogue_cache[key] = body
+    return flask.Response(body, mimetype="application/json")
+
+
+# Talk time sums over every transcript segment (about a million rows on a real
+# library), so the catalogue is cached until a table it reads changes.
+_CATALOGUE_CACHE_SIZE = 8
+_catalogue_cache: dict[tuple[Any, ...], bytes] = {}
+_catalogue_cache_lock = threading.Lock()
+
+
+def _catalogue_fingerprint() -> tuple[Any, ...]:
+    """Cheap summary of the rows the catalogue reads; any relevant write changes it."""
+    queries = (
+        "SELECT count(*), max(id), total(coalesce(identity_id, 0) * id),"
+        " total(length(coalesce(match_status, '')) * id),"
+        " total(coalesce(match_score, 0) * id), total(length(speaker_label) * id)"
+        " FROM speaker_voiceprint",
+        "SELECT group_concat(id || ':' || name, '|') FROM speaker_identity",
+        "SELECT group_concat(id || ':' || coalesce(title, ''), '|') FROM feed",
+        "SELECT count(*), max(id), total(length(coalesce(title, '')) * id),"
+        " total(coalesce(julianday(release_date), 0)) FROM post",
+        "SELECT max(rowid) FROM transcript_segment",
+    )
+    return tuple(tuple(db.session.execute(text(sql)).one()) for sql in queries)
 
 
 def _rust_voices_catalogue(

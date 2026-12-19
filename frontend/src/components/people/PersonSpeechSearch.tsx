@@ -47,6 +47,12 @@ function Highlighted({ text, query }: { text: string; query: string }) {
   );
 }
 
+// One transcript line is often two seconds, and MP3 seeks can land a second
+// or two off; pad playback so the line is still heard.
+const LEAD_IN_SECONDS = 1;
+const TAIL_SECONDS = 1.5;
+const MIN_PLAY_SECONDS = 4;
+
 function toClip(result: SpeechSearchResult): VoiceClip | null {
   if (
     result.processed_start === null ||
@@ -63,9 +69,15 @@ function toClip(result: SpeechSearchResult): VoiceClip | null {
     speaker_label: '',
     original_start: result.original_start,
     original_end: result.original_end,
-    processed_start: result.processed_start,
-    processed_end: result.processed_end,
-    duration_seconds: result.processed_end - result.processed_start,
+    processed_start: Math.max(0, result.processed_start - LEAD_IN_SECONDS),
+    processed_end: Math.max(
+      result.processed_end + TAIL_SECONDS,
+      result.processed_start + MIN_PLAY_SECONDS
+    ),
+    duration_seconds: Math.max(
+      result.processed_end - result.processed_start + LEAD_IN_SECONDS + TAIL_SECONDS,
+      MIN_PLAY_SECONDS
+    ),
     text: result.text,
     audio_url: result.audio_url,
     audio_available: true,
