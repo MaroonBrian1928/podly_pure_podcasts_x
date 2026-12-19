@@ -1,16 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import NameAssignForm from '../components/NameAssignForm';
 import { useClipPlayer, type ClipPlayerState } from '../hooks/useClipPlayer';
 import {
+  samePostConflicts,
   voicesApi,
+  type SamePostConflict,
   type VoiceAppearance,
   type VoiceClip,
+  type VoiceHeldCard,
   type VoiceIdentityEntry,
   type VoiceReviewCard,
   type VoiceUnknownGroupCard,
 } from '../services/api';
+
+type ActionOutcome =
+  | { kind: 'ok' }
+  | { kind: 'error' }
+  | { kind: 'conflict'; conflicts: SamePostConflict[] };
 
 type ActiveTab = 'review' | 'catalogue';
 type CatalogueView = 'identity' | 'feed';
@@ -47,6 +55,7 @@ function statusBadgeClass(status: string | null): string {
     case 'auto':
       return 'border-blue-200 bg-blue-50 text-blue-700';
     case 'review':
+    case 'held':
       return 'border-amber-200 bg-amber-50 text-amber-700';
     default:
       return 'border-gray-200 bg-gray-100 text-gray-600';
@@ -97,7 +106,8 @@ interface AppearanceRow {
 interface RowCheck {
   player: ClipPlayerState;
   busy: boolean;
-  onReject: (voiceprintIds: number[]) => void;
+  /** Takes the name off a verified or auto row; omitted where rows are read-only. */
+  onRemove?: (row: AppearanceRow) => void;
 }
 
 // Clips load on first play, so a long list costs nothing until it's used.
@@ -151,7 +161,9 @@ function AppearanceItem({
   const clip = useAppearanceClips(row.voiceprint_id, check.player);
   const { clips, index, loading, current, playing, play } = clip;
   const quote = clips && clips.length > 0 ? clips[index] : null;
-  const canReject = row.match_status === 'auto';
+  const canReject =
+    check.onRemove !== undefined &&
+    (row.match_status === 'auto' || row.match_status === 'verified');
   const label = playing ? 'Pause' : 'Play';
   const chip = row.match_status && row.match_status !== 'unknown' ? (
     <MatchChip status={row.match_status} score={row.match_score} />
@@ -231,7 +243,7 @@ function AppearanceItem({
                 disabled={check.busy}
                 onClick={() => {
                   check.player.stopClip();
-                  check.onReject([row.voiceprint_id]);
+                  check.onRemove?.(row);
                 }}
                 className="btn btn-ghost btn-sm"
               >
@@ -283,6 +295,158 @@ function AppearanceList({
   );
 }
 
+type AssignHandler = (
+  voiceprintIds: number[],
+  name: string,
+  allowSamePostIds?: number[]
+) => Promise<ActionOutcome>;
+
+/**
+ * One name given to one episode's two voices needs the admin's say-so: lists
+ * each such episode with playable rows and lets them confirm it per episode.
+ */
+function SamePostConflictPanel({
+  name,
+  conflicts,
+  player,
+  busy,
+  onRetry,
+  onLeaveOut,
+  onCancel,
+}: {
+  name: string;
+  conflicts: SamePostConflict[];
+  player: ClipPlayerState;
+  busy: boolean;
+  onRetry: (allowPostIds: number[]) => void;
+  onLeaveOut?: () => void;
+  onCancel: () => void;
+}) {
+  const headingId = useId();
+  const [allowed, setAllowed] = useState<Set<number>>(new Set());
+  const toggle = (postId: number) =>
+    setAllowed((prev) => {
+      const next = new Set(prev);
+      if (next.has(postId)) next.delete(postId);
+      else next.add(postId);
+      return next;
+    });
+
+  return (
+    <section
+      aria-labelledby={headingId}
+      className="space-y-3 rounded-lg border border-amber-200 bg-amber-50 p-3"
+    >
+      <p id={headingId} className="text-sm font-medium text-amber-900">
+        Each of these episodes would give {name} more than one voice.
+      </p>
+      {conflicts.map((conflict) => (
+        <div key={conflict.post_id} className="rounded-md border border-amber-200 bg-surface">
+          <div className="px-3 pt-2">
+            <p className="break-words text-sm font-medium text-gray-900">{conflict.post_title}</p>
+            <p className="text-xs text-gray-500">
+              {conflict.feed_title} · {formatDate(conflict.release_date)}
+            </p>
+          </div>
+          <ul className="divide-y divide-gray-200 px-3">
+            {conflict.voiceprints.map((vp) => (
+              <AppearanceItem
+                key={vp.voiceprint_id}
+                row={{ ...vp, identity_name: vp.identity_name ?? undefined }}
+                lead={vp.requested ? 'In this selection' : (vp.identity_name ?? undefined)}
+                check={{ player, busy }}
+              />
+            ))}
+          </ul>
+          <label className="flex min-h-11 cursor-pointer items-center gap-2 border-t border-gray-200 px-3 text-sm text-gray-800">
+            <input
+              type="checkbox"
+              className="h-4 w-4"
+              checked={allowed.has(conflict.post_id)}
+              onChange={() => toggle(conflict.post_id)}
+            />
+            Both are {name}
+          </label>
+        </div>
+      ))}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          disabled={busy || allowed.size === 0}
+          onClick={() => onRetry([...allowed])}
+          className="btn btn-primary btn-sm min-h-11 sm:min-h-0"
+        >
+          Assign with {pluralize(allowed.size, 'episode')} confirmed
+        </button>
+        {onLeaveOut && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onLeaveOut}
+            className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
+          >
+            Leave these episodes out
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onCancel}
+          className="btn btn-ghost btn-sm min-h-11 sm:min-h-0"
+        >
+          Cancel
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function useAssignFlow(onAssign: AssignHandler, player: ClipPlayerState, busy: boolean) {
+  const [pending, setPending] = useState<{
+    ids: number[];
+    name: string;
+    conflicts: SamePostConflict[];
+  } | null>(null);
+
+  const run = async (ids: number[], name: string, allow?: number[]) => {
+    const outcome = await onAssign(ids, name, allow);
+    setPending(
+      outcome.kind === 'conflict' ? { ids, name, conflicts: outcome.conflicts } : null
+    );
+    return outcome.kind === 'ok';
+  };
+
+  const leaveOut = () => {
+    if (!pending) return;
+    const skipped = new Set(
+      pending.conflicts.flatMap((c) =>
+        c.voiceprints.filter((vp) => vp.requested).map((vp) => vp.voiceprint_id)
+      )
+    );
+    const remaining = pending.ids.filter((id) => !skipped.has(id));
+    if (remaining.length === 0) {
+      setPending(null);
+      toast('Nothing left to assign');
+      return;
+    }
+    void run(remaining, pending.name);
+  };
+
+  const panel = pending ? (
+    <SamePostConflictPanel
+      key={pending.conflicts.map((c) => c.post_id).join('-')}
+      name={pending.name}
+      conflicts={pending.conflicts}
+      player={player}
+      busy={busy}
+      onRetry={(allow) => void run(pending.ids, pending.name, allow)}
+      onLeaveOut={leaveOut}
+      onCancel={() => setPending(null)}
+    />
+  ) : null;
+
+  return { assign: run, panel };
+}
+
 function ReviewVoiceCard({
   card,
   identities,
@@ -295,10 +459,11 @@ function ReviewVoiceCard({
   identities: { id: number; name: string }[];
   player: ClipPlayerState;
   busy: boolean;
-  onAssign: (voiceprintIds: number[], name: string) => void;
+  onAssign: AssignHandler;
   onReject: (voiceprintIds: number[]) => void;
 }) {
   const appearance = card.appearances[0];
+  const { assign, panel } = useAssignFlow(onAssign, player, busy);
 
   return (
     <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
@@ -328,9 +493,7 @@ function ReviewVoiceCard({
             <button
               type="button"
               disabled={busy}
-              onClick={() =>
-                onAssign(card.voiceprint_ids, card.suggested_identity_name!)
-              }
+              onClick={() => void assign(card.voiceprint_ids, card.suggested_identity_name!)}
               className="btn btn-primary btn-sm min-h-11 sm:min-h-0"
             >
               Confirm {card.suggested_identity_name}
@@ -347,8 +510,8 @@ function ReviewVoiceCard({
         </div>
       </div>
 
-      <AppearanceList rows={card.appearances} check={{ player, busy, onReject }} initial={1} />
-
+      <AppearanceList rows={card.appearances} check={{ player, busy }} initial={1} />
+      {panel}
       <NameAssignForm
         identities={identities}
         voiceprintIds={card.voiceprint_ids}
@@ -356,7 +519,51 @@ function ReviewVoiceCard({
         placeholder="Or assign a different name…"
         submitLabel="Assign"
         submitClassName="btn btn-secondary btn-sm"
-        onAssign={onAssign}
+        onAssign={assign}
+      />
+    </div>
+  );
+}
+
+function HeldVoiceCard({
+  card,
+  identities,
+  player,
+  busy,
+  onAssign,
+}: {
+  card: VoiceHeldCard;
+  identities: { id: number; name: string }[];
+  player: ClipPlayerState;
+  busy: boolean;
+  onAssign: AssignHandler;
+}) {
+  const { assign, panel } = useAssignFlow(onAssign, player, busy);
+
+  return (
+    <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
+      <div>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-semibold text-gray-900">Needs a name</h3>
+          <span
+            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass('held')}`}
+          >
+            held
+          </span>
+        </div>
+        <ShowLine shows={showNames(card.appearances)} episodes={card.appearances.length} />
+      </div>
+
+      <AppearanceList rows={card.appearances} check={{ player, busy }} initial={1} />
+      {panel}
+      <NameAssignForm
+        identities={identities}
+        voiceprintIds={card.voiceprint_ids}
+        busy={busy}
+        placeholder="Type a name or pick an existing person…"
+        submitLabel="Assign & Match"
+        submitClassName="btn btn-primary btn-sm"
+        onAssign={assign}
       />
     </div>
   );
@@ -373,8 +580,9 @@ function UnknownGroupCard({
   identities: { id: number; name: string }[];
   player: ClipPlayerState;
   busy: boolean;
-  onAssign: (voiceprintIds: number[], name: string) => void;
+  onAssign: AssignHandler;
 }) {
+  const { assign, panel } = useAssignFlow(onAssign, player, busy);
   const rows = useMemo(
     () => [...card.appearances].sort((a, b) => b.talk_seconds - a.talk_seconds),
     [card.appearances]
@@ -398,10 +606,10 @@ function UnknownGroupCard({
 
       <AppearanceList
         rows={rows}
-        check={{ player, busy, onReject: () => {} }}
+        check={{ player, busy }}
         initial={3}
       />
-
+      {panel}
       <NameAssignForm
         identities={identities}
         voiceprintIds={card.voiceprint_ids}
@@ -409,7 +617,7 @@ function UnknownGroupCard({
         placeholder="Type a name or pick an existing person…"
         submitLabel="Assign & Match"
         submitClassName="btn btn-primary btn-sm"
-        onAssign={onAssign}
+        onAssign={assign}
       />
     </div>
   );
@@ -420,7 +628,7 @@ function IdentityCatalogueCard({
   allIdentities,
   busy,
   player,
-  onReject,
+  onRemove,
   onRename,
   onMerge,
 }: {
@@ -428,14 +636,19 @@ function IdentityCatalogueCard({
   allIdentities: VoiceIdentityEntry[];
   busy: boolean;
   player: ClipPlayerState;
-  onReject: (voiceprintIds: number[]) => void;
+  onRemove: (row: AppearanceRow, name: string) => void;
   onRename: (identityId: number, newName: string) => void;
-  onMerge: (sourceId: number, targetId: number) => void;
+  onMerge: (
+    sourceId: number,
+    targetId: number,
+    allowSamePostIds?: number[]
+  ) => Promise<ActionOutcome>;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState(identity.name);
   const [merging, setMerging] = useState(false);
   const [mergeTargetId, setMergeTargetId] = useState('');
+  const [mergeConflicts, setMergeConflicts] = useState<SamePostConflict[] | null>(null);
 
   const otherIdentities = allIdentities.filter((other) => other.id !== identity.id);
 
@@ -450,14 +663,27 @@ function IdentityCatalogueCard({
     setRenaming(false);
   };
 
-  const handleMergeSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const runMerge = async (allow?: number[]) => {
     const targetId = Number(mergeTargetId);
     if (!Number.isFinite(targetId) || targetId <= 0) return;
-    onMerge(identity.id, targetId);
-    setMerging(false);
-    setMergeTargetId('');
+    const outcome = await onMerge(identity.id, targetId, allow);
+    if (outcome.kind === 'conflict') {
+      setMergeConflicts(outcome.conflicts);
+      return;
+    }
+    setMergeConflicts(null);
+    if (outcome.kind === 'ok') {
+      setMerging(false);
+      setMergeTargetId('');
+    }
   };
+
+  const handleMergeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runMerge();
+  };
+
+  const mergeTargetName = otherIdentities.find((o) => String(o.id) === mergeTargetId)?.name;
 
   return (
     <div className="rounded-lg border border-gray-200 bg-surface overflow-hidden">
@@ -538,7 +764,10 @@ function IdentityCatalogueCard({
           </span>
           <select
             value={mergeTargetId}
-            onChange={(e) => setMergeTargetId(e.target.value)}
+            onChange={(e) => {
+              setMergeTargetId(e.target.value);
+              setMergeConflicts(null);
+            }}
             className="input text-sm"
           >
             <option value="">Select target identity…</option>
@@ -557,12 +786,29 @@ function IdentityCatalogueCard({
           </button>
           <button
             type="button"
-            onClick={() => setMerging(false)}
+            onClick={() => {
+              setMerging(false);
+              setMergeConflicts(null);
+            }}
             className="btn btn-secondary btn-sm"
           >
             Cancel
           </button>
         </form>
+      )}
+
+      {merging && mergeConflicts && (
+        <div className="border-b border-gray-200 bg-gray-50 px-4 py-2.5">
+          <SamePostConflictPanel
+            key={mergeConflicts.map((c) => c.post_id).join('-')}
+            name={mergeTargetName ?? 'this person'}
+            conflicts={mergeConflicts}
+            player={player}
+            busy={busy}
+            onRetry={(allow) => void runMerge(allow)}
+            onCancel={() => setMergeConflicts(null)}
+          />
+        </div>
       )}
 
       {identity.appearances.length === 0 ? (
@@ -572,7 +818,7 @@ function IdentityCatalogueCard({
       ) : (
         <AppearanceList
           rows={identity.appearances}
-          check={{ player, busy, onReject }}
+          check={{ player, busy, onRemove: (row) => onRemove(row, identity.name) }}
           leadFor={(row) => row.feed_title}
           initial={10}
           noun="appearance"
@@ -629,6 +875,10 @@ export default function VoicesPage() {
 
   const invalidateAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ['voices'] });
+    // People pages show who is named in which episode.
+    for (const key of ['people', 'person', 'person-speech']) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
   }, [queryClient]);
 
   // Refresh once on completion, including runs that finish between polls.
@@ -656,8 +906,24 @@ export default function VoicesPage() {
       );
       invalidateAll();
     },
-    onError: () => toast.error('Failed to assign speaker identity'),
+    onError: (err) => {
+      if (!samePostConflicts(err)) toast.error('Failed to assign speaker identity');
+    },
   });
+
+  const assign: AssignHandler = async (ids, name, allow) => {
+    try {
+      await assignMutation.mutateAsync({
+        voiceprint_ids: ids,
+        name,
+        ...(allow && allow.length > 0 ? { allow_same_post_ids: allow } : {}),
+      });
+      return { kind: 'ok' };
+    } catch (err) {
+      const conflicts = samePostConflicts(err);
+      return conflicts ? { kind: 'conflict', conflicts } : { kind: 'error' };
+    }
+  };
 
   const rejectMutation = useMutation({
     mutationFn: voicesApi.rejectSuggestion,
@@ -668,6 +934,28 @@ export default function VoicesPage() {
     },
     onError: () => toast.error('Failed to reject suggestion'),
   });
+
+  const holdMutation = useMutation({
+    mutationFn: ({ row }: { row: AppearanceRow; name: string }) =>
+      voicesApi.holdVoiceprints({ voiceprint_ids: [row.voiceprint_id] }),
+    onSuccess: (_res, { row, name }) => {
+      player.stopClip();
+      toast.success(
+        `Removed ${name} from ${row.speaker_label} in ${row.post_title}; it's in the review queue`
+      );
+      invalidateAll();
+    },
+    onError: () => toast.error('Could not remove the name; reload and try again'),
+  });
+
+  // Verified names are held for a fresh decision; auto matches are rejected.
+  const removeName = (row: AppearanceRow, name: string) => {
+    if (row.match_status === 'verified') {
+      holdMutation.mutate({ row, name });
+    } else {
+      rejectMutation.mutate({ voiceprint_ids: [row.voiceprint_id] });
+    }
+  };
 
   const matchMutation = useMutation({
     mutationFn: (all: boolean) => voicesApi.runMatch(all),
@@ -705,12 +993,33 @@ export default function VoicesPage() {
       toast.success(`Merged identities (${res.reassigned} voiceprints reassigned)`);
       invalidateAll();
     },
-    onError: () => toast.error('Failed to merge identities'),
+    onError: (err) => {
+      if (!samePostConflicts(err)) toast.error('Failed to merge identities');
+    },
   });
+
+  const merge = async (
+    sourceId: number,
+    targetId: number,
+    allow?: number[]
+  ): Promise<ActionOutcome> => {
+    try {
+      await mergeMutation.mutateAsync({
+        source_identity_id: sourceId,
+        target_identity_id: targetId,
+        ...(allow && allow.length > 0 ? { allow_same_post_ids: allow } : {}),
+      });
+      return { kind: 'ok' };
+    } catch (err) {
+      const conflicts = samePostConflicts(err);
+      return conflicts ? { kind: 'conflict', conflicts } : { kind: 'error' };
+    }
+  };
 
   const anyBusy =
     assignMutation.isPending ||
     rejectMutation.isPending ||
+    holdMutation.isPending ||
     matchMutation.isPending ||
     backfillMutation.isPending ||
     renameMutation.isPending ||
@@ -771,7 +1080,9 @@ export default function VoicesPage() {
   const summary = activeTab === 'catalogue'
     ? catalogue?.summary ?? reviewQueue?.summary
     : reviewQueue?.summary ?? catalogue?.summary;
-  const queueCount = (summary?.review_count ?? 0) + (summary?.unknown_group_count ?? 0);
+  const queueCount = (summary?.review_count ?? 0) +
+    (summary?.held_count ?? 0) +
+    (summary?.unknown_group_count ?? 0);
 
   const identities = reviewQueue?.identities ?? catalogue?.identities ?? [];
 
@@ -884,6 +1195,7 @@ export default function VoicesPage() {
           {reviewQueue &&
             offset === 0 &&
             reviewQueue.review_cards.length === 0 &&
+            (reviewQueue.held_cards ?? []).length === 0 &&
             reviewQueue.unknown_groups.length === 0 && (
               <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-600">
                 No voiceprints need review right now.
@@ -903,12 +1215,30 @@ export default function VoicesPage() {
                     identities={identities}
                     player={player}
                     busy={anyBusy}
-                    onAssign={(ids, name) =>
-                      assignMutation.mutate({ voiceprint_ids: ids, name })
-                    }
+                    onAssign={assign}
                     onReject={(ids) =>
                       rejectMutation.mutate({ voiceprint_ids: ids })
                     }
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+
+          {reviewQueue && (reviewQueue.held_cards ?? []).length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-600">
+                Needs a name ({reviewQueue.summary.held_count})
+              </h2>
+              <div className="space-y-3">
+                {(reviewQueue.held_cards ?? []).map((card) => (
+                  <HeldVoiceCard
+                    key={card.card_id}
+                    card={card}
+                    identities={identities}
+                    player={player}
+                    busy={anyBusy}
+                    onAssign={assign}
                   />
                 ))}
               </div>
@@ -930,9 +1260,7 @@ export default function VoicesPage() {
                     identities={identities}
                     player={player}
                     busy={anyBusy}
-                    onAssign={(ids, name) =>
-                      assignMutation.mutate({ voiceprint_ids: ids, name })
-                    }
+                    onAssign={assign}
                   />
                 ))}
               </div>
@@ -1042,16 +1370,11 @@ export default function VoicesPage() {
                     allIdentities={catalogue?.identities ?? []}
                     busy={anyBusy}
                     player={player}
-                    onReject={(ids) => rejectMutation.mutate({ voiceprint_ids: ids })}
+                    onRemove={removeName}
                     onRename={(identityId, name) =>
                       renameMutation.mutate({ identityId, name })
                     }
-                    onMerge={(sourceId, targetId) =>
-                      mergeMutation.mutate({
-                        source_identity_id: sourceId,
-                        target_identity_id: targetId,
-                      })
-                    }
+                    onMerge={merge}
                   />
                 ))}
               </div>
@@ -1087,7 +1410,7 @@ export default function VoicesPage() {
                       check={{
                         player,
                         busy: anyBusy,
-                        onReject: (ids) => rejectMutation.mutate({ voiceprint_ids: ids }),
+                        onRemove: (row) => removeName(row, row.identity_name ?? 'this person'),
                       }}
                       leadFor={(row) => row.identity_name}
                       initial={10}

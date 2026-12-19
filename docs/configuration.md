@@ -133,7 +133,13 @@ nav tab):
   `VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR` (default `0.75`) alike.
 - **Catalogue:** browse every speaker identity by identity or by show, inspect
   appearances (show, episode, date, speaker label, talk time, match score and
-  status), and rename or merge identities.
+  status), and rename or merge identities. *Not this person* on any appearance,
+  verified ones included, takes the name off and moves it to **Needs a name**
+  in the review queue, where matching leaves it alone until someone names it.
+- Naming, confirming or merging is refused when it would give one person two
+  different speaker labels in the same episode. The page lists those episodes
+  with playable rows; confirm *Both are …* for a real diarization split, or
+  leave those episodes out.
 
 Use the `voiceprints` Flask CLI group to manage identities and backfill
 historical embeddings:

@@ -1027,6 +1027,7 @@ export interface VoicesCatalogueResponse {
   summary: {
     identity_count: number;
     review_count: number;
+    held_count: number;
     unknown_group_count: number;
     unknown_voiceprint_count: number;
   };
@@ -1062,6 +1063,43 @@ export interface VoiceReviewCard {
   clips: VoiceClip[] | null;
 }
 
+export interface VoiceHeldCard {
+  card_id: string;
+  kind: 'held';
+  voiceprint_ids: number[];
+  space: string;
+  episode_count: number;
+  feed_count: number;
+  appearances: VoiceAppearance[];
+  clips: VoiceClip[] | null;
+}
+
+export interface SamePostConflictVoiceprint extends VoiceAppearance {
+  identity_name: string | null;
+  requested: boolean;
+}
+
+export interface SamePostConflict {
+  post_id: number;
+  post_title: string;
+  feed_title: string;
+  release_date: string | null;
+  voiceprints: SamePostConflictVoiceprint[];
+}
+
+/** The episodes a name would be given to twice, or null for any other error. */
+export function samePostConflicts(err: unknown): SamePostConflict[] | null {
+  if (
+    axios.isAxiosError(err) &&
+    err.response?.status === 409 &&
+    err.response.data?.error === 'same_post_conflict' &&
+    Array.isArray(err.response.data.conflicts)
+  ) {
+    return err.response.data.conflicts as SamePostConflict[];
+  }
+  return null;
+}
+
 export interface VoiceUnknownGroupCard {
   card_id: string;
   group_number: number;
@@ -1077,6 +1115,7 @@ export interface VoiceUnknownGroupCard {
 export interface VoicesReviewQueueResponse {
   summary: VoicesCatalogueResponse['summary'];
   review_cards: VoiceReviewCard[];
+  held_cards?: VoiceHeldCard[];
   unknown_groups: VoiceUnknownGroupCard[];
   identities: Array<{ id: number; name: string }>;
   threshold: number;
@@ -1116,6 +1155,7 @@ export const voicesApi = {
   assignIdentity: async (payload: {
     voiceprint_ids: number[];
     name: string;
+    allow_same_post_ids?: number[];
   }): Promise<{
     identity_id: number;
     identity_name: string;
@@ -1129,6 +1169,12 @@ export const voicesApi = {
     voiceprint_ids: number[];
   }): Promise<{ updated: number }> => {
     const response = await api.post('/api/voices/reject', payload);
+    return response.data;
+  },
+  holdVoiceprints: async (payload: {
+    voiceprint_ids: number[];
+  }): Promise<{ held: number }> => {
+    const response = await api.post('/api/voices/hold', payload);
     return response.data;
   },
   runMatch: async (all: boolean = false): Promise<{
@@ -1175,6 +1221,7 @@ export const voicesApi = {
   mergeIdentities: async (payload: {
     source_identity_id: number;
     target_identity_id: number;
+    allow_same_post_ids?: number[];
   }): Promise<{
     source_identity_id: number;
     target_identity_id: number;

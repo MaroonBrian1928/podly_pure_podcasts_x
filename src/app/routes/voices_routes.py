@@ -36,6 +36,7 @@ from podcast_processor.audio_processor import AudioProcessor
 from podcast_processor.voiceprints import (
     UnknownClusterNode,
     UnknownVoiceGroup,
+    default_unknown_group_centroid_floor,
     default_unknown_group_threshold,
     group_unknown_voiceprints,
     run_matching_all,
@@ -190,27 +191,36 @@ def _group_unknown(
     threshold: float,
 ) -> list[UnknownVoiceGroup]:
     """Group unknown voiceprints, in the Rust sidecar when available."""
-    cache_key = (threshold, rows)
+    centroid_floor = default_unknown_group_centroid_floor()
+    cache_key = (threshold, centroid_floor, rows)
     # Concurrent first loads should only launch one sidecar for this snapshot.
     with _unknown_group_cache_lock:
         cached = _unknown_group_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        groups = _rust_group_unknown(threshold)
+        groups = _rust_group_unknown(threshold, centroid_floor)
         # The sidecar reads the database separately; if a backfill changed the
         # unknown set since `rows` were loaded, its groups could hold voiceprints
         # this response never shows, so group the loaded rows instead.
         loaded_ids = {
             vp.id for vp in rows if vp.dim > 0 and len(vp.embedding) == vp.dim * 4
         }
+        post_by_id = {vp.id: vp.post_id for vp in rows}
         if (
             groups is None
             or {vp_id for group in groups for vp_id in group.voiceprint_ids}
             != loaded_ids
+            or any(
+                len({post_by_id[vp_id] for vp_id in group.voiceprint_ids})
+                != len(group.voiceprint_ids)
+                for group in groups
+            )
         ):
             groups = group_unknown_voiceprints(
-                _unknown_cluster_nodes(rows), threshold=threshold
+                _unknown_cluster_nodes(rows),
+                threshold=threshold,
+                centroid_floor=centroid_floor,
             )
         if len(_unknown_group_cache) >= _UNKNOWN_GROUP_CACHE_SIZE:
             _unknown_group_cache.pop(next(iter(_unknown_group_cache)))
@@ -218,13 +228,17 @@ def _group_unknown(
     return groups
 
 
-def _rust_group_unknown(threshold: float) -> list[UnknownVoiceGroup] | None:
+def _rust_group_unknown(
+    threshold: float, centroid_floor: float
+) -> list[UnknownVoiceGroup] | None:
     from shared.rust_sidecar import try_group_unknown_voiceprints
 
     database = db.engine.url.database
     if not database or database == ":memory:":
         return None
-    payload = try_group_unknown_voiceprints(db_path=Path(database), threshold=threshold)
+    payload = try_group_unknown_voiceprints(
+        db_path=Path(database), threshold=threshold, centroid_floor=centroid_floor
+    )
     if payload is None:
         return None
     return [
@@ -574,6 +588,19 @@ def _review_ids() -> list[int]:
     ]
 
 
+def _held_ids() -> list[int]:
+    return [
+        vp_id
+        for (vp_id,) in (
+            db.session.query(SpeakerVoiceprint.id)
+            .join(Post, SpeakerVoiceprint.post_id == Post.id)
+            .join(Feed, Post.feed_id == Feed.id)
+            .filter(SpeakerVoiceprint.match_status == "held")
+            .order_by(Post.release_date.desc(), Post.id.desc(), SpeakerVoiceprint.id)
+        )
+    ]
+
+
 @voices_bp.route("/api/voices", methods=["GET"])
 def api_list_voices() -> flask.Response:
     """Catalogue view: every identity with its appearances, filterable by identity or feed."""
@@ -606,6 +633,7 @@ def api_list_voices() -> flask.Response:
     feed_stats: dict[int, dict[str, Any]] = {}
     unknown_inputs = _load_unknown_inputs()
     review_count = len(_review_ids())
+    held_count = len(_held_ids())
 
     for vp, post, feed, identity in rows:
         if identity is None or int(vp.id) not in appearance_ids:
@@ -672,6 +700,7 @@ def api_list_voices() -> flask.Response:
             "summary": {
                 "identity_count": len(all_identities),
                 "review_count": review_count,
+                "held_count": held_count,
                 "unknown_group_count": len(unknown_groups),
                 "unknown_voiceprint_count": len(unknown_inputs),
             },
@@ -681,7 +710,7 @@ def api_list_voices() -> flask.Response:
 
 @voices_bp.route("/api/voices/review-queue", methods=["GET"])
 def api_voices_review_queue() -> flask.Response:
-    """With limit, page suggestions then unknown groups and defer clips to /clips."""
+    """With limit, page suggestions, held voices, then unknown groups and defer clips to /clips."""
     _, auth_error = require_admin("review speaker voices")
     if auth_error is not None:
         return auth_error
@@ -707,18 +736,22 @@ def api_voices_review_queue() -> flask.Response:
         )
 
     review_ids = _review_ids()
+    held_ids = _held_ids()
     unknown_inputs = _load_unknown_inputs()
     unknown_groups = _group_unknown(unknown_inputs, threshold)
     review_count = len(review_ids)
+    held_count = len(held_ids)
     group_count = len(unknown_groups)
     if limit is not None:
         end = offset + limit
         review_ids = review_ids[offset:end]
+        held_ids = held_ids[max(0, offset - review_count) : max(0, end - review_count)]
+        before_groups = review_count + held_count
         unknown_groups = unknown_groups[
-            max(0, offset - review_count) : max(0, end - review_count)
+            max(0, offset - before_groups) : max(0, end - before_groups)
         ]
 
-    ids = set(review_ids)
+    ids = set(review_ids) | set(held_ids)
     for group in unknown_groups:
         ids.update(group.voiceprint_ids)
     rows = _load_voiceprint_rows(ids=ids, with_clips=limit is None)
@@ -726,6 +759,7 @@ def api_voices_review_queue() -> flask.Response:
     if (
         ids != by_vp_id.keys()
         or any(by_vp_id[i][0].match_status != "review" for i in review_ids)
+        or any(by_vp_id[i][0].match_status != "held" for i in held_ids)
         or any(
             by_vp_id[i][0].match_status not in (None, "unknown")
             for group in unknown_groups
@@ -734,6 +768,7 @@ def api_voices_review_queue() -> flask.Response:
     ):
         return flask.make_response(jsonify({"error": "Queue changed, retry."}), 409)
     review_rows = [by_vp_id[i] for i in review_ids]
+    held_rows = [by_vp_id[i] for i in held_ids]
     needed_post_ids = {int(post.id) for _, post, _, _ in rows}
     talk_seconds_map = _talk_seconds_by_post_label(needed_post_ids)
     if limit is None:
@@ -778,6 +813,20 @@ def api_voices_review_queue() -> flask.Response:
             }
         )
 
+    held_cards: list[dict[str, Any]] = [
+        {
+            "card_id": f"held-{vp.id}",
+            "kind": "held",
+            "voiceprint_ids": [int(vp.id)],
+            "space": vp.space,
+            "episode_count": 1,
+            "feed_count": 1,
+            "appearances": [_serialize_appearance(vp, post, feed, talk_seconds_map)],
+            "clips": card_clips([(vp, post, feed)]),
+        }
+        for vp, post, feed, _identity in held_rows
+    ]
+
     unknown_cards: list[dict[str, Any]] = []
     for group in unknown_groups:
         group_tuples: list[tuple[SpeakerVoiceprint, Post, Feed]] = []
@@ -815,15 +864,133 @@ def api_voices_review_queue() -> flask.Response:
             "summary": {
                 "identity_count": len(identities),
                 "review_count": review_count,
+                "held_count": held_count,
                 "unknown_group_count": group_count,
                 "unknown_voiceprint_count": len(unknown_inputs),
             },
             "review_cards": review_cards,
+            "held_cards": held_cards,
             "unknown_groups": unknown_cards,
             "identities": identities,
             "threshold": threshold,
         }
     )
+
+
+_CONFLICT_STATUSES = ("verified", "auto")
+_SAME_POST_PREFIX = "same_post_conflict:"
+
+
+def _parse_allow_same_post_ids(
+    payload: dict[str, Any],
+) -> tuple[list[int], flask.Response | None]:
+    raw = payload.get("allow_same_post_ids")
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list) or any(
+        type(item) is not int or item <= 0 for item in raw
+    ):
+        return [], flask.make_response(
+            jsonify({"error": "allow_same_post_ids must be a list of integers."}), 400
+        )
+    return list(raw), None
+
+
+def _conflict_response(
+    voiceprint_ids_by_post: dict[int, set[int]], requested_ids: set[int]
+) -> flask.Response:
+    """The 409 body naming every voiceprint of each episode that would double up."""
+    all_ids = {vp_id for ids in voiceprint_ids_by_post.values() for vp_id in ids}
+    rows = _load_voiceprint_rows(ids=all_ids)
+    talk_seconds_map = _talk_seconds_by_post_label(set(voiceprint_ids_by_post))
+    by_post: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    posts: dict[int, tuple[Post, Feed]] = {}
+    for vp, post, feed, identity in rows:
+        appearance = _serialize_appearance(vp, post, feed, talk_seconds_map)
+        appearance["identity_name"] = identity.name if identity else None
+        appearance["requested"] = int(vp.id) in requested_ids
+        by_post[int(post.id)].append(appearance)
+        posts[int(post.id)] = (post, feed)
+    conflicts = []
+    for post_id in sorted(by_post):
+        post, feed = posts[post_id]
+        conflicts.append(
+            {
+                "post_id": post_id,
+                "post_title": post.title,
+                "feed_title": feed.title,
+                "release_date": (
+                    post.release_date.isoformat() if post.release_date else None
+                ),
+                "voiceprints": by_post[post_id],
+            }
+        )
+    return flask.make_response(
+        jsonify({"error": "same_post_conflict", "conflicts": conflicts}), 409
+    )
+
+
+def _same_post_conflict_ids(
+    identity_id: int | None,
+    requested: dict[int, tuple[int, str]],
+    allowed: set[int],
+) -> dict[int, set[int]]:
+    """Posts where the identity would hold two labels, with the voiceprints involved.
+
+    `requested` maps voiceprint id to (post_id, label) for rows about to take
+    the identity; an identity that does not exist yet has no other rows.
+    """
+    post_ids = {post_id for post_id, _ in requested.values()} - allowed
+    existing: dict[int, dict[int, str]] = defaultdict(dict)
+    if identity_id is not None and post_ids:
+        for batch in _chunked_ints(post_ids):
+            for vp_id, post_id, label in db.session.query(
+                SpeakerVoiceprint.id,
+                SpeakerVoiceprint.post_id,
+                SpeakerVoiceprint.speaker_label,
+            ).filter(
+                SpeakerVoiceprint.post_id.in_(batch),
+                SpeakerVoiceprint.identity_id == identity_id,
+                SpeakerVoiceprint.match_status.in_(_CONFLICT_STATUSES),
+            ):
+                existing[int(post_id)][int(vp_id)] = str(label).strip()
+    for vp_id, (post_id, label) in requested.items():
+        if post_id in post_ids:
+            existing[post_id][vp_id] = label
+    return {
+        post_id: set(labels)
+        for post_id, labels in existing.items()
+        if post_id in post_ids and len(set(labels.values())) >= 2
+    }
+
+
+def _writer_conflict_response(
+    error: str, requested_ids: set[int]
+) -> flask.Response | None:
+    """Map a writer same-post refusal to the 409 body, or None for other errors."""
+    if not error.startswith(_SAME_POST_PREFIX):
+        return None
+    try:
+        items = json.loads(error[len(_SAME_POST_PREFIX) :])
+        wanted = {
+            int(item["post_id"]): {str(label) for label in item["speaker_labels"]}
+            for item in items
+        }
+    except TypeError, ValueError, KeyError:
+        return None
+    ids_by_post: dict[int, set[int]] = defaultdict(set)
+    for batch in _chunked_ints(set(wanted)):
+        for vp_id, post_id, label, status in db.session.query(
+            SpeakerVoiceprint.id,
+            SpeakerVoiceprint.post_id,
+            SpeakerVoiceprint.speaker_label,
+            SpeakerVoiceprint.match_status,
+        ).filter(SpeakerVoiceprint.post_id.in_(batch)):
+            if str(label).strip() in wanted[int(post_id)] and (
+                status in _CONFLICT_STATUSES or int(vp_id) in requested_ids
+            ):
+                ids_by_post[int(post_id)].add(int(vp_id))
+    return _conflict_response(ids_by_post, requested_ids)
 
 
 @voices_bp.route("/api/voices/assign", methods=["POST"])
@@ -845,16 +1012,48 @@ def api_voices_assign() -> flask.Response:
             jsonify({"error": "name must be a non-empty string."}), 400
         )
 
+    allow_ids, err = _parse_allow_same_post_ids(payload)
+    if err is not None:
+        return err
+    clean_name = name.strip()
+
+    if all(type(v) is int for v in vp_ids):
+        requested_ids = set(vp_ids)
+        requested = {
+            int(vp_id): (int(post_id), str(label).strip())
+            for vp_id, post_id, label in db.session.query(
+                SpeakerVoiceprint.id,
+                SpeakerVoiceprint.post_id,
+                SpeakerVoiceprint.speaker_label,
+            ).filter(SpeakerVoiceprint.id.in_(list(requested_ids)[:_SQL_IN_CHUNK_SIZE]))
+        }
+        if requested_ids == requested.keys():
+            identity_id = (
+                db.session.query(SpeakerIdentity.id)
+                .filter(SpeakerIdentity.name == clean_name)
+                .scalar()
+            )
+            conflicts = _same_post_conflict_ids(identity_id, requested, set(allow_ids))
+            if conflicts:
+                return _conflict_response(conflicts, requested_ids)
+
     res = writer_client.action(
         "assign_voiceprints_identity",
-        {"voiceprint_ids": vp_ids, "identity_name": name.strip()},
+        {
+            "voiceprint_ids": vp_ids,
+            "identity_name": clean_name,
+            "allow_same_post_ids": allow_ids,
+        },
         wait=True,
     )
     if not res or not res.success:
-        return flask.make_response(
-            jsonify({"error": getattr(res, "error", "Failed to assign identity.")}),
-            400,
+        err_msg = str(getattr(res, "error", None) or "Failed to assign identity.")
+        mapped = _writer_conflict_response(
+            err_msg, {v for v in vp_ids if type(v) is int}
         )
+        if mapped is not None:
+            return mapped
+        return flask.make_response(jsonify({"error": err_msg}), 400)
 
     match_summary = run_matching_all(rematch_all=False, logger=logger)
     return flask.jsonify({**(res.data or {}), "match_summary": match_summary})
@@ -885,6 +1084,57 @@ def api_voices_reject() -> flask.Response:
             400,
         )
     return flask.jsonify(res.data or {"updated": 0})
+
+
+@voices_bp.route("/api/voices/hold", methods=["POST"])
+def api_voices_hold() -> flask.Response:
+    """Take a name off voiceprints and queue them for review as 'held'."""
+    _, auth_error = require_admin("hold speaker voiceprints")
+    if auth_error is not None:
+        return auth_error
+
+    payload = request.get_json(silent=True) or {}
+    vp_ids = payload.get("voiceprint_ids")
+    if (
+        not isinstance(vp_ids, list)
+        or not vp_ids
+        or any(type(i) is not int or not 0 < i < 2**63 for i in vp_ids)
+    ):
+        return flask.make_response(
+            jsonify({"error": "voiceprint_ids must be a non-empty list of ids."}), 400
+        )
+
+    found = {
+        int(vp_id): (identity_id, status)
+        for vp_id, identity_id, status in db.session.query(
+            SpeakerVoiceprint.id,
+            SpeakerVoiceprint.identity_id,
+            SpeakerVoiceprint.match_status,
+        ).filter(SpeakerVoiceprint.id.in_(vp_ids[:_SQL_IN_CHUNK_SIZE]))
+    }
+    if any(vp_id not in found for vp_id in vp_ids):
+        return flask.make_response(jsonify({"error": "Voiceprint not found."}), 404)
+
+    res = writer_client.action(
+        "hold_voiceprints",
+        {
+            "voiceprints": [
+                {
+                    "id": vp_id,
+                    "expected_identity_id": found[vp_id][0],
+                    "expected_status": found[vp_id][1] or "",
+                }
+                for vp_id in dict.fromkeys(vp_ids)
+            ],
+            "record_rejection": True,
+        },
+        wait=True,
+    )
+    if not res or not res.success:
+        err_msg = str(getattr(res, "error", None) or "Failed to hold voiceprints.")
+        status_code = 409 if err_msg.startswith("hold_mismatch") else 400
+        return flask.make_response(jsonify({"error": err_msg}), status_code)
+    return flask.jsonify(res.data or {"held": 0})
 
 
 @voices_bp.route("/api/voices/clips", methods=["POST"])
@@ -1096,16 +1346,39 @@ def api_voices_merge_identities() -> flask.Response:
             400,
         )
 
+    allow_ids, err = _parse_allow_same_post_ids(payload)
+    if err is not None:
+        return err
+    if type(source_id) is int and type(target_id) is int and source_id != target_id:
+        source_rows = {
+            int(vp_id): (int(post_id), str(label).strip())
+            for vp_id, post_id, label in db.session.query(
+                SpeakerVoiceprint.id,
+                SpeakerVoiceprint.post_id,
+                SpeakerVoiceprint.speaker_label,
+            ).filter(
+                SpeakerVoiceprint.identity_id == source_id,
+                SpeakerVoiceprint.match_status.in_(_CONFLICT_STATUSES),
+            )
+        }
+        conflicts = _same_post_conflict_ids(target_id, source_rows, set(allow_ids))
+        if conflicts:
+            return _conflict_response(conflicts, set(source_rows))
+
     res = writer_client.action(
         "merge_speaker_identities",
         {
             "source_identity_id": int(source_id),
             "target_identity_id": int(target_id),
+            "allow_same_post_ids": allow_ids,
         },
         wait=True,
     )
     if not res or not res.success:
-        err_msg = getattr(res, "error", "Failed to merge identities.")
+        err_msg = str(getattr(res, "error", None) or "Failed to merge identities.")
+        mapped = _writer_conflict_response(err_msg, set())
+        if mapped is not None:
+            return mapped
         status_code = 404 if "not found" in str(err_msg).lower() else 400
         return flask.make_response(jsonify({"error": err_msg}), status_code)
 
