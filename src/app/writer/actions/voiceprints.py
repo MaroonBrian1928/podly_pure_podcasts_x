@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import math
 from datetime import UTC, datetime
 from typing import Any
@@ -22,6 +23,53 @@ from app.models import (
 
 _VALID_BACKFILL_STATUSES = frozenset({"verified", "auto", "review"})
 _VALID_MATCH_STATUSES = frozenset({"auto", "verified", "review", "unknown"})
+# Statuses that count as "this label is this person" for the same-post rule.
+_CONFLICT_STATUSES = ("verified", "auto")
+HELD_STATUS = "held"
+
+
+def _parse_allow_same_post_ids(raw: Any) -> set[int]:
+    if raw is None:
+        return set()
+    if not isinstance(raw, list):
+        raise ValueError("allow_same_post_ids must be a list of integers")
+    allowed: set[int] = set()
+    for item in raw:
+        if item is None or isinstance(item, bool):
+            raise ValueError("allow_same_post_ids must be a list of integers")
+        allowed.add(int(item))
+    return allowed
+
+
+def _raise_on_same_post_conflicts(
+    identity_id: int, post_ids: Any, allow_same_post_ids: set[int]
+) -> None:
+    """Refuse a write that leaves one person with two labels in an episode."""
+    conflicts: list[dict[str, Any]] = []
+    for post_id in sorted(set(post_ids) - allow_same_post_ids):
+        labels = {
+            str(label).strip()
+            for (label,) in db.session.query(SpeakerVoiceprint.speaker_label).filter(
+                SpeakerVoiceprint.post_id == post_id,
+                SpeakerVoiceprint.identity_id == identity_id,
+                SpeakerVoiceprint.match_status.in_(_CONFLICT_STATUSES),
+            )
+        }
+        if len(labels) >= 2:
+            conflicts.append({"post_id": post_id, "speaker_labels": sorted(labels)})
+    if conflicts:
+        encoded = json.dumps(conflicts, separators=(",", ":"), ensure_ascii=False)
+        raise ValueError(f"same_post_conflict:{encoded}")
+
+
+def _would_conflict(post_id: int, identity_id: int, label: str) -> bool:
+    """True when another label of this post already holds the identity."""
+    others = db.session.query(SpeakerVoiceprint.speaker_label).filter(
+        SpeakerVoiceprint.post_id == post_id,
+        SpeakerVoiceprint.identity_id == identity_id,
+        SpeakerVoiceprint.match_status.in_(_CONFLICT_STATUSES),
+    )
+    return any(str(other).strip() != label.strip() for (other,) in others)
 
 
 def _utc_now_naive() -> datetime:
@@ -195,7 +243,8 @@ def _require_non_empty_field(item: dict[str, Any], key: str) -> str:
     return value.strip()
 
 
-def _upsert_single_backfill_item(item: Any, now: datetime) -> None:
+def _upsert_single_backfill_item(item: Any, now: datetime) -> bool:
+    """Write one backfill row; True when its match was downgraded to review."""
     if not isinstance(item, dict):
         raise ValueError("each backfill item must be an object")
     raw_post_id = item.get("post_id")
@@ -222,6 +271,24 @@ def _upsert_single_backfill_item(item: Any, now: datetime) -> None:
         .filter_by(post_id=post_id_i, speaker_label=label, model=model_s)
         .first()
     )
+    if existing is not None and existing.match_status == HELD_STATUS:
+        existing.space = space_s
+        existing.dim = dim_i
+        existing.embedding = blob
+        existing.clean_seconds = clean_seconds
+        existing.source = "backfill"
+        existing.created_at = now
+        return False
+
+    downgraded = False
+    if (
+        identity_id is not None
+        and resolved_status in _CONFLICT_STATUSES
+        and _would_conflict(post_id_i, identity_id, label)
+    ):
+        resolved_status = "review"
+        downgraded = True
+
     if existing is not None:
         existing.space = space_s
         existing.dim = dim_i
@@ -249,6 +316,7 @@ def _upsert_single_backfill_item(item: Any, now: datetime) -> None:
                 created_at=now,
             )
         )
+    return downgraded
 
 
 def time_ms(seconds: Any) -> int:
@@ -328,11 +396,17 @@ def upsert_voiceprints_backfill_action(params: dict[str, Any]) -> dict[str, Any]
         return {"upserted": 0, "skipped": "changed"}
 
     now = _utc_now_naive()
+    downgraded = 0
     for item in items:
-        _upsert_single_backfill_item(item, now)
+        if _upsert_single_backfill_item(item, now):
+            downgraded += 1
+        # Later items in the batch are checked against this one.
+        db.session.flush()
 
-    db.session.flush()
-    return {"upserted": len(items)}
+    result: dict[str, Any] = {"upserted": len(items)}
+    if downgraded:
+        result["downgraded_conflicts"] = downgraded
+    return result
 
 
 def name_speaker_voiceprint_action(params: dict[str, Any]) -> dict[str, Any]:
@@ -340,6 +414,7 @@ def name_speaker_voiceprint_action(params: dict[str, Any]) -> dict[str, Any]:
     speaker_label = params.get("speaker_label")
     identity_name = params.get("identity_name")
     model = params.get("model")
+    allow_same_post_ids = _parse_allow_same_post_ids(params.get("allow_same_post_ids"))
 
     if post_id is None or isinstance(post_id, bool):
         raise ValueError("post_id is required")
@@ -375,6 +450,7 @@ def name_speaker_voiceprint_action(params: dict[str, Any]) -> dict[str, Any]:
         row.match_score = None
 
     db.session.flush()
+    _raise_on_same_post_conflicts(int(identity.id), {post_id_i}, allow_same_post_ids)
     return {
         "identity_id": int(identity.id),
         "identity_name": name,
@@ -388,6 +464,7 @@ def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("updates must be a list")
 
     updated = 0
+    downgraded = 0
     for item in updates:
         if not isinstance(item, dict):
             raise ValueError("each match update must be an object")
@@ -410,7 +487,7 @@ def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("invalid match_status")
 
         row = db.session.get(SpeakerVoiceprint, vp_id)
-        if row is None or row.match_status == "verified":
+        if row is None or row.match_status in ("verified", HELD_STATUS):
             continue
         # Decisions are computed before this transaction; a rejection made
         # meanwhile must win.
@@ -421,13 +498,24 @@ def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
         ):
             continue
 
+        if (
+            identity_id is not None
+            and match_status in _CONFLICT_STATUSES
+            and _would_conflict(int(row.post_id), identity_id, str(row.speaker_label))
+        ):
+            match_status = "review"
+            downgraded += 1
+
         row.identity_id = identity_id
         row.match_score = match_score
         row.match_status = match_status
         updated += 1
+        db.session.flush()
 
-    db.session.flush()
-    return {"updated": updated}
+    result: dict[str, Any] = {"updated": updated}
+    if downgraded:
+        result["downgraded_conflicts"] = downgraded
+    return result
 
 
 def _parse_voiceprint_id_list(raw: Any) -> list[int]:
@@ -451,14 +539,17 @@ def assign_voiceprints_identity_action(params: dict[str, Any]) -> dict[str, Any]
     if not isinstance(raw_name, str) or not raw_name.strip():
         raise ValueError("identity_name must be a non-empty string")
     name = raw_name.strip()
+    allow_same_post_ids = _parse_allow_same_post_ids(params.get("allow_same_post_ids"))
 
     rows = (
         db.session.query(SpeakerVoiceprint)
         .filter(SpeakerVoiceprint.id.in_(vp_ids))
         .all()
     )
-    if not rows:
-        raise ValueError("No matching voiceprints found")
+    found = {int(row.id) for row in rows}
+    missing = [vp_id for vp_id in vp_ids if vp_id not in found]
+    if missing:
+        raise ValueError(f"unknown voiceprint ids: {missing}")
 
     identity = _get_or_create_identity(name)
     for row in rows:
@@ -467,6 +558,9 @@ def assign_voiceprints_identity_action(params: dict[str, Any]) -> dict[str, Any]
         row.match_score = None
 
     db.session.flush()
+    _raise_on_same_post_conflicts(
+        int(identity.id), {int(row.post_id) for row in rows}, allow_same_post_ids
+    )
     return {
         "identity_id": int(identity.id),
         "identity_name": name,
@@ -536,6 +630,7 @@ def merge_speaker_identities_action(params: dict[str, Any]) -> dict[str, Any]:
     if raw_target is None or isinstance(raw_target, bool):
         raise ValueError("target_identity_id is required")
 
+    allow_same_post_ids = _parse_allow_same_post_ids(params.get("allow_same_post_ids"))
     source_id = int(raw_source)
     target_id = int(raw_target)
     if source_id == target_id:
@@ -548,6 +643,12 @@ def merge_speaker_identities_action(params: dict[str, Any]) -> dict[str, Any]:
     if target is None:
         raise ValueError(f"Target identity {target_id} not found")
 
+    moved_post_ids = {
+        int(post_id)
+        for (post_id,) in db.session.query(SpeakerVoiceprint.post_id).filter(
+            SpeakerVoiceprint.identity_id == source_id
+        )
+    }
     reassigned = (
         db.session.query(SpeakerVoiceprint)
         .filter(SpeakerVoiceprint.identity_id == source_id)
@@ -574,6 +675,7 @@ def merge_speaker_identities_action(params: dict[str, Any]) -> dict[str, Any]:
     ).delete(synchronize_session=False)
     db.session.delete(source)
     db.session.flush()
+    _raise_on_same_post_conflicts(target_id, moved_post_ids, allow_same_post_ids)
     return {
         "source_identity_id": source_id,
         "target_identity_id": target_id,
@@ -601,3 +703,62 @@ def delete_feed_voiceprints_action(params: dict[str, Any]) -> dict[str, Any]:
     )
     db.session.flush()
     return {"deleted": int(deleted)}
+
+
+def hold_voiceprints_action(params: dict[str, Any]) -> dict[str, Any]:
+    """Take names off specific voiceprints and hold them for an admin to name."""
+    raw_items = params.get("voiceprints")
+    if not isinstance(raw_items, list):
+        raise ValueError("voiceprints must be a list")
+    record_rejection = params.get("record_rejection", False)
+    if not isinstance(record_rejection, bool):
+        raise ValueError("record_rejection must be a boolean")
+
+    parsed: list[tuple[int, int | None]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            raise ValueError("each voiceprint must be an object")
+        raw_id = item.get("id")
+        if raw_id is None or isinstance(raw_id, bool):
+            raise ValueError("id is required")
+        raw_identity = item.get("expected_identity_id")
+        if isinstance(raw_identity, bool):
+            raise ValueError("expected_identity_id must be an integer or null")
+        expected_status = item.get("expected_status")
+        if not isinstance(expected_status, str):
+            raise ValueError("expected_status must be a string")
+        expected_identity = int(raw_identity) if raw_identity is not None else None
+        vp_id = int(raw_id)
+        row = db.session.get(SpeakerVoiceprint, vp_id)
+        if row is None:
+            raise ValueError(f"hold_mismatch: voiceprint {vp_id} not found")
+        actual_identity = int(row.identity_id) if row.identity_id is not None else None
+        if actual_identity != expected_identity or row.match_status != expected_status:
+            raise ValueError(
+                f"hold_mismatch: voiceprint {vp_id} expected identity "
+                f"{expected_identity} status {expected_status}, found identity "
+                f"{actual_identity} status {row.match_status}"
+            )
+        parsed.append((vp_id, expected_identity))
+
+    for vp_id, expected_identity in parsed:
+        row = db.session.get(SpeakerVoiceprint, vp_id)
+        if row is None:
+            continue
+        if (
+            record_rejection
+            and expected_identity is not None
+            and db.session.get(SpeakerVoiceprintRejection, (vp_id, expected_identity))
+            is None
+        ):
+            db.session.add(
+                SpeakerVoiceprintRejection(
+                    voiceprint_id=vp_id, identity_id=expected_identity
+                )
+            )
+        row.identity_id = None
+        row.match_score = None
+        row.match_status = HELD_STATUS
+
+    db.session.flush()
+    return {"held": len(parsed)}

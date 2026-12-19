@@ -19,6 +19,7 @@ from app.models import (
     Post,
     SpeakerIdentity,
     SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
     TranscriptSegment,
     User,
 )
@@ -60,9 +61,11 @@ def _vec_angle(deg: float) -> tuple[float, float, float, float]:
 # ---------------------------------------------------------------------------
 
 
-def test_group_unknown_voiceprints_connected_components_and_space_separation() -> None:
-    # A (0 deg) ~ B (35 deg, cos=0.819 >= 0.80) ~ C (70 deg, cos(B,C)=0.819 >= 0.80)
-    # Transitive chain connects A, B, C into one group across 3 posts.
+def test_group_unknown_voiceprints_stops_chains_and_separates_spaces() -> None:
+    # A (0 deg) ~ B (34 deg, cos=0.829) is the strongest pair, so they group.
+    # C (70 deg) passes the pair threshold against B (cos 36 deg = 0.809), but
+    # the A+B centroid sits at 17 deg (cos 53 deg = 0.60 < 0.75 floor), so the
+    # chain stops.
     # D (115 deg, cos(C,D)=cos(45)=0.707 < 0.80) -> separate singleton group.
     # E (0 deg, different space) -> separate singleton group despite identical vector!
     nodes = [
@@ -70,7 +73,7 @@ def test_group_unknown_voiceprints_connected_components_and_space_separation() -
             10, 1, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(0)
         ),
         UnknownClusterNode(
-            11, 2, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(35)
+            11, 2, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(34)
         ),
         UnknownClusterNode(
             12, 3, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(70)
@@ -82,15 +85,15 @@ def test_group_unknown_voiceprints_connected_components_and_space_separation() -
     ]
 
     groups = group_unknown_voiceprints(nodes)
-    assert len(groups) == 3
+    assert len(groups) == 4
 
-    # Largest group (3 episodes) comes first
+    # Largest group (2 episodes) comes first
     assert groups[0].group_number == 10
-    assert groups[0].voiceprint_ids == (10, 11, 12)
-    assert groups[0].post_ids == (1, 2, 3)
+    assert groups[0].voiceprint_ids == (10, 11)
+    assert groups[0].post_ids == (1, 2)
 
     singleton_ids = {g.voiceprint_ids for g in groups[1:]}
-    assert singleton_ids == {(13,), (14,)}
+    assert singleton_ids == {(12,), (13,), (14,)}
 
 
 # ---------------------------------------------------------------------------
@@ -486,9 +489,30 @@ def test_voices_api_full_catalogue_review_and_actions_flow(
 
         # 6. POST /api/voices/identities/merge (merge Guest Bob into Alice Primary)
         bob_id = assign_data["identity_id"]
-        res_merge = client.post(
+        res_conflict = client.post(
             "/api/voices/identities/merge",
             json={"source_identity_id": bob_id, "target_identity_id": alice.id},
+        )
+        assert res_conflict.status_code == 409
+        conflict_body = res_conflict.get_json()
+        assert conflict_body["error"] == "same_post_conflict"
+        assert [c["post_id"] for c in conflict_body["conflicts"]] == [post1.id]
+        assert {
+            v["voiceprint_id"] for v in conflict_body["conflicts"][0]["voiceprints"]
+        } == {
+            vp_alice.id,
+            vp_unk_1.id,
+        }
+        db.session.expire_all()
+        assert db.session.get(SpeakerIdentity, bob_id) is not None
+
+        res_merge = client.post(
+            "/api/voices/identities/merge",
+            json={
+                "source_identity_id": bob_id,
+                "target_identity_id": alice.id,
+                "allow_same_post_ids": [post1.id],
+            },
         )
         assert res_merge.status_code == 200
         assert res_merge.get_json()["reassigned"] == 2
@@ -1056,7 +1080,7 @@ def test_grouping_ignores_rust_groups_from_a_different_snapshot(
         monkeypatch.setattr(
             voices_routes,
             "_rust_group_unknown",
-            lambda threshold: [
+            lambda threshold, centroid_floor: [
                 UnknownVoiceGroup(
                     group_number=int(vp.id),
                     space=CANONICAL_WESPEAKER_SPACE,
@@ -1140,3 +1164,258 @@ def test_voiceprint_clips_maps_one_appearance_to_processed_audio(
         33.0,
     )
     assert after_break["audio_url"] == f"/api/posts/guid-cat-1/audio?feed_id={feed_id}"
+
+
+def _seed_two_label_post(tmp_path: Path):
+    app = _make_voices_app(tmp_path, require_auth=False)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="Show", rss_url="https://example.com/conflict.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = Post(
+            feed_id=feed.id,
+            guid="conflict-guid",
+            download_url="https://example.com/c.mp3",
+            title="Conflict Ep",
+            whitelisted=True,
+        )
+        db.session.add(post)
+        db.session.flush()
+        manny = SpeakerIdentity(name="Manny")
+        db.session.add(manny)
+        db.session.flush()
+        blob, dim = pack_embedding((1.0, 0.0, 0.0, 0.0))
+        vps = []
+        for label, status, identity in (
+            ("SPEAKER_00", "verified", manny.id),
+            ("SPEAKER_01", "unknown", None),
+            ("SPEAKER_02", "unknown", None),
+        ):
+            vp = SpeakerVoiceprint(
+                post_id=post.id,
+                speaker_label=label,
+                model="m",
+                space=CANONICAL_WESPEAKER_SPACE,
+                dim=dim,
+                embedding=blob,
+                source="server",
+                identity_id=identity,
+                match_status=status,
+            )
+            db.session.add(vp)
+            vps.append(vp)
+        db.session.commit()
+        ids = [int(vp.id) for vp in vps]
+        return app, int(post.id), int(manny.id), ids
+
+
+def test_assign_refuses_two_labels_of_one_post_in_a_single_request(
+    tmp_path: Path,
+) -> None:
+    app, post_id, _manny_id, ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        res = client.post(
+            "/api/voices/assign",
+            json={"voiceprint_ids": ids[1:], "name": "Noah"},
+        )
+        assert res.status_code == 409
+        body = res.get_json()
+        assert body["error"] == "same_post_conflict"
+        (conflict,) = body["conflicts"]
+        assert conflict["post_id"] == post_id
+        assert conflict["post_title"] == "Conflict Ep"
+        assert conflict["feed_title"] == "Show"
+        assert {
+            v["voiceprint_id"]: v["requested"] for v in conflict["voiceprints"]
+        } == {
+            ids[1]: True,
+            ids[2]: True,
+        }
+        assert db.session.query(SpeakerIdentity).filter_by(name="Noah").count() == 0
+
+
+def test_assign_refuses_a_second_label_for_an_existing_verified_one(
+    tmp_path: Path,
+) -> None:
+    app, post_id, _manny_id, ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        res = client.post(
+            "/api/voices/assign", json={"voiceprint_ids": [ids[1]], "name": "Manny"}
+        )
+        assert res.status_code == 409
+        (conflict,) = res.get_json()["conflicts"]
+        flags = {v["voiceprint_id"]: v for v in conflict["voiceprints"]}
+        assert flags[ids[0]]["requested"] is False
+        assert flags[ids[0]]["identity_name"] == "Manny"
+        assert flags[ids[0]]["match_status"] == "verified"
+        assert flags[ids[1]]["requested"] is True
+
+        allowed = client.post(
+            "/api/voices/assign",
+            json={
+                "voiceprint_ids": [ids[1]],
+                "name": "Manny",
+                "allow_same_post_ids": [post_id],
+            },
+        )
+        assert allowed.status_code == 200
+        db.session.expire_all()
+        refreshed = db.session.get(SpeakerVoiceprint, ids[1])
+        assert refreshed is not None
+        assert refreshed.match_status == "verified"
+
+
+def test_assign_with_conflicting_episodes_left_out_succeeds(tmp_path: Path) -> None:
+    app, _post_id, _manny_id, ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        res = client.post(
+            "/api/voices/assign", json={"voiceprint_ids": [ids[1]], "name": "Manny"}
+        )
+        assert res.status_code == 409
+        left_out = [
+            v["voiceprint_id"]
+            for c in res.get_json()["conflicts"]
+            for v in c["voiceprints"]
+            if v["requested"]
+        ]
+        remaining = [i for i in [ids[1]] if i not in left_out]
+        assert remaining == []
+        other = client.post(
+            "/api/voices/assign", json={"voiceprint_ids": [ids[2]], "name": "Noah"}
+        )
+        assert other.status_code == 200
+
+
+def test_assign_rejects_invalid_allow_list(tmp_path: Path) -> None:
+    app, _post_id, _manny_id, ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        res = app.test_client().post(
+            "/api/voices/assign",
+            json={
+                "voiceprint_ids": [ids[1]],
+                "name": "Manny",
+                "allow_same_post_ids": "all",
+            },
+        )
+        assert res.status_code == 400
+
+
+def test_hold_endpoint_holds_verified_row_and_lists_it_in_the_queue(
+    tmp_path: Path,
+) -> None:
+    app, _post_id, manny_id, ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        res = client.post("/api/voices/hold", json={"voiceprint_ids": [ids[0]]})
+        assert res.status_code == 200
+        assert res.get_json()["held"] == 1
+        db.session.expire_all()
+        row = db.session.get(SpeakerVoiceprint, ids[0])
+        assert row is not None
+        assert row.match_status == "held"
+        assert row.identity_id is None
+        assert (
+            db.session.query(SpeakerVoiceprintRejection)
+            .filter_by(voiceprint_id=ids[0], identity_id=manny_id)
+            .count()
+            == 1
+        )
+
+        queue = client.get("/api/voices/review-queue").get_json()
+        assert queue["summary"]["held_count"] == 1
+        (card,) = queue["held_cards"]
+        assert card["kind"] == "held"
+        assert card["card_id"] == f"held-{ids[0]}"
+        assert card["voiceprint_ids"] == [ids[0]]
+        assert [a["voiceprint_id"] for a in card["appearances"]] == [ids[0]]
+        assert all(
+            ids[0] not in group["voiceprint_ids"] for group in queue["unknown_groups"]
+        )
+        assert client.get("/api/voices").get_json()["summary"]["held_count"] == 1
+
+        paged = client.get("/api/voices/review-queue?limit=1&offset=0").get_json()
+        assert [c["voiceprint_ids"] for c in paged["held_cards"]] == [[ids[0]]]
+        assert paged["unknown_groups"] == []
+        next_page = client.get("/api/voices/review-queue?limit=1&offset=1").get_json()
+        assert next_page["held_cards"] == []
+        assert len(next_page["unknown_groups"]) == 1
+
+
+def test_hold_endpoint_maps_mismatch_to_409_and_validates_input(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.routes import voices_routes
+
+    app, _post_id, _manny_id, ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        assert client.post("/api/voices/hold", json={}).status_code == 400
+        assert (
+            client.post(
+                "/api/voices/hold", json={"voiceprint_ids": [99999]}
+            ).status_code
+            == 404
+        )
+        monkeypatch.setattr(
+            voices_routes.writer_client,
+            "action",
+            lambda *args, **kwargs: SimpleNamespace(
+                success=False, error="hold_mismatch: voiceprint changed", data=None
+            ),
+        )
+        res = client.post("/api/voices/hold", json={"voiceprint_ids": [ids[0]]})
+        assert res.status_code == 409
+        assert res.get_json()["error"].startswith("hold_mismatch")
+
+
+def test_writer_same_post_error_maps_to_409(tmp_path: Path, monkeypatch) -> None:
+    from app.routes import voices_routes
+
+    app, post_id, _manny_id, ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        error = "same_post_conflict:" + json.dumps(
+            [{"post_id": post_id, "speaker_labels": ["SPEAKER_00", "SPEAKER_01"]}]
+        )
+        monkeypatch.setattr(
+            voices_routes.writer_client,
+            "action",
+            lambda *args, **kwargs: SimpleNamespace(
+                success=False, error=error, data=None
+            ),
+        )
+        res = client.post(
+            "/api/voices/assign", json={"voiceprint_ids": [ids[1]], "name": "Noah"}
+        )
+        assert res.status_code == 409
+        (conflict,) = res.get_json()["conflicts"]
+        assert {v["voiceprint_id"] for v in conflict["voiceprints"]} == {ids[0], ids[1]}
+
+
+def test_rust_group_with_two_voiceprints_of_one_post_is_rejected(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.routes import voices_routes
+    from podcast_processor.voiceprints import UnknownVoiceGroup
+
+    app, post_id, _manny_id, ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        voices_routes._unknown_group_cache.clear()
+        monkeypatch.setattr(
+            voices_routes,
+            "_rust_group_unknown",
+            lambda threshold, centroid_floor: [
+                UnknownVoiceGroup(
+                    group_number=ids[1],
+                    space=CANONICAL_WESPEAKER_SPACE,
+                    voiceprint_ids=(ids[1], ids[2]),
+                    post_ids=(post_id,),
+                )
+            ],
+        )
+        groups = voices_routes._group_unknown(voices_routes._load_unknown_inputs(), 0.8)
+        assert sorted(g.voiceprint_ids for g in groups) == [(ids[1],), (ids[2],)]

@@ -17,6 +17,7 @@ pub(super) const VOICEPRINT_ACTIONS: &[&str] = &[
     "rename_speaker_identity",
     "merge_speaker_identities",
     "delete_feed_voiceprints",
+    "hold_voiceprints",
 ];
 
 pub fn is_voiceprint_action(action: &str) -> bool {
@@ -38,11 +39,182 @@ pub fn execute(
         "rename_speaker_identity" => rename_speaker_identity(transaction, params),
         "merge_speaker_identities" => merge_speaker_identities(transaction, params),
         "delete_feed_voiceprints" => delete_feed_voiceprints(transaction, params),
+        "hold_voiceprints" => hold_voiceprints(transaction, params),
         _ => Err(error(
             "unsupported_action",
             "writer action is not registered",
         )),
     }
+}
+
+const HELD_STATUS: &str = "held";
+
+fn parse_allow_same_post_ids(params: &Map<String, Value>) -> Result<Vec<i64>, RpcError> {
+    let invalid = || {
+        error(
+            "invalid_params",
+            "allow_same_post_ids must be a list of integers",
+        )
+    };
+    match params.get("allow_same_post_ids") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| parse_i64(item).ok_or_else(invalid))
+            .collect(),
+        Some(_) => Err(invalid()),
+    }
+}
+
+fn labels_holding_identity(
+    transaction: &Transaction<'_>,
+    post_id: i64,
+    identity_id: i64,
+) -> Result<Vec<String>, RpcError> {
+    let mut stmt = transaction
+        .prepare(
+            "SELECT speaker_label FROM speaker_voiceprint
+             WHERE post_id=?1 AND identity_id=?2 AND match_status IN ('verified', 'auto')",
+        )
+        .map_err(database_error)?;
+    let labels = stmt
+        .query_map(rusqlite::params![post_id, identity_id], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(database_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(database_error)?;
+    Ok(labels)
+}
+
+/// Refuses a write that leaves one person with two labels in an episode.
+fn raise_on_same_post_conflicts(
+    transaction: &Transaction<'_>,
+    identity_id: i64,
+    post_ids: &[i64],
+    allow_same_post_ids: &[i64],
+) -> Result<(), RpcError> {
+    let posts: std::collections::BTreeSet<i64> = post_ids
+        .iter()
+        .copied()
+        .filter(|id| !allow_same_post_ids.contains(id))
+        .collect();
+    let mut conflicts: Vec<Value> = Vec::new();
+    for post_id in posts {
+        let labels: std::collections::BTreeSet<String> =
+            labels_holding_identity(transaction, post_id, identity_id)?
+                .into_iter()
+                .map(|label| label.trim().to_owned())
+                .collect();
+        if labels.len() >= 2 {
+            conflicts.push(json!({"post_id": post_id, "speaker_labels": labels}));
+        }
+    }
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    Err(error(
+        "invalid_params",
+        &format!("same_post_conflict:{}", Value::Array(conflicts)),
+    ))
+}
+
+/// True when another label of this post already holds the identity.
+fn would_conflict(
+    transaction: &Transaction<'_>,
+    post_id: i64,
+    identity_id: i64,
+    label: &str,
+) -> Result<bool, RpcError> {
+    Ok(labels_holding_identity(transaction, post_id, identity_id)?
+        .iter()
+        .any(|other| other.trim() != label.trim()))
+}
+
+fn hold_voiceprints(transaction: &Transaction<'_>, params: &Map<String, Value>) -> RpcActionResult {
+    let items = params
+        .get("voiceprints")
+        .and_then(Value::as_array)
+        .ok_or_else(|| error("invalid_params", "voiceprints must be a list"))?;
+    let record_rejection = match params.get("record_rejection") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(error(
+                "invalid_params",
+                "record_rejection must be a boolean",
+            ))
+        }
+    };
+
+    let mut parsed: Vec<(i64, Option<i64>)> = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| error("invalid_params", "each voiceprint must be an object"))?;
+        let vp_id = required_i64(obj, "id", "id is required")?;
+        let expected_identity = match obj.get("expected_identity_id") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(parse_i64(val).ok_or_else(|| {
+                error(
+                    "invalid_params",
+                    "expected_identity_id must be an integer or null",
+                )
+            })?),
+        };
+        let expected_status = obj
+            .get("expected_status")
+            .and_then(Value::as_str)
+            .ok_or_else(|| error("invalid_params", "expected_status must be a string"))?;
+        let row: Option<(Option<i64>, Option<String>)> = transaction
+            .query_row(
+                "SELECT identity_id, match_status FROM speaker_voiceprint WHERE id=?1",
+                [vp_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(database_error)?;
+        let Some((actual_identity, actual_status)) = row else {
+            return Err(error(
+                "invalid_params",
+                &format!("hold_mismatch: voiceprint {vp_id} not found"),
+            ));
+        };
+        if actual_identity != expected_identity || actual_status.as_deref() != Some(expected_status)
+        {
+            let show = |value: Option<i64>| value.map_or("None".to_owned(), |v| v.to_string());
+            return Err(error(
+                "invalid_params",
+                &format!(
+                    "hold_mismatch: voiceprint {vp_id} expected identity {} status {expected_status}, found identity {} status {}",
+                    show(expected_identity),
+                    show(actual_identity),
+                    actual_status.as_deref().unwrap_or("None"),
+                ),
+            ));
+        }
+        parsed.push((vp_id, expected_identity));
+    }
+
+    for (vp_id, expected_identity) in &parsed {
+        if let (true, Some(identity_id)) = (record_rejection, expected_identity) {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO speaker_voiceprint_rejection(voiceprint_id, identity_id)
+                     VALUES (?1, ?2)",
+                    rusqlite::params![vp_id, identity_id],
+                )
+                .map_err(database_error)?;
+        }
+        transaction
+            .execute(
+                "UPDATE speaker_voiceprint
+                 SET identity_id=NULL, match_score=NULL, match_status=?2 WHERE id=?1",
+                rusqlite::params![vp_id, HELD_STATUS],
+            )
+            .map_err(database_error)?;
+    }
+    Ok(json!({"held": parsed.len()}))
 }
 
 /// Deletes every voiceprint of a show, with its rejections.
@@ -407,6 +579,7 @@ fn upsert_voiceprints_backfill(
 
     let now = utc_now_naive();
     let mut upserted: i64 = 0;
+    let mut downgraded: i64 = 0;
     for item in items {
         let obj = item
             .as_object()
@@ -472,6 +645,36 @@ fn upsert_voiceprints_backfill(
             }
         };
 
+        let existing_status: Option<Option<String>> = transaction
+            .query_row(
+                "SELECT match_status FROM speaker_voiceprint
+                 WHERE post_id=?1 AND speaker_label=?2 AND model=?3",
+                rusqlite::params![post_id, label, model],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        if existing_status.flatten().as_deref() == Some(HELD_STATUS) {
+            transaction
+                .execute(
+                    "UPDATE speaker_voiceprint
+                     SET space=?4, dim=?5, embedding=?6, clean_seconds=?7,
+                         source='backfill', created_at=?8
+                     WHERE post_id=?1 AND speaker_label=?2 AND model=?3",
+                    rusqlite::params![post_id, label, model, space, dim, blob, clean_seconds, now],
+                )
+                .map_err(database_error)?;
+            upserted += 1;
+            continue;
+        }
+        let mut resolved_status = resolved_status;
+        if let (Some(identity), Some("verified" | "auto")) = (identity_id, resolved_status) {
+            if would_conflict(transaction, post_id, identity, label)? {
+                resolved_status = Some("review");
+                downgraded += 1;
+            }
+        }
+
         transaction
             .execute(
                 "INSERT INTO speaker_voiceprint(
@@ -505,7 +708,11 @@ fn upsert_voiceprints_backfill(
         upserted += 1;
     }
 
-    Ok(json!({"upserted": upserted}))
+    let mut result = json!({"upserted": upserted});
+    if downgraded > 0 {
+        result["downgraded_conflicts"] = json!(downgraded);
+    }
+    Ok(result)
 }
 
 fn name_speaker_voiceprint(
@@ -533,6 +740,7 @@ fn name_speaker_voiceprint(
             ))
         }
     };
+    let allow_same_post_ids = parse_allow_same_post_ids(params)?;
 
     let matching_count: i64 = match model {
         Some(model_name) => transaction
@@ -579,6 +787,7 @@ fn name_speaker_voiceprint(
             .map_err(database_error)?,
     };
 
+    raise_on_same_post_conflicts(transaction, identity_id, &[post_id], &allow_same_post_ids)?;
     Ok(json!({
         "identity_id": identity_id,
         "identity_name": name,
@@ -596,6 +805,7 @@ fn update_voiceprint_matches(
         .ok_or_else(|| error("invalid_params", "updates must be a list"))?;
 
     let mut updated: usize = 0;
+    let mut downgraded: usize = 0;
     for item in updates {
         let obj = item
             .as_object()
@@ -618,23 +828,59 @@ fn update_voiceprint_matches(
             _ => return Err(error("invalid_params", "invalid match_status")),
         };
 
+        let row: Option<(i64, String, Option<String>)> = transaction
+            .query_row(
+                "SELECT post_id, speaker_label, match_status FROM speaker_voiceprint WHERE id=?1",
+                [vp_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(database_error)?;
+        let Some((post_id, label, current_status)) = row else {
+            continue;
+        };
+        if matches!(
+            current_status.as_deref(),
+            Some("verified") | Some(HELD_STATUS)
+        ) {
+            continue;
+        }
         // Decisions are computed before this transaction; a rejection made
         // meanwhile must win.
-        let changed = transaction
+        if let Some(identity) = identity_id {
+            let rejected: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM speaker_voiceprint_rejection
+                     WHERE voiceprint_id=?1 AND identity_id=?2)",
+                    rusqlite::params![vp_id, identity],
+                    |r| r.get(0),
+                )
+                .map_err(database_error)?;
+            if rejected {
+                continue;
+            }
+        }
+        let mut match_status = match_status;
+        if let (Some(identity), Some("verified" | "auto")) = (identity_id, match_status) {
+            if would_conflict(transaction, post_id, identity, &label)? {
+                match_status = Some("review");
+                downgraded += 1;
+            }
+        }
+        updated += transaction
             .execute(
                 "UPDATE speaker_voiceprint
-                 SET identity_id=?1, match_score=?2, match_status=?3
-                 WHERE id=?4 AND COALESCE(match_status, '') != 'verified'
-                   AND NOT EXISTS (
-                     SELECT 1 FROM speaker_voiceprint_rejection
-                     WHERE voiceprint_id=?4 AND identity_id=?1)",
+                 SET identity_id=?1, match_score=?2, match_status=?3 WHERE id=?4",
                 rusqlite::params![identity_id, match_score, match_status, vp_id],
             )
             .map_err(database_error)?;
-        updated += changed;
     }
 
-    Ok(json!({"updated": updated}))
+    let mut result = json!({"updated": updated});
+    if downgraded > 0 {
+        result["downgraded_conflicts"] = json!(downgraded);
+    }
+    Ok(result)
 }
 
 fn parse_voiceprint_id_list(params: &Map<String, Value>) -> Result<Vec<i64>, RpcError> {
@@ -670,22 +916,29 @@ fn assign_voiceprints_identity(
         "identity_name must be a non-empty string",
     )?;
 
-    let mut existing_count: i64 = 0;
+    let allow_same_post_ids = parse_allow_same_post_ids(params)?;
+
+    let mut missing: Vec<String> = Vec::new();
+    let mut post_ids: Vec<i64> = Vec::new();
     for vp_id in &vp_ids {
-        let exists: Option<i64> = transaction
+        let post: Option<i64> = transaction
             .query_row(
-                "SELECT 1 FROM speaker_voiceprint WHERE id=?1",
+                "SELECT post_id FROM speaker_voiceprint WHERE id=?1",
                 [vp_id],
                 |r| r.get(0),
             )
             .optional()
             .map_err(database_error)?;
-        if exists.is_some() {
-            existing_count += 1;
+        match post {
+            Some(post_id) => post_ids.push(post_id),
+            None => missing.push(vp_id.to_string()),
         }
     }
-    if existing_count == 0 {
-        return Err(error("invalid_params", "No matching voiceprints found"));
+    if !missing.is_empty() {
+        return Err(error(
+            "invalid_params",
+            &format!("unknown voiceprint ids: [{}]", missing.join(", ")),
+        ));
     }
 
     let now = utc_now_naive();
@@ -702,6 +955,7 @@ fn assign_voiceprints_identity(
             .map_err(database_error)?;
     }
 
+    raise_on_same_post_conflicts(transaction, identity_id, &post_ids, &allow_same_post_ids)?;
     Ok(json!({
         "identity_id": identity_id,
         "identity_name": name,
@@ -836,6 +1090,18 @@ fn merge_speaker_identities(
         ));
     }
 
+    let allow_same_post_ids = parse_allow_same_post_ids(params)?;
+    let moved_post_ids: Vec<i64> = {
+        let mut stmt = transaction
+            .prepare("SELECT DISTINCT post_id FROM speaker_voiceprint WHERE identity_id=?1")
+            .map_err(database_error)?;
+        let ids = stmt
+            .query_map([source_id], |r| r.get::<_, i64>(0))
+            .map_err(database_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(database_error)?;
+        ids
+    };
     let reassigned = transaction
         .execute(
             "UPDATE speaker_voiceprint SET identity_id=?1 WHERE identity_id=?2",
@@ -858,6 +1124,12 @@ fn merge_speaker_identities(
     transaction
         .execute("DELETE FROM speaker_identity WHERE id=?1", [source_id])
         .map_err(database_error)?;
+    raise_on_same_post_conflicts(
+        transaction,
+        target_id,
+        &moved_post_ids,
+        &allow_same_post_ids,
+    )?;
 
     Ok(json!({
         "source_identity_id": source_id,

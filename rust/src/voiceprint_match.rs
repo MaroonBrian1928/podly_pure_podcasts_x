@@ -4,7 +4,7 @@ use clap::Args;
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Args)]
@@ -23,8 +23,6 @@ pub struct MatchArgs {
     review_threshold: f64,
     #[arg(long, default_value_t = 0.10)]
     min_margin: f64,
-    #[arg(long, default_value_t = 0.85)]
-    same_post_duplicate_threshold: f64,
 }
 
 #[derive(Args)]
@@ -33,6 +31,8 @@ pub struct GroupArgs {
     db: PathBuf,
     #[arg(long, default_value_t = 0.80)]
     threshold: f64,
+    #[arg(long, default_value_t = 0.75)]
+    centroid_floor: f64,
 }
 
 #[derive(Serialize)]
@@ -221,6 +221,9 @@ pub fn run(args: MatchArgs) -> Result<Value> {
             if args.post_id.is_some_and(|post| row.post_id != post) {
                 return false;
             }
+            if row.status.as_deref() == Some("held") {
+                return false;
+            }
             if args.rematch_all {
                 row.status.as_deref() != Some("verified")
             } else if args.only_unassigned && args.post_id.is_none() {
@@ -274,53 +277,39 @@ pub fn run(args: MatchArgs) -> Result<Value> {
             .iter()
             .map(|c| decide(c, &gallery, &rejected, &args))
             .collect();
-        let identities: HashSet<i64> = local.iter().filter_map(|d| d.identity_id).collect();
+        let identities: HashSet<i64> = local
+            .iter()
+            .filter(|d| d.match_status == "auto")
+            .filter_map(|d| d.identity_id)
+            .collect();
         for identity in identities {
-            // (verified, stored, score). Stored claims (verified, or an earlier
-            // auto match outside this update) are never demoted here, so they
-            // outrank new candidates regardless of score.
-            let mut per_label: BTreeMap<&str, (bool, bool, f64)> = BTreeMap::new();
-            for (label, verified, score) in claims.get(&(post_id, identity)).into_iter().flatten() {
-                let claim = per_label.entry(label).or_insert((*verified, true, *score));
-                if *verified || (!claim.0 && *score > claim.2) {
-                    *claim = (*verified, true, *score);
-                }
-            }
-            for (candidate, decision) in candidates.iter().zip(&local) {
-                if decision.identity_id == Some(identity) {
-                    let score = decision.match_score.unwrap_or(0.0);
-                    let claim = per_label
-                        .entry(&candidate.label)
-                        .or_insert((false, false, score));
-                    if !claim.0 && score > claim.2 {
-                        claim.2 = score;
-                    }
-                }
-            }
-            if per_label.len() <= 1 {
-                continue;
-            }
-            let (winner, (verified, _, score)) = per_label
+            let holders = claims
+                .get(&(post_id, identity))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            // A verified or stored auto label of another speaker keeps the
+            // identity; otherwise the best-scoring candidate (lower id on ties) does.
+            let winner = candidates
                 .iter()
-                .min_by(|a, b| {
-                    (!a.1 .0)
-                        .cmp(&(!b.1 .0))
-                        .then((!a.1 .1).cmp(&(!b.1 .1)))
-                        .then(b.1 .2.total_cmp(&a.1 .2))
-                        .then(a.0.cmp(b.0))
+                .zip(&local)
+                .filter(|(c, d)| {
+                    d.match_status == "auto"
+                        && d.identity_id == Some(identity)
+                        && !holders.iter().any(|(label, _, _)| *label != c.label)
                 })
-                .unwrap();
-            let winner_allows_dup = *verified || *score >= args.same_post_duplicate_threshold;
+                .min_by(|a, b| {
+                    b.1.match_score
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.1.match_score.unwrap_or(0.0))
+                        .then(a.0.id.cmp(&b.0.id))
+                })
+                .map(|(c, _)| c.id);
             for (candidate, decision) in candidates.iter().zip(&mut local) {
-                if decision.identity_id == Some(identity)
-                    && candidate.label != *winner
-                    && !(winner_allows_dup
-                        && decision
-                            .match_score
-                            .is_some_and(|s| s >= args.same_post_duplicate_threshold))
+                if decision.match_status == "auto"
+                    && decision.identity_id == Some(identity)
+                    && Some(candidate.id) != winner
                 {
-                    decision.identity_id = None;
-                    decision.match_status = "unknown";
+                    decision.match_status = "review";
                 }
             }
         }
@@ -355,8 +344,9 @@ fn decode_embedding(dim: i64, raw: &[u8]) -> Vec<f64> {
     }
 }
 
-/// Groups unknown voiceprints into connected components at cosine >= threshold,
-/// comparing only within the same (space, dim). Mirrors
+/// Groups unknown voiceprints strongest pair first, refusing merges that join two
+/// labels of one post or whose centroids fall below the floor, comparing only
+/// within the same (space, dim). Mirrors
 /// `voiceprints.group_unknown_voiceprints` over the rows the Voices routes load.
 pub fn run_group(args: GroupArgs) -> Result<Value> {
     let conn = Connection::open_with_flags(&args.db, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -386,10 +376,16 @@ pub fn run_group(args: GroupArgs) -> Result<Value> {
             nodes.push(node);
         }
     }
-    Ok(json!({"groups": group_nodes(&nodes, args.threshold), "engine": "rust"}))
+    Ok(
+        json!({"groups": group_nodes(&nodes, args.threshold, args.centroid_floor), "engine": "rust"}),
+    )
 }
 
-fn group_nodes(nodes: &[(i64, i64, String, usize, Vec<f64>)], threshold: f64) -> Vec<UnknownGroup> {
+fn group_nodes(
+    nodes: &[(i64, i64, String, usize, Vec<f64>)],
+    threshold: f64,
+    centroid_floor: f64,
+) -> Vec<UnknownGroup> {
     fn find(parent: &mut [usize], mut idx: usize) -> usize {
         while parent[idx] != idx {
             parent[idx] = parent[parent[idx]];
@@ -409,14 +405,32 @@ fn group_nodes(nodes: &[(i64, i64, String, usize, Vec<f64>)], threshold: f64) ->
                 .sqrt()
         })
         .collect();
+    let units: Vec<Vec<f64>> = nodes
+        .iter()
+        .zip(&norms)
+        .map(|(node, &norm)| {
+            if norm <= 0.0 || !norm.is_finite() {
+                vec![0.0; node.4.len()]
+            } else {
+                node.4.iter().map(|x| x / norm).collect()
+            }
+        })
+        .collect();
+    let mut members: Vec<Vec<usize>> = (0..nodes.len()).map(|i| vec![i]).collect();
+    let mut posts: Vec<BTreeSet<i64>> = nodes.iter().map(|n| BTreeSet::from([n.1])).collect();
+    let mut sums: Vec<Vec<f64>> = units.clone();
+    // Visit order is ascending id so index order is voiceprint id order.
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by_key(|&i| nodes[i].0);
     let mut by_space: BTreeMap<(&str, usize), Vec<usize>> = BTreeMap::new();
-    for (idx, node) in nodes.iter().enumerate() {
+    for &idx in &order {
         by_space
-            .entry((node.2.as_str(), node.3))
+            .entry((nodes[idx].2.as_str(), nodes[idx].3))
             .or_default()
             .push(idx);
     }
     for indices in by_space.values() {
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
         for (pos, &a) in indices.iter().enumerate() {
             for &b in &indices[pos + 1..] {
                 let dot = nodes[a]
@@ -431,34 +445,48 @@ fn group_nodes(nodes: &[(i64, i64, String, usize, Vec<f64>)], threshold: f64) ->
                     (dot / denom).clamp(-1.0, 1.0)
                 };
                 if score >= threshold {
-                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-                    if ra != rb {
-                        parent[ra.max(rb)] = ra.min(rb);
-                    }
+                    pairs.push((score, a, b));
                 }
             }
         }
+        pairs.sort_by(|x, y| {
+            y.0.total_cmp(&x.0)
+                .then(nodes[x.1].0.cmp(&nodes[y.1].0))
+                .then(nodes[x.2].0.cmp(&nodes[y.2].0))
+        });
+        for (_, a, b) in pairs {
+            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+            if ra == rb || !posts[ra].is_disjoint(&posts[rb]) {
+                continue;
+            }
+            if cosine(&sums[ra], &sums[rb]) < centroid_floor {
+                continue;
+            }
+            let (keep, drop) = (ra.min(rb), ra.max(rb));
+            parent[drop] = keep;
+            let moved = std::mem::take(&mut members[drop]);
+            members[keep].extend(moved);
+            members[keep].sort_by_key(|&i| nodes[i].0);
+            let moved_posts = std::mem::take(&mut posts[drop]);
+            posts[keep].extend(moved_posts);
+            let mut total = vec![0.0; units[keep].len()];
+            for &member in &members[keep] {
+                for (sum, value) in total.iter_mut().zip(&units[member]) {
+                    *sum += value;
+                }
+            }
+            sums[keep] = total;
+        }
     }
-    let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for idx in 0..nodes.len() {
-        let root = find(&mut parent, idx);
-        components.entry(root).or_default().push(idx);
-    }
-    let mut groups: Vec<UnknownGroup> = components
-        .into_values()
-        .map(|members| {
-            let voiceprint_ids: Vec<i64> = members.iter().map(|&i| nodes[i].0).collect();
-            let post_ids: Vec<i64> = members
-                .iter()
-                .map(|&i| nodes[i].1)
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
+    let mut groups: Vec<UnknownGroup> = (0..nodes.len())
+        .filter(|&root| find(&mut parent, root) == root)
+        .map(|root| {
+            let voiceprint_ids: Vec<i64> = members[root].iter().map(|&i| nodes[i].0).collect();
             UnknownGroup {
                 group_number: voiceprint_ids[0],
-                space: nodes[members[0]].2.clone(),
+                space: nodes[members[root][0]].2.clone(),
                 voiceprint_ids,
-                post_ids,
+                post_ids: posts[root].iter().copied().collect(),
             }
         })
         .collect();
@@ -484,7 +512,7 @@ mod tests {
             (5, 1, "s".to_string(), 2, vec![1.0, 0.0]),
             (7, 3, "s".to_string(), 2, vec![0.0, 1.0]),
         ];
-        let summary: Vec<(i64, Vec<i64>, Vec<i64>)> = group_nodes(&nodes, 0.8)
+        let summary: Vec<(i64, Vec<i64>, Vec<i64>)> = group_nodes(&nodes, 0.8, 0.75)
             .into_iter()
             .map(|g| (g.group_number, g.voiceprint_ids, g.post_ids))
             .collect();

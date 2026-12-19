@@ -196,7 +196,7 @@ async function scenario(name, viewport, run) {
 
 const settle = (page) => page.waitForTimeout(2500);
 await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async (page) => {
-  const summary = { identity_count: 1, review_count: 0, unknown_group_count: 488, unknown_voiceprint_count: 488 };
+  const summary = { identity_count: 1, review_count: 0, held_count: 0, unknown_group_count: 488, unknown_voiceprint_count: 488 };
   const appearances = episodes.map((ep) => ({
     voiceprint_id: ep.id, post_title: ep.title, post_id: ep.id, feed_title: 'Mock Feed',
     feed_id: 1, speaker_label: 'Host', talk_seconds: 30, match_status: 'verified', match_score: null, release_date: null,
@@ -224,14 +224,14 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
       card_id: `unknown-${offset + i + 1}`, group_number: offset + i + 1,
       voiceprint_ids: [offset + i + 1], appearances: [appearances[i]], episode_count: 1, clips: null,
     }));
-    return route.fulfill({ json: { summary, identities, unknown_groups, review_cards: [] } });
+    return route.fulfill({ json: { summary, identities, unknown_groups, review_cards: [], held_cards: [] } });
   });
-  await page.route('**/api/voices/clips', (route) => {
+  await page.route('**/api/voices/voiceprints/*/clips', (route) => {
     clipCalls++;
-    return route.fulfill({ json: { clips: [] } });
+    return route.fulfill({ json: { voiceprint_id: 1, clips: [] } });
   });
   await page.goto(`${base}/voices`);
-  const listen = page.getByRole('button', { name: 'Listen to clips' });
+  const listen = page.getByRole('button', { name: /^Play Host in / });
   await listen.first().waitFor();
   check(await listen.count() === 20 && !clipCalls && !catalogueCalls, 'only the first page loads');
   await page.getByText(/Backfill: 2\/3 done/).waitFor();
@@ -240,17 +240,33 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   await refreshed;
   check(queueCalls === 2 && !catalogueCalls, 'backfill refreshes only the queue on completion');
   await listen.first().click();
-  await page.getByText(/No non-ad transcript clips/).waitFor();
+  await page.getByText(/No clean clip of this speaker/).waitFor();
   check(clipCalls === 1, 'clips load on request');
+  await page.route('**/api/voices/assign', (route) => route.fulfill({
+    status: 409,
+    json: {
+      error: 'same_post_conflict',
+      conflicts: [{
+        post_id: 1, post_title: 'Episode 1', feed_title: 'Mock Feed', release_date: null,
+        voiceprints: [{ ...appearances[0], identity_name: 'Manny', requested: true, match_status: 'verified' }],
+      }],
+    },
+  }));
+  const nameInput = page.getByRole('combobox', { name: 'Speaker name' }).first();
+  await nameInput.fill('Manny');
+  await page.getByRole('button', { name: 'Assign & Match' }).first().click();
+  await page.getByText('Each of these episodes would give Manny two different voices.').waitFor();
+  check(await page.getByLabel('Both are Manny').count() === 1, 'conflict panel offers a per-episode confirmation');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  check(await nameInput.inputValue() === 'Manny', 'cancelling the conflict keeps the typed name');
   await page.getByRole('button', { name: 'Next', exact: true }).click();
   await page.getByText('Unknown voice #21', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Catalogue (1)' }).click();
   await page.getByText('Show all 30 appearances').waitFor();
-  check(await page.locator('tbody tr').count() === 10, 'catalogue starts collapsed');
+  check(await listen.count() === 10, 'catalogue starts collapsed');
   await page.getByText('Show all 30 appearances').click();
-  check(await page.locator('tbody tr').count() === 30, 'all appearances expand');
+  check(await listen.count() === 30, 'all appearances expand');
   await page.setViewportSize({ width: 390, height: 700 });
-  await page.locator('tbody').waitFor({ state: 'detached' });
   check(await page.getByText('Episode 30', { exact: true }).count() === 1, 'phone mounts one list');
 });
 

@@ -102,9 +102,13 @@ Matching thresholds can be overridden via environment variables:
 VOICEPRINT_AUTO_THRESHOLD=0.80
 VOICEPRINT_REVIEW_THRESHOLD=0.60
 VOICEPRINT_MIN_MARGIN=0.10
-VOICEPRINT_SAME_POST_DUPLICATE_THRESHOLD=0.85
 VOICEPRINT_UNKNOWN_GROUP_THRESHOLD=0.80
+VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR=0.75
 ```
+
+Within one episode, at most one speaker label can be matched to a person
+automatically. When two labels compete for the same person, the stronger match
+stays and the rest become review suggestions.
 
 Voiceprints can be limited to particular shows. `WHISPER_REMOTE_SPEAKER_EMBEDDINGS`
 is the default for every feed, and each feed's **Feed Settings → Speaker
@@ -118,14 +122,24 @@ Admins can also manage speakers in the web UI at **`/voices`** (the **Voices**
 nav tab):
 
 - **Review Queue:** lists `review` suggestions and similarity-grouped `unknown`
-  voices (connected components at `VOICEPRINT_UNKNOWN_GROUP_THRESHOLD`, default
-  `0.80`), with 2–3 playable 6–10s processed-audio clips and transcript quotes
+  voices, with 2–3 playable 6–10s processed-audio clips and transcript quotes
   per card. Assign a new or existing name (with autocomplete) to verify the
   group and re-run matching across episodes, confirm a review suggestion, or
-  dismiss it with *Not this person*.
+  dismiss it with *Not this person*. Unknown voices are grouped
+  strongest pair first: a pair joins two groups only at
+  `VOICEPRINT_UNKNOWN_GROUP_THRESHOLD` (default `0.80`) or above, only when
+  the groups never share an episode (two labels of one episode are two people),
+  and only when the groups' average voices are at least
+  `VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR` (default `0.75`) alike.
 - **Catalogue:** browse every speaker identity by identity or by show, inspect
   appearances (show, episode, date, speaker label, talk time, match score and
-  status), and rename or merge identities.
+  status), and rename or merge identities. *Not this person* on any appearance,
+  verified ones included, takes the name off and moves it to **Needs a name**
+  in the review queue, where matching leaves it alone until someone names it.
+- Naming, confirming or merging is refused when it would give one person two
+  different speaker labels in the same episode. The page lists those episodes
+  with playable rows; confirm *Both are …* for a real diarization split, or
+  leave those episodes out.
 
 Use the `voiceprints` Flask CLI group to manage identities and backfill
 historical embeddings:

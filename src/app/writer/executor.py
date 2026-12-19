@@ -242,6 +242,10 @@ class CommandExecutor:
             writer_actions.merge_speaker_identities_action,
         )
         self.register_action(
+            "hold_voiceprints",
+            writer_actions.hold_voiceprints_action,
+        )
+        self.register_action(
             "delete_feed_voiceprints",
             writer_actions.delete_feed_voiceprints_action,
         )

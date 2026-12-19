@@ -24,6 +24,8 @@ const loadLandingPage = () => import('./pages/LandingPage');
 const loadDiagnosticsModal = () => import('./components/DiagnosticsModal');
 const loadVoicesPage = () => import('./pages/VoicesPage');
 const loadWrappedPage = () => import('./pages/WrappedPage');
+const loadPeoplePage = () => import('./pages/PeoplePage');
+const loadPersonPage = () => import('./pages/PersonPage');
 
 const JobsPage = lazy(loadJobsPage);
 const ConfigPage = lazy(loadConfigPage);
@@ -32,6 +34,8 @@ const LandingPage = lazy(loadLandingPage);
 const DiagnosticsModal = lazy(loadDiagnosticsModal);
 const VoicesPage = lazy(loadVoicesPage);
 const WrappedPage = lazy(loadWrappedPage);
+const PeoplePage = lazy(loadPeoplePage);
+const PersonPage = lazy(loadPersonPage);
 
 const navItemBase = 'rounded-md px-3 py-1.5 text-sm font-medium';
 const navItemInactive = 'text-gray-700 hover:text-gray-900 hover:bg-gray-50';
@@ -174,7 +178,7 @@ function AppShell() {
   const previousPathname = previousPathnameRef.current;
   const locationState = location.state as { fromPath?: string } | null;
   const homeNavigationState = { fromPath: location.pathname };
-  const homeTransitionSources = ['/login', '/jobs', '/voices', '/config', '/billing', '/wrapped'];
+  const homeTransitionSources = ['/login', '/jobs', '/voices', '/people', '/config', '/billing', '/wrapped'];
   const homeTransitionSource = locationState?.fromPath ?? previousPathname;
   const shouldAnimateHomePage =
     isHomeRoute(location.pathname) &&
@@ -234,6 +238,9 @@ function AppShell() {
                   Jobs
                 </NavLink>
               )}
+              <NavLink to="/people" className={deskItemClass}>
+                People
+              </NavLink>
               {showVoicesLink && (
                 <NavLink to="/voices" className={deskItemClass}>
                   Voices
@@ -329,6 +336,9 @@ function AppShell() {
                         Jobs
                       </NavLink>
                     )}
+                    <NavLink to="/people" className={({ isActive }) => `block ${navItemClass({ isActive })}`}>
+                      People
+                    </NavLink>
                     {showVoicesLink && (
                       <NavLink to="/voices" className={({ isActive }) => `block ${navItemClass({ isActive })}`}>
                         Voices
@@ -426,6 +436,26 @@ function AppShell() {
               }
             />
           )}
+          <Route
+            path="/people"
+            element={
+              <PageTransitionFrame key="people" transitionKey="people">
+                <Suspense fallback={null}>
+                  <PeoplePage />
+                </Suspense>
+              </PageTransitionFrame>
+            }
+          />
+          <Route
+            path="/people/:identityId"
+            element={
+              <PageTransitionFrame key="person" transitionKey="person">
+                <Suspense fallback={null}>
+                  <PersonPage />
+                </Suspense>
+              </PageTransitionFrame>
+            }
+          />
           {showConfigLink && (
             <Route
               path="/config"

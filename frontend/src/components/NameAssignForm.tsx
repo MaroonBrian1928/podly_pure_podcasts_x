@@ -70,7 +70,8 @@ export default function NameAssignForm({
   placeholder: string;
   submitLabel: string;
   submitClassName: string;
-  onAssign: (voiceprintIds: number[], name: string) => void;
+  /** Resolves true when the name was applied; false keeps the typed name. */
+  onAssign: (voiceprintIds: number[], name: string) => Promise<boolean>;
 }) {
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -128,13 +129,14 @@ export default function NameAssignForm({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!trimmed) return;
-    onAssign(voiceprintIds, trimmed);
-    setValue('');
-    setGuess(null);
     setOpen(false);
+    if (await onAssign(voiceprintIds, trimmed)) {
+      setValue('');
+      setGuess(null);
+    }
   };
 
   const handleGuess = async () => {
@@ -159,7 +161,7 @@ export default function NameAssignForm({
   };
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-2 pt-1">
+    <form onSubmit={(e) => void handleSubmit(e)} className="space-y-2 pt-1">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <div className="relative w-full sm:min-w-[14rem] sm:flex-1">
           <input

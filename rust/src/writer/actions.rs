@@ -128,6 +128,7 @@ impl ActionRegistry {
                         | "rename_speaker_identity"
                         | "merge_speaker_identities"
                         | "delete_feed_voiceprints"
+                        | "hold_voiceprints"
                 ) =>
             {
                 Ok(())

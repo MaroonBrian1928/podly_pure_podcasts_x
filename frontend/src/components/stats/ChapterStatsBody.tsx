@@ -719,6 +719,7 @@ export default function ChapterStatsBody({ episodeGuid, onClose }: ChapterStatsB
                     <div>
                       <SpeakerTimeBreakdown
                         speakerBreakdown={stats.processing_stats?.speaker_breakdown}
+                        speakerCutAnomalies={stats.speaker_cut_anomalies}
                       />
                     </div>
                   )}

@@ -1,15 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import NameAssignForm from '../components/NameAssignForm';
+import { useClipPlayer, type ClipPlayerState } from '../hooks/useClipPlayer';
 import {
+  samePostConflicts,
   voicesApi,
+  type SamePostConflict,
   type VoiceAppearance,
   type VoiceClip,
+  type VoiceHeldCard,
   type VoiceIdentityEntry,
   type VoiceReviewCard,
   type VoiceUnknownGroupCard,
 } from '../services/api';
+
+type ActionOutcome =
+  | { kind: 'ok' }
+  | { kind: 'error' }
+  | { kind: 'conflict'; conflicts: SamePostConflict[] };
 
 type ActiveTab = 'review' | 'catalogue';
 type CatalogueView = 'identity' | 'feed';
@@ -22,17 +31,6 @@ function formatSeconds(seconds: number): string {
   const secs = Math.round(seconds % 60);
   if (hours > 0) return `${hours}h ${mins}m`;
   return `${mins}m ${secs}s`;
-}
-
-function formatTimestamp(seconds: number): string {
-  const total = Math.max(0, Math.floor(seconds));
-  const hrs = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
-  if (hrs > 0) {
-    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-  return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
 function formatDate(iso: string | null): string {
@@ -57,241 +55,13 @@ function statusBadgeClass(status: string | null): string {
     case 'auto':
       return 'border-blue-200 bg-blue-50 text-blue-700';
     case 'review':
+    case 'held':
       return 'border-amber-200 bg-amber-50 text-amber-700';
     default:
       return 'border-gray-200 bg-gray-100 text-gray-600';
   }
 }
 
-interface ClipPlayerState {
-  activeClipKey: string | null;
-  isPlaying: boolean;
-  progress: number;
-  playClip: (clipKey: string, clip: VoiceClip) => void;
-  stopClip: () => void;
-}
-
-const NOOP_PLAYER: ClipPlayerState = {
-  activeClipKey: null,
-  isPlaying: false,
-  progress: 0,
-  playClip: () => {},
-  stopClip: () => {},
-};
-
-function useClipPlayer(): ClipPlayerState {
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const activeBoundsRef = useRef<{ start: number; end: number } | null>(null);
-  const [activeClipKey, setActiveClipKey] = useState<string | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [progress, setProgress] = useState(0);
-
-  const stopClip = useCallback(() => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-    }
-    activeBoundsRef.current = null;
-    setActiveClipKey(null);
-    setIsPlaying(false);
-    setProgress(0);
-  }, []);
-
-  useEffect(() => {
-    const audio = new Audio();
-    audio.preload = 'metadata';
-    audioRef.current = audio;
-
-    const handleTimeUpdate = () => {
-      const bounds = activeBoundsRef.current;
-      if (!bounds) return;
-      const span = Math.max(0.1, bounds.end - bounds.start);
-      const elapsed = audio.currentTime - bounds.start;
-      setProgress(Math.max(0, Math.min(1, elapsed / span)));
-      if (audio.currentTime >= bounds.end) {
-        audio.pause();
-        setIsPlaying(false);
-        setProgress(1);
-      }
-    };
-
-    const handleEnded = () => {
-      setIsPlaying(false);
-      setProgress(1);
-    };
-
-    const handleError = () => {
-      setIsPlaying(false);
-      toast.error('Could not play processed audio clip');
-    };
-
-    audio.addEventListener('timeupdate', handleTimeUpdate);
-    audio.addEventListener('ended', handleEnded);
-    audio.addEventListener('error', handleError);
-
-    return () => {
-      audio.pause();
-      audio.removeEventListener('timeupdate', handleTimeUpdate);
-      audio.removeEventListener('ended', handleEnded);
-      audio.removeEventListener('error', handleError);
-      audioRef.current = null;
-    };
-  }, []);
-
-  const playClip = useCallback(
-    (clipKey: string, clip: VoiceClip) => {
-      const audio = audioRef.current;
-      if (!audio) return;
-
-      if (activeClipKey === clipKey && isPlaying) {
-        audio.pause();
-        setIsPlaying(false);
-        return;
-      }
-
-      activeBoundsRef.current = {
-        start: clip.processed_start,
-        end: clip.processed_end,
-      };
-      setActiveClipKey(clipKey);
-      setProgress(0);
-
-      const startPlayback = () => {
-        try {
-          audio.currentTime = clip.processed_start;
-        } catch {
-          // Some browsers throw before metadata is ready; loadedmetadata handles it.
-        }
-        void audio
-          .play()
-          .then(() => setIsPlaying(true))
-          .catch(() => {
-            setIsPlaying(false);
-            toast.error('Browser blocked audio playback');
-          });
-      };
-
-      const targetSrc = new URL(clip.audio_url, window.location.origin).href;
-      if (audio.src !== targetSrc) {
-        audio.pause();
-        audio.src = clip.audio_url;
-        const onLoaded = () => {
-          audio.removeEventListener('loadedmetadata', onLoaded);
-          startPlayback();
-        };
-        audio.addEventListener('loadedmetadata', onLoaded);
-        audio.load();
-      } else {
-        startPlayback();
-      }
-    },
-    [activeClipKey, isPlaying]
-  );
-
-  return { activeClipKey, isPlaying, progress, playClip, stopClip };
-}
-
-function CardClips({ card, player }: {
-  card: VoiceReviewCard | VoiceUnknownGroupCard;
-  player: ClipPlayerState;
-}) {
-  const [requested, setRequested] = useState(false);
-  const { data, isFetching, isError, refetch } = useQuery({
-    queryKey: ['voices', 'clips', card.voiceprint_ids],
-    queryFn: () => voicesApi.getCardClips(card.voiceprint_ids),
-    enabled: requested,
-  });
-  const clips = card.clips ?? data;
-  if (clips) return <ClipList cardId={card.card_id} clips={clips} player={player} />;
-  return (
-    <button
-      type="button"
-      className="text-sm font-medium text-blue-600 hover:underline disabled:opacity-50"
-      disabled={isFetching}
-      onClick={() => isError ? void refetch() : setRequested(true)}
-    >
-      {isFetching ? 'Loading clips…' : isError ? 'Retry loading clips' : 'Listen to clips'}
-    </button>
-  );
-}
-
-function ClipList({
-  cardId,
-  clips,
-  player,
-}: {
-  cardId: string;
-  clips: VoiceClip[];
-  player: ClipPlayerState;
-}) {
-  if (clips.length === 0) {
-    return (
-      <div className="rounded-md border border-dashed border-gray-200 px-3 py-2 text-xs text-gray-500">
-        No non-ad transcript clips available for this speaker yet.
-      </div>
-    );
-  }
-
-  return (
-    <ul className="divide-y divide-gray-200 border-y border-gray-200">
-      {clips.map((clip, idx) => {
-        const clipKey = `${cardId}-clip-${idx}`;
-        const isCurrent = player.activeClipKey === clipKey;
-        const playing = isCurrent && player.isPlaying;
-        const pct = isCurrent ? Math.round(player.progress * 100) : 0;
-
-        return (
-          <li key={clipKey} className="space-y-2 py-3">
-            <div className="flex items-start gap-3">
-              <button
-                type="button"
-                disabled={!clip.audio_available}
-                onClick={() => player.playClip(clipKey, clip)}
-                className="btn btn-secondary btn-sm min-h-11 min-w-[5.5rem] flex-shrink-0 justify-center sm:min-h-0 disabled:opacity-50"
-                title={
-                  clip.audio_available
-                    ? 'Play clip from processed episode audio'
-                    : 'Processed audio file is not on disk'
-                }
-              >
-                {playing ? 'Pause' : 'Play'}{' '}
-                <span className="tabular-nums">
-                  ({Math.round(clip.duration_seconds)}s)
-                </span>
-              </button>
-              <div className="min-w-0 flex-1">
-                <p className="line-clamp-2 break-words text-sm font-medium text-gray-900">
-                  {clip.post_title}
-                </p>
-                <p className="mt-0.5 text-xs text-gray-500">
-                  <span className="font-medium text-gray-800">{clip.feed_title}</span>
-                  {' · '}
-                  {clip.speaker_label}
-                  {' · '}
-                  <span className="tabular-nums">
-                    {formatTimestamp(clip.processed_start)}–
-                    {formatTimestamp(clip.processed_end)}
-                  </span>
-                  {!clip.audio_available && ' · audio unavailable'}
-                </p>
-              </div>
-            </div>
-            {isCurrent && (
-              <div className="h-1 w-full overflow-hidden rounded-full bg-gray-200">
-                <div
-                  className="h-full bg-blue-600 transition-all duration-150"
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
-            )}
-            <p className="text-sm leading-relaxed text-gray-700 sm:text-xs">
-              “{clip.text}”
-            </p>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
 
 function showNames(items: { feed_title: string }[]): string[] {
   return [...new Set(items.map((item) => item.feed_title).filter(Boolean))];
@@ -336,16 +106,18 @@ interface AppearanceRow {
 interface RowCheck {
   player: ClipPlayerState;
   busy: boolean;
-  onReject: (voiceprintIds: number[]) => void;
+  /** Takes the name off a verified or auto row; omitted where rows are read-only. */
+  onRemove?: (row: AppearanceRow) => void;
 }
 
-// Clips load on first play so a long catalogue costs nothing until it's used.
+// Clips load on first play, so a long list costs nothing until it's used.
 function useAppearanceClips(voiceprintId: number, player: ClipPlayerState) {
   const [clips, setClips] = useState<VoiceClip[] | null>(null);
   const [index, setIndex] = useState(0);
   const [loading, setLoading] = useState(false);
   const clipKey = (i: number) => `appearance-${voiceprintId}-${i}`;
-  const playing = clips !== null && player.activeClipKey === clipKey(index) && player.isPlaying;
+  const current = clips !== null && player.activeClipKey === clipKey(index);
+  const playing = current && player.isPlaying;
 
   const play = async (step = 0) => {
     let list = clips;
@@ -362,7 +134,7 @@ function useAppearanceClips(voiceprintId: number, player: ClipPlayerState) {
       }
     }
     if (list.length === 0) {
-      toast.error('No clean clip found for this speaker in the processed audio');
+      toast.error('No clean clip of this speaker in the processed audio');
       return;
     }
     const next = (index + step) % list.length;
@@ -370,234 +142,309 @@ function useAppearanceClips(voiceprintId: number, player: ClipPlayerState) {
     player.playClip(clipKey(next), list[next]);
   };
 
-  return { clips, index, loading, playing, play };
+  return { clips, index, loading, current, playing, play };
 }
 
-function CheckControls({
+/**
+ * One episode a voice appears in, with its own listen control. The quote and
+ * progress unfold under the row once it has been played.
+ */
+function AppearanceItem({
   row,
+  lead,
   check,
-  clipState,
 }: {
   row: AppearanceRow;
+  lead?: string;
   check: RowCheck;
-  clipState: ReturnType<typeof useAppearanceClips>;
 }) {
-  const { clips, loading, playing, play } = clipState;
-  const label = loading ? 'Loading…' : playing ? 'Pause' : 'Play';
+  const clip = useAppearanceClips(row.voiceprint_id, check.player);
+  const { clips, index, loading, current, playing, play } = clip;
+  const quote = clips && clips.length > 0 ? clips[index] : null;
+  const canReject =
+    check.onRemove !== undefined &&
+    (row.match_status === 'auto' || row.match_status === 'verified');
+  const label = playing ? 'Pause' : 'Play';
+  const chip = row.match_status && row.match_status !== 'unknown' ? (
+    <MatchChip status={row.match_status} score={row.match_score} />
+  ) : null;
+
   return (
-    <div className="flex flex-wrap items-center justify-end gap-1.5">
-      <button
-        type="button"
-        onClick={() => void play()}
-        disabled={loading}
-        aria-label={`${label} ${row.speaker_label} in ${row.post_title}`}
-        className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
-      >
-        {label}
-      </button>
-      {clips !== null && clips.length > 1 && (
+    <li className="py-3">
+      <div className="flex items-start gap-3">
         <button
           type="button"
-          onClick={() => void play(1)}
-          aria-label={`Next clip from ${row.post_title}`}
-          className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
+          onClick={() => void play()}
+          disabled={loading}
+          aria-busy={loading}
+          aria-label={`${label} ${row.speaker_label} in ${row.post_title}`}
+          className="btn btn-secondary btn-sm w-[4.75rem] shrink-0 justify-center gap-1.5"
         >
-          Next
+          {loading && (
+            <span
+              aria-hidden="true"
+              className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
+            />
+          )}
+          {loading ? 'Load' : label}
         </button>
+        <div className="min-w-0 flex-1">
+          <p className="line-clamp-2 break-words text-sm font-medium text-gray-900">
+            {row.post_title}
+          </p>
+          <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500">
+            {[
+              lead ? <span className="font-medium text-gray-800">{lead}</span> : null,
+              formatDate(row.release_date),
+              <span className="font-mono">{row.speaker_label}</span>,
+              <span className="tabular-nums">{formatSeconds(row.talk_seconds)}</span>,
+            ]
+              .filter(Boolean)
+              .map((part, i) => (
+                <span key={i} className="whitespace-nowrap">
+                  {part}
+                </span>
+              ))}
+            {chip && <span className="sm:hidden">{chip}</span>}
+          </p>
+        </div>
+        {chip && <div className="hidden shrink-0 pt-0.5 sm:block">{chip}</div>}
+      </div>
+
+      {(quote || canReject) && (
+        <div className="mt-2 space-y-2 sm:pl-[5.5rem]">
+          {quote && current && (
+            <div className="h-1 w-full overflow-hidden rounded-full bg-gray-200">
+              <div
+                className="h-full bg-blue-600 transition-[width] duration-150 motion-reduce:transition-none"
+                style={{ width: `${Math.round(check.player.progress * 100)}%` }}
+              />
+            </div>
+          )}
+          {quote && (
+            <p className="break-words text-sm leading-relaxed text-gray-700">“{quote.text}”</p>
+          )}
+          <div className="-ml-2.5 flex flex-wrap items-center gap-2">
+            {clips && clips.length > 1 && (
+              <button
+                type="button"
+                onClick={() => void play(1)}
+                className="btn btn-ghost btn-sm"
+              >
+                Next clip
+                <span className="tabular-nums text-gray-500">
+                  {index + 1}/{clips.length}
+                </span>
+              </button>
+            )}
+            {canReject && (
+              <button
+                type="button"
+                disabled={check.busy}
+                onClick={() => {
+                  check.player.stopClip();
+                  check.onRemove?.(row);
+                }}
+                className="btn btn-ghost btn-sm"
+              >
+                Not this person
+              </button>
+            )}
+          </div>
+        </div>
       )}
-      {row.match_status === 'auto' && (
+    </li>
+  );
+}
+
+function AppearanceList({
+  rows,
+  check,
+  leadFor,
+  initial,
+  noun = 'episode',
+  inset = false,
+}: {
+  rows: AppearanceRow[];
+  check: RowCheck;
+  leadFor?: (row: AppearanceRow) => string | undefined;
+  initial: number;
+  noun?: string;
+  inset?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const visible = expanded ? rows : rows.slice(0, initial);
+  return (
+    <div>
+      <ul className={`divide-y divide-gray-200 ${inset ? 'px-4' : 'border-y border-gray-200'}`}>
+        {visible.map((row) => (
+          <AppearanceItem key={row.voiceprint_id} row={row} lead={leadFor?.(row)} check={check} />
+        ))}
+      </ul>
+      {rows.length > initial && (
         <button
           type="button"
-          disabled={check.busy}
-          onClick={() => {
-            check.player.stopClip();
-            check.onReject([row.voiceprint_id]);
-          }}
-          className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+          className={`btn btn-ghost btn-sm mt-2 ${inset ? 'mx-1.5 mb-2' : '-ml-2.5'}`}
         >
-          Not this person
+          {expanded ? 'Show fewer' : `Show all ${rows.length} ${noun}s`}
         </button>
       )}
     </div>
   );
 }
 
-function ClipQuote({ clipState }: { clipState: ReturnType<typeof useAppearanceClips> }) {
-  const { clips, index } = clipState;
-  if (!clips || clips.length === 0) return null;
-  return (
-    <p className="mt-1 break-words text-xs text-gray-500">
-      “{clips[index].text}”
-      {clips.length > 1 && (
-        <span className="tabular-nums"> · {index + 1}/{clips.length}</span>
-      )}
-    </p>
-  );
-}
+type AssignHandler = (
+  voiceprintIds: number[],
+  name: string,
+  allowSamePostIds?: number[]
+) => Promise<ActionOutcome>;
 
-function AppearanceListItem({
-  row,
-  lead,
-  check,
+/**
+ * One name given to one episode's two voices needs the admin's say-so: lists
+ * each such episode with playable rows and lets them confirm it per episode.
+ */
+function SamePostConflictPanel({
+  name,
+  conflicts,
+  player,
+  busy,
+  onRetry,
+  onLeaveOut,
+  onCancel,
 }: {
-  row: AppearanceRow;
-  lead: string;
-  check?: RowCheck;
+  name: string;
+  conflicts: SamePostConflict[];
+  player: ClipPlayerState;
+  busy: boolean;
+  onRetry: (allowPostIds: number[]) => void;
+  onLeaveOut?: () => void;
+  onCancel: () => void;
 }) {
-  const clipState = useAppearanceClips(row.voiceprint_id, check?.player ?? NOOP_PLAYER);
+  const headingId = useId();
+  const [allowed, setAllowed] = useState<Set<number>>(new Set());
+  const toggle = (postId: number) =>
+    setAllowed((prev) => {
+      const next = new Set(prev);
+      if (next.has(postId)) next.delete(postId);
+      else next.add(postId);
+      return next;
+    });
+
   return (
-    <li className="px-4 py-3">
-      <p className="break-words text-sm font-medium text-gray-900">{row.post_title}</p>
-      <p className="mt-0.5 text-xs text-gray-500">
-        <span className="font-medium text-gray-800">{lead}</span>
-        {' · '}
-        {formatDate(row.release_date)}
+    <section
+      aria-labelledby={headingId}
+      className="space-y-3 rounded-lg border border-amber-200 bg-amber-50 p-3"
+    >
+      <p id={headingId} className="text-sm font-medium text-amber-900">
+        Each of these episodes would give {name} more than one voice.
       </p>
-      <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-gray-500">
-        <span className="tabular-nums">
-          {row.speaker_label} · {formatSeconds(row.talk_seconds)}
-        </span>
-        <MatchChip status={row.match_status} score={row.match_score} />
-      </div>
-      {check && (
-        <>
-          <ClipQuote clipState={clipState} />
-          <div className="mt-2">
-            <CheckControls row={row} check={check} clipState={clipState} />
+      {conflicts.map((conflict) => (
+        <div key={conflict.post_id} className="rounded-md border border-amber-200 bg-surface">
+          <div className="px-3 pt-2">
+            <p className="break-words text-sm font-medium text-gray-900">{conflict.post_title}</p>
+            <p className="text-xs text-gray-500">
+              {conflict.feed_title} · {formatDate(conflict.release_date)}
+            </p>
           </div>
-        </>
-      )}
-    </li>
-  );
-}
-
-function AppearanceTableRow({
-  row,
-  lead,
-  leadIsShow,
-  check,
-}: {
-  row: AppearanceRow;
-  lead: string;
-  leadIsShow: boolean;
-  check?: RowCheck;
-}) {
-  const clipState = useAppearanceClips(row.voiceprint_id, check?.player ?? NOOP_PLAYER);
-  return (
-    <tr className="align-top hover:bg-gray-50">
-      <td
-        className={
-          leadIsShow ? 'px-4 py-2 text-gray-700' : 'px-4 py-2 font-medium text-gray-900'
-        }
-      >
-        {lead}
-      </td>
-      <td
-        className={
-          leadIsShow ? 'px-4 py-2 font-medium text-gray-900' : 'px-4 py-2 text-gray-800'
-        }
-      >
-        {row.post_title}
-        {check && <ClipQuote clipState={clipState} />}
-      </td>
-      <td className="whitespace-nowrap px-4 py-2 text-gray-600">
-        {formatDate(row.release_date)}
-      </td>
-      <td className="px-4 py-2 font-mono text-xs text-gray-600">{row.speaker_label}</td>
-      <td className="px-4 py-2 text-right tabular-nums text-gray-700">
-        {formatSeconds(row.talk_seconds)}
-      </td>
-      <td className="px-4 py-2 text-right">
-        <MatchChip status={row.match_status} score={row.match_score} />
-      </td>
-      {check && (
-        <td className="px-4 py-2">
-          <CheckControls row={row} check={check} clipState={clipState} />
-        </td>
-      )}
-    </tr>
-  );
-}
-
-const desktopQuery = '(min-width: 40rem)';
-function subscribeDesktop(onChange: () => void) {
-  const query = window.matchMedia(desktopQuery);
-  query.addEventListener('change', onChange);
-  return () => query.removeEventListener('change', onChange);
-}
-
-function AppearanceRows({
-  rows,
-  lead,
-  check,
-}: {
-  rows: AppearanceRow[];
-  lead: 'show' | 'identity';
-  check?: RowCheck;
-}) {
-  const desktop = useSyncExternalStore(subscribeDesktop, () => window.matchMedia(desktopQuery).matches);
-  const [expanded, setExpanded] = useState(false);
-  const visibleRows = expanded ? rows : rows.slice(0, 10);
-  const leadLabel = lead === 'show' ? 'Show' : 'Identity';
-  const leadValue = (row: AppearanceRow) =>
-    lead === 'show' ? row.feed_title : row.identity_name ?? '';
-  return (
-    <>
-      {!desktop ? (
-        <ul className="divide-y divide-gray-200">
-          {visibleRows.map((row) => (
-            <AppearanceListItem
-              key={row.voiceprint_id}
-              row={row}
-              lead={leadValue(row)}
-              check={check}
+          <ul className="divide-y divide-gray-200 px-3">
+            {conflict.voiceprints.map((vp) => (
+              <AppearanceItem
+                key={vp.voiceprint_id}
+                row={{ ...vp, identity_name: vp.identity_name ?? undefined }}
+                lead={vp.requested ? 'In this selection' : (vp.identity_name ?? undefined)}
+                check={{ player, busy }}
+              />
+            ))}
+          </ul>
+          <label className="flex min-h-11 cursor-pointer items-center gap-2 border-t border-gray-200 px-3 text-sm text-gray-800">
+            <input
+              type="checkbox"
+              className="h-4 w-4"
+              checked={allowed.has(conflict.post_id)}
+              onChange={() => toggle(conflict.post_id)}
             />
-          ))}
-        </ul>
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-gray-200 text-sm">
-            <thead>
-              <tr className="bg-gray-50/50 text-left text-xs font-medium text-gray-600">
-                <th className="px-4 py-2">{leadLabel}</th>
-                <th className="px-4 py-2">Episode</th>
-                <th className="px-4 py-2">Date</th>
-                <th className="px-4 py-2">Label</th>
-                <th className="px-4 py-2 text-right">Talk time</th>
-                <th className="px-4 py-2 text-right">Match</th>
-                {check && (
-                  <th className="px-4 py-2 text-right">
-                    <span className="sr-only">Listen</span>
-                  </th>
-                )}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-200">
-              {visibleRows.map((row) => (
-                <AppearanceTableRow
-                  key={row.voiceprint_id}
-                  row={row}
-                  lead={leadValue(row)}
-                  leadIsShow={lead === 'show'}
-                  check={check}
-                />
-              ))}
-            </tbody>
-          </table>
+            Both are {name}
+          </label>
         </div>
-      )}
-      {rows.length > 10 && (
+      ))}
+      <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          className="px-4 py-2 text-sm font-medium text-blue-600 hover:underline"
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
+          disabled={busy || allowed.size === 0}
+          onClick={() => onRetry([...allowed])}
+          className="btn btn-primary btn-sm min-h-11 sm:min-h-0"
         >
-          {expanded ? 'Show fewer' : `Show all ${rows.length} appearances`}
+          Assign with {pluralize(allowed.size, 'episode')} confirmed
         </button>
-      )}
-    </>
+        {onLeaveOut && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onLeaveOut}
+            className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
+          >
+            Leave these episodes out
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onCancel}
+          className="btn btn-ghost btn-sm min-h-11 sm:min-h-0"
+        >
+          Cancel
+        </button>
+      </div>
+    </section>
   );
+}
+
+function useAssignFlow(onAssign: AssignHandler, player: ClipPlayerState, busy: boolean) {
+  const [pending, setPending] = useState<{
+    ids: number[];
+    name: string;
+    conflicts: SamePostConflict[];
+  } | null>(null);
+
+  const run = async (ids: number[], name: string, allow?: number[]) => {
+    const outcome = await onAssign(ids, name, allow);
+    setPending(
+      outcome.kind === 'conflict' ? { ids, name, conflicts: outcome.conflicts } : null
+    );
+    return outcome.kind === 'ok';
+  };
+
+  const leaveOut = () => {
+    if (!pending) return;
+    const skipped = new Set(
+      pending.conflicts.flatMap((c) =>
+        c.voiceprints.filter((vp) => vp.requested).map((vp) => vp.voiceprint_id)
+      )
+    );
+    const remaining = pending.ids.filter((id) => !skipped.has(id));
+    if (remaining.length === 0) {
+      setPending(null);
+      toast('Nothing left to assign');
+      return;
+    }
+    void run(remaining, pending.name);
+  };
+
+  const panel = pending ? (
+    <SamePostConflictPanel
+      key={pending.conflicts.map((c) => c.post_id).join('-')}
+      name={pending.name}
+      conflicts={pending.conflicts}
+      player={player}
+      busy={busy}
+      onRetry={(allow) => void run(pending.ids, pending.name, allow)}
+      onLeaveOut={leaveOut}
+      onCancel={() => setPending(null)}
+    />
+  ) : null;
+
+  return { assign: run, panel };
 }
 
 function ReviewVoiceCard({
@@ -612,10 +459,11 @@ function ReviewVoiceCard({
   identities: { id: number; name: string }[];
   player: ClipPlayerState;
   busy: boolean;
-  onAssign: (voiceprintIds: number[], name: string) => void;
+  onAssign: AssignHandler;
   onReject: (voiceprintIds: number[]) => void;
 }) {
   const appearance = card.appearances[0];
+  const { assign, panel } = useAssignFlow(onAssign, player, busy);
 
   return (
     <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
@@ -637,10 +485,6 @@ function ReviewVoiceCard({
           {appearance && (
             <>
               <ShowLine shows={showNames(card.appearances)} episodes={card.appearances.length} />
-              <p className="mt-0.5 break-words text-xs text-gray-500">
-                {appearance.post_title} · {appearance.speaker_label} ·{' '}
-                <span className="tabular-nums">{formatSeconds(appearance.talk_seconds)}</span>
-              </p>
             </>
           )}
         </div>
@@ -649,9 +493,7 @@ function ReviewVoiceCard({
             <button
               type="button"
               disabled={busy}
-              onClick={() =>
-                onAssign(card.voiceprint_ids, card.suggested_identity_name!)
-              }
+              onClick={() => void assign(card.voiceprint_ids, card.suggested_identity_name!)}
               className="btn btn-primary btn-sm min-h-11 sm:min-h-0"
             >
               Confirm {card.suggested_identity_name}
@@ -668,8 +510,8 @@ function ReviewVoiceCard({
         </div>
       </div>
 
-      <CardClips card={card} player={player} />
-
+      <AppearanceList rows={card.appearances} check={{ player, busy }} initial={1} />
+      {panel}
       <NameAssignForm
         identities={identities}
         voiceprintIds={card.voiceprint_ids}
@@ -677,7 +519,51 @@ function ReviewVoiceCard({
         placeholder="Or assign a different name…"
         submitLabel="Assign"
         submitClassName="btn btn-secondary btn-sm"
-        onAssign={onAssign}
+        onAssign={assign}
+      />
+    </div>
+  );
+}
+
+function HeldVoiceCard({
+  card,
+  identities,
+  player,
+  busy,
+  onAssign,
+}: {
+  card: VoiceHeldCard;
+  identities: { id: number; name: string }[];
+  player: ClipPlayerState;
+  busy: boolean;
+  onAssign: AssignHandler;
+}) {
+  const { assign, panel } = useAssignFlow(onAssign, player, busy);
+
+  return (
+    <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
+      <div>
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-semibold text-gray-900">Needs a name</h3>
+          <span
+            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass('held')}`}
+          >
+            held
+          </span>
+        </div>
+        <ShowLine shows={showNames(card.appearances)} episodes={card.appearances.length} />
+      </div>
+
+      <AppearanceList rows={card.appearances} check={{ player, busy }} initial={1} />
+      {panel}
+      <NameAssignForm
+        identities={identities}
+        voiceprintIds={card.voiceprint_ids}
+        busy={busy}
+        placeholder="Type a name or pick an existing person…"
+        submitLabel="Assign & Match"
+        submitClassName="btn btn-primary btn-sm"
+        onAssign={assign}
       />
     </div>
   );
@@ -694,9 +580,13 @@ function UnknownGroupCard({
   identities: { id: number; name: string }[];
   player: ClipPlayerState;
   busy: boolean;
-  onAssign: (voiceprintIds: number[], name: string) => void;
+  onAssign: AssignHandler;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const { assign, panel } = useAssignFlow(onAssign, player, busy);
+  const rows = useMemo(
+    () => [...card.appearances].sort((a, b) => b.talk_seconds - a.talk_seconds),
+    [card.appearances]
+  );
 
   return (
     <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
@@ -711,40 +601,15 @@ function UnknownGroupCard({
             </span>
           </div>
           <ShowLine shows={showNames(card.appearances)} episodes={card.episode_count} />
-          {card.appearances.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              aria-expanded={expanded}
-              className="mt-1 min-h-11 text-xs text-blue-600 hover:underline sm:min-h-0"
-            >
-              {expanded ? 'Hide appearances' : 'Show appearances'}
-            </button>
-          )}
         </div>
       </div>
 
-      {expanded && (
-        <ul className="divide-y divide-gray-100 rounded-md border border-gray-200 text-xs">
-          {card.appearances.map((app) => (
-            <li
-              key={app.voiceprint_id}
-              className="flex flex-col gap-0.5 px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2"
-            >
-              <span className="break-words text-gray-900">
-                <span className="font-medium">{app.feed_title}</span> · {app.post_title}
-              </span>
-              <span className="tabular-nums text-gray-500">
-                {app.speaker_label} · {formatSeconds(app.talk_seconds)} ·{' '}
-                {formatDate(app.release_date)}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      <CardClips card={card} player={player} />
-
+      <AppearanceList
+        rows={rows}
+        check={{ player, busy }}
+        initial={3}
+      />
+      {panel}
       <NameAssignForm
         identities={identities}
         voiceprintIds={card.voiceprint_ids}
@@ -752,7 +617,7 @@ function UnknownGroupCard({
         placeholder="Type a name or pick an existing person…"
         submitLabel="Assign & Match"
         submitClassName="btn btn-primary btn-sm"
-        onAssign={onAssign}
+        onAssign={assign}
       />
     </div>
   );
@@ -763,7 +628,7 @@ function IdentityCatalogueCard({
   allIdentities,
   busy,
   player,
-  onReject,
+  onRemove,
   onRename,
   onMerge,
 }: {
@@ -771,14 +636,19 @@ function IdentityCatalogueCard({
   allIdentities: VoiceIdentityEntry[];
   busy: boolean;
   player: ClipPlayerState;
-  onReject: (voiceprintIds: number[]) => void;
+  onRemove: (row: AppearanceRow, name: string) => void;
   onRename: (identityId: number, newName: string) => void;
-  onMerge: (sourceId: number, targetId: number) => void;
+  onMerge: (
+    sourceId: number,
+    targetId: number,
+    allowSamePostIds?: number[]
+  ) => Promise<ActionOutcome>;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState(identity.name);
   const [merging, setMerging] = useState(false);
   const [mergeTargetId, setMergeTargetId] = useState('');
+  const [mergeConflicts, setMergeConflicts] = useState<SamePostConflict[] | null>(null);
 
   const otherIdentities = allIdentities.filter((other) => other.id !== identity.id);
 
@@ -793,14 +663,27 @@ function IdentityCatalogueCard({
     setRenaming(false);
   };
 
-  const handleMergeSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const runMerge = async (allow?: number[]) => {
     const targetId = Number(mergeTargetId);
     if (!Number.isFinite(targetId) || targetId <= 0) return;
-    onMerge(identity.id, targetId);
-    setMerging(false);
-    setMergeTargetId('');
+    const outcome = await onMerge(identity.id, targetId, allow);
+    if (outcome.kind === 'conflict') {
+      setMergeConflicts(outcome.conflicts);
+      return;
+    }
+    setMergeConflicts(null);
+    if (outcome.kind === 'ok') {
+      setMerging(false);
+      setMergeTargetId('');
+    }
   };
+
+  const handleMergeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runMerge();
+  };
+
+  const mergeTargetName = otherIdentities.find((o) => String(o.id) === mergeTargetId)?.name;
 
   return (
     <div className="rounded-lg border border-gray-200 bg-surface overflow-hidden">
@@ -881,7 +764,10 @@ function IdentityCatalogueCard({
           </span>
           <select
             value={mergeTargetId}
-            onChange={(e) => setMergeTargetId(e.target.value)}
+            onChange={(e) => {
+              setMergeTargetId(e.target.value);
+              setMergeConflicts(null);
+            }}
             className="input text-sm"
           >
             <option value="">Select target identity…</option>
@@ -900,7 +786,10 @@ function IdentityCatalogueCard({
           </button>
           <button
             type="button"
-            onClick={() => setMerging(false)}
+            onClick={() => {
+              setMerging(false);
+              setMergeConflicts(null);
+            }}
             className="btn btn-secondary btn-sm"
           >
             Cancel
@@ -908,15 +797,32 @@ function IdentityCatalogueCard({
         </form>
       )}
 
+      {merging && mergeConflicts && (
+        <div className="border-b border-gray-200 bg-gray-50 px-4 py-2.5">
+          <SamePostConflictPanel
+            key={mergeConflicts.map((c) => c.post_id).join('-')}
+            name={mergeTargetName ?? 'this person'}
+            conflicts={mergeConflicts}
+            player={player}
+            busy={busy}
+            onRetry={(allow) => void runMerge(allow)}
+            onCancel={() => setMergeConflicts(null)}
+          />
+        </div>
+      )}
+
       {identity.appearances.length === 0 ? (
         <div className="px-4 py-3 text-xs text-gray-500">
           No verified or auto-matched appearances yet.
         </div>
       ) : (
-        <AppearanceRows
+        <AppearanceList
           rows={identity.appearances}
-          lead="show"
-          check={{ player, busy, onReject }}
+          check={{ player, busy, onRemove: (row) => onRemove(row, identity.name) }}
+          leadFor={(row) => row.feed_title}
+          initial={10}
+          noun="appearance"
+          inset
         />
       )}
     </div>
@@ -969,6 +875,10 @@ export default function VoicesPage() {
 
   const invalidateAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ['voices'] });
+    // People pages show who is named in which episode.
+    for (const key of ['people', 'person', 'person-speech']) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
   }, [queryClient]);
 
   // Refresh once on completion, including runs that finish between polls.
@@ -996,8 +906,24 @@ export default function VoicesPage() {
       );
       invalidateAll();
     },
-    onError: () => toast.error('Failed to assign speaker identity'),
+    onError: (err) => {
+      if (!samePostConflicts(err)) toast.error('Failed to assign speaker identity');
+    },
   });
+
+  const assign: AssignHandler = async (ids, name, allow) => {
+    try {
+      await assignMutation.mutateAsync({
+        voiceprint_ids: ids,
+        name,
+        ...(allow && allow.length > 0 ? { allow_same_post_ids: allow } : {}),
+      });
+      return { kind: 'ok' };
+    } catch (err) {
+      const conflicts = samePostConflicts(err);
+      return conflicts ? { kind: 'conflict', conflicts } : { kind: 'error' };
+    }
+  };
 
   const rejectMutation = useMutation({
     mutationFn: voicesApi.rejectSuggestion,
@@ -1008,6 +934,28 @@ export default function VoicesPage() {
     },
     onError: () => toast.error('Failed to reject suggestion'),
   });
+
+  const holdMutation = useMutation({
+    mutationFn: ({ row }: { row: AppearanceRow; name: string }) =>
+      voicesApi.holdVoiceprints({ voiceprint_ids: [row.voiceprint_id] }),
+    onSuccess: (_res, { row, name }) => {
+      player.stopClip();
+      toast.success(
+        `Removed ${name} from ${row.speaker_label} in ${row.post_title}; it's in the review queue`
+      );
+      invalidateAll();
+    },
+    onError: () => toast.error('Could not remove the name; reload and try again'),
+  });
+
+  // Verified names are held for a fresh decision; auto matches are rejected.
+  const removeName = (row: AppearanceRow, name: string) => {
+    if (row.match_status === 'verified') {
+      holdMutation.mutate({ row, name });
+    } else {
+      rejectMutation.mutate({ voiceprint_ids: [row.voiceprint_id] });
+    }
+  };
 
   const matchMutation = useMutation({
     mutationFn: (all: boolean) => voicesApi.runMatch(all),
@@ -1045,12 +993,33 @@ export default function VoicesPage() {
       toast.success(`Merged identities (${res.reassigned} voiceprints reassigned)`);
       invalidateAll();
     },
-    onError: () => toast.error('Failed to merge identities'),
+    onError: (err) => {
+      if (!samePostConflicts(err)) toast.error('Failed to merge identities');
+    },
   });
+
+  const merge = async (
+    sourceId: number,
+    targetId: number,
+    allow?: number[]
+  ): Promise<ActionOutcome> => {
+    try {
+      await mergeMutation.mutateAsync({
+        source_identity_id: sourceId,
+        target_identity_id: targetId,
+        ...(allow && allow.length > 0 ? { allow_same_post_ids: allow } : {}),
+      });
+      return { kind: 'ok' };
+    } catch (err) {
+      const conflicts = samePostConflicts(err);
+      return conflicts ? { kind: 'conflict', conflicts } : { kind: 'error' };
+    }
+  };
 
   const anyBusy =
     assignMutation.isPending ||
     rejectMutation.isPending ||
+    holdMutation.isPending ||
     matchMutation.isPending ||
     backfillMutation.isPending ||
     renameMutation.isPending ||
@@ -1111,7 +1080,9 @@ export default function VoicesPage() {
   const summary = activeTab === 'catalogue'
     ? catalogue?.summary ?? reviewQueue?.summary
     : reviewQueue?.summary ?? catalogue?.summary;
-  const queueCount = (summary?.review_count ?? 0) + (summary?.unknown_group_count ?? 0);
+  const queueCount = (summary?.review_count ?? 0) +
+    (summary?.held_count ?? 0) +
+    (summary?.unknown_group_count ?? 0);
 
   const identities = reviewQueue?.identities ?? catalogue?.identities ?? [];
 
@@ -1224,6 +1195,7 @@ export default function VoicesPage() {
           {reviewQueue &&
             offset === 0 &&
             reviewQueue.review_cards.length === 0 &&
+            (reviewQueue.held_cards ?? []).length === 0 &&
             reviewQueue.unknown_groups.length === 0 && (
               <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-600">
                 No voiceprints need review right now.
@@ -1243,12 +1215,30 @@ export default function VoicesPage() {
                     identities={identities}
                     player={player}
                     busy={anyBusy}
-                    onAssign={(ids, name) =>
-                      assignMutation.mutate({ voiceprint_ids: ids, name })
-                    }
+                    onAssign={assign}
                     onReject={(ids) =>
                       rejectMutation.mutate({ voiceprint_ids: ids })
                     }
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+
+          {reviewQueue && (reviewQueue.held_cards ?? []).length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-600">
+                Needs a name ({reviewQueue.summary.held_count})
+              </h2>
+              <div className="space-y-3">
+                {(reviewQueue.held_cards ?? []).map((card) => (
+                  <HeldVoiceCard
+                    key={card.card_id}
+                    card={card}
+                    identities={identities}
+                    player={player}
+                    busy={anyBusy}
+                    onAssign={assign}
                   />
                 ))}
               </div>
@@ -1270,9 +1260,7 @@ export default function VoicesPage() {
                     identities={identities}
                     player={player}
                     busy={anyBusy}
-                    onAssign={(ids, name) =>
-                      assignMutation.mutate({ voiceprint_ids: ids, name })
-                    }
+                    onAssign={assign}
                   />
                 ))}
               </div>
@@ -1382,16 +1370,11 @@ export default function VoicesPage() {
                     allIdentities={catalogue?.identities ?? []}
                     busy={anyBusy}
                     player={player}
-                    onReject={(ids) => rejectMutation.mutate({ voiceprint_ids: ids })}
+                    onRemove={removeName}
                     onRename={(identityId, name) =>
                       renameMutation.mutate({ identityId, name })
                     }
-                    onMerge={(sourceId, targetId) =>
-                      mergeMutation.mutate({
-                        source_identity_id: sourceId,
-                        target_identity_id: targetId,
-                      })
-                    }
+                    onMerge={merge}
                   />
                 ))}
               </div>
@@ -1422,14 +1405,17 @@ export default function VoicesPage() {
                         · {pluralize(group.rows.length, 'appearance')}
                       </p>
                     </div>
-                    <AppearanceRows
+                    <AppearanceList
                       rows={group.rows}
-                      lead="identity"
                       check={{
                         player,
                         busy: anyBusy,
-                        onReject: (ids) => rejectMutation.mutate({ voiceprint_ids: ids }),
+                        onRemove: (row) => removeName(row, row.identity_name ?? 'this person'),
                       }}
+                      leadFor={(row) => row.identity_name}
+                      initial={10}
+                      noun="appearance"
+                      inset
                     />
                   </div>
                 ))}

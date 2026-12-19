@@ -70,6 +70,7 @@ from app.routes.post_utils import (
     should_increment_download_count_for_request,
 )
 from app.runtime_config import config as runtime_config
+from app.speaker_anomalies import detect_speaker_cut_anomalies
 from app.writer.client import writer_client
 from podcast_processor.chapter_filter import parse_filter_strings
 from podcast_processor.chapter_reader import read_chapters
@@ -1199,6 +1200,7 @@ def api_post_stats(p_guid: str) -> flask.Response:
         "identifications": identifications_data,
         "related_logs": _build_related_logs(post=post, recent_jobs=recent_jobs),
         "chapters": chapters_data,
+        "speaker_cut_anomalies": detect_speaker_cut_anomalies(post.id),
     }
 
     if _env_bool("PODLY_STATS_DEBUG", default=False):

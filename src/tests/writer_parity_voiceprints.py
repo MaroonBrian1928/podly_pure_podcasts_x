@@ -55,6 +55,34 @@ WRITER_DIFFERENTIAL_CASES = (
         "source": "src/app/writer/actions/voiceprints.py:assign_voiceprints_identity_action",
     },
     {
+        "case_id": "voiceprints_assign_conflict",
+        "operation": "action",
+        "action": "assign_voiceprints_identity",
+        "owner_group": "voiceprints",
+        "owner": "assign_voiceprints_identity",
+        "source": "src/app/writer/actions/voiceprints.py:assign_voiceprints_identity_action",
+        "expect_success": False,
+        "expected_error": 'same_post_conflict:[{"post_id":POST,"speaker_labels":["SPEAKER_00","SPEAKER_01"]}]',
+    },
+    {
+        "case_id": "voiceprints_hold",
+        "operation": "action",
+        "action": "hold_voiceprints",
+        "owner_group": "voiceprints",
+        "owner": "hold_voiceprints",
+        "source": "src/app/writer/actions/voiceprints.py:hold_voiceprints_action",
+    },
+    {
+        "case_id": "voiceprints_hold_mismatch",
+        "operation": "action",
+        "action": "hold_voiceprints",
+        "owner_group": "voiceprints",
+        "owner": "hold_voiceprints",
+        "source": "src/app/writer/actions/voiceprints.py:hold_voiceprints_action",
+        "expect_success": False,
+        "expected_error": "hold_mismatch: voiceprint 912 expected identity 802 status verified, found identity 801 status verified",
+    },
+    {
         "case_id": "voiceprints_reject_suggestion",
         "operation": "action",
         "action": "reject_voiceprint_suggestion",
@@ -163,6 +191,9 @@ def _seed_preconditions(pair: WriterParityPair, case_id: str) -> None:
         "voiceprints_name_speaker",
         "voiceprints_update_matches",
         "voiceprints_assign_identity",
+        "voiceprints_assign_conflict",
+        "voiceprints_hold",
+        "voiceprints_hold_mismatch",
         "voiceprints_reject_suggestion",
         "voiceprints_rename_identity",
         "voiceprints_merge_identities",
@@ -271,6 +302,39 @@ def _seed_other_feed_voiceprint(pair: WriterParityPair) -> None:
     )
 
 
+_GUARD_CASE_PARAMS: dict[str, dict[str, Any]] = {
+    "voiceprints_assign_conflict": {
+        "voiceprint_ids": [911, 912],
+        "identity_name": "Host Assigned",
+    },
+    "voiceprints_hold": {
+        "voiceprints": [
+            {"id": 911, "expected_identity_id": 802, "expected_status": "review"},
+            {"id": 912, "expected_identity_id": 801, "expected_status": "verified"},
+        ],
+        "record_rejection": True,
+    },
+    "voiceprints_hold_mismatch": {
+        "voiceprints": [
+            {"id": 911, "expected_identity_id": 802, "expected_status": "review"},
+            {"id": 912, "expected_identity_id": 802, "expected_status": "verified"},
+        ],
+        "record_rejection": True,
+    },
+}
+
+
+def _guard_case_params(case_id: str, post_id: int) -> dict[str, Any]:
+    if case_id == "voiceprints_assign_identity":
+        # Both labels of the post are named on purpose, so the post is allowed.
+        return {
+            "voiceprint_ids": [911, 912],
+            "identity_name": "Host Assigned",
+            "allow_same_post_ids": [post_id],
+        }
+    return _GUARD_CASE_PARAMS[case_id]
+
+
 def build_writer_voiceprints_case(
     case_id: str, pair: WriterParityPair
 ) -> tuple[dict[str, Any], WriteCommand]:
@@ -368,11 +432,8 @@ def build_writer_voiceprints_case(
                 },
             ]
         }
-    elif case_id == "voiceprints_assign_identity":
-        params = {
-            "voiceprint_ids": [911, 912],
-            "identity_name": "Host Assigned",
-        }
+    elif case_id in _GUARD_CASE_PARAMS or case_id == "voiceprints_assign_identity":
+        params = _guard_case_params(case_id, post_id)
     elif case_id == "voiceprints_reject_suggestion":
         params = {
             "voiceprint_ids": [911, 912],
@@ -424,6 +485,17 @@ def _normalize_projection(
 
 def assert_writer_voiceprints_parity(observation: dict[str, Any]) -> None:
     case = observation["case"]
+    if not case.get("expect_success", True):
+        expected = case["expected_error"].replace(
+            "POST", str(observation["pair"].manifest.post_ids[1])
+        )
+        assert observation["python_success"] is False
+        assert observation["rust_success"] is False
+        assert expected in str(observation["python_error"])
+        assert expected in str(observation["rust_error"])
+        assert observation["python_rows"] == observation["python_before"]
+        assert observation["rust_rows"] == observation["rust_before"]
+        return
     assert observation["python_success"] is True, observation["python_error"]
     assert observation["rust_success"] is True, observation["rust_error"]
     assert observation["rust_result"] == observation["python_data"], {
