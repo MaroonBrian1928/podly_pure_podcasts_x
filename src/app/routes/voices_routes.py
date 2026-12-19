@@ -857,6 +857,16 @@ def api_voices_guess_name() -> flask.Response:
             "confidence": guess.confidence,
             "evidence": guess.evidence,
             "identity_id": guess.identity_id,
+            "agreeing": guess.agreeing,
+            "votes": [
+                {
+                    "episode": vote.episode,
+                    "name": vote.name,
+                    "confidence": vote.confidence,
+                    "evidence": vote.evidence,
+                }
+                for vote in guess.votes
+            ],
         }
     )
 

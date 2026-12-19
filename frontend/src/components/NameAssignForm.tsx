@@ -8,11 +8,20 @@ interface NamedIdentity {
   name: string;
 }
 
+interface GuessVote {
+  episode: string;
+  name: string | null;
+  confidence: 'high' | 'medium' | 'low';
+  evidence: string;
+}
+
 interface Guess {
   name: string | null;
   confidence: 'high' | 'medium' | 'low';
   evidence: string;
   identity_id: number | null;
+  agreeing: number;
+  votes: GuessVote[];
 }
 
 const MAX_OPTIONS = 50;
@@ -217,17 +226,29 @@ export default function NameAssignForm({
         <p className="text-xs text-gray-500">New person: “{trimmed}”</p>
       )}
       {guess && (
-        <p className="break-words text-xs text-gray-600" aria-live="polite">
-          {guess.name ? (
-            <>
-              Guessed <span className="font-medium text-gray-900">{guess.name}</span> (
-              {guess.confidence} confidence{guess.identity_id !== null ? ', existing person' : ''})
-            </>
-          ) : (
-            'No name found in the transcript'
-          )}
-          {guess.evidence ? <> · “{guess.evidence}”</> : null}
-        </p>
+        <div className="space-y-0.5 break-words text-xs text-gray-600" aria-live="polite">
+          <p>
+            {guess.name ? (
+              <>
+                Guessed <span className="font-medium text-gray-900">{guess.name}</span> (
+                {guess.agreeing} of {guess.votes.length}{' '}
+                {guess.votes.length === 1 ? 'episode' : 'episodes'}, {guess.confidence} confidence
+                {guess.identity_id !== null ? ', existing person' : ''})
+              </>
+            ) : (
+              'No name found in the transcript'
+            )}
+            {guess.evidence ? <> · “{guess.evidence}”</> : null}
+          </p>
+          {guess.votes
+            .filter((vote) => vote.name?.toLowerCase() !== guess.name?.toLowerCase())
+            .map((vote) => (
+              <p key={vote.episode} className="text-gray-500">
+                {vote.episode}: {vote.name ?? 'no name'}
+                {vote.evidence ? <> · “{vote.evidence}”</> : null}
+              </p>
+            ))}
+        </div>
       )}
     </form>
   );

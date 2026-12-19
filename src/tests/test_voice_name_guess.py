@@ -19,7 +19,9 @@ from app.models import (
 from app.routes import voices_routes
 from app.voice_name_guess import (
     MAX_TARGET_TURNS,
-    build_guess_context,
+    EpisodeVote,
+    _combine,
+    build_episode_contexts,
     guess_speaker_name,
     parse_guess,
     render_episode_excerpt,
@@ -139,9 +141,10 @@ def test_context_includes_show_episode_description_and_known_names(
     app = _make_voices_app(tmp_path)
     ids = _seed(app)
     with app.app_context():
-        context = build_guess_context([ids["target"]])
+        contexts = build_episode_contexts([ids["target"]])
 
-    assert context is not None
+    assert [c.episode for c in contexts] == ["Ep. 1"]
+    context = contexts[0].text
     assert "Show: Tech Pod" in context
     assert "Episode description: With Will & Brad" in context
     assert "Target speaker label in this episode: SPEAKER_01" in context
@@ -204,6 +207,15 @@ def test_guess_route_returns_new_name_and_validates_input(
         "confidence": "high",
         "evidence": "Thanks Brad, good to be here",
         "identity_id": None,
+        "agreeing": 1,
+        "votes": [
+            {
+                "episode": "Ep. 1",
+                "name": "Will Smith",
+                "confidence": "high",
+                "evidence": "Thanks Brad, good to be here",
+            }
+        ],
     }
 
 
@@ -225,3 +237,17 @@ def test_guess_route_reports_model_failure(
         )
 
     assert res.status_code == 502
+
+
+def test_combine_lowers_confidence_when_episodes_disagree() -> None:
+    devin = EpisodeVote("A", "Devin", "high", "addressed as Devin")
+    devin_b = EpisodeVote("B", "devin", "medium", "thanks Devin")
+    noah = EpisodeVote("C", "Noah", "high", "I'm Noah")
+    nothing = EpisodeVote("D", None, "low", "")
+
+    winner, agreeing, confidence = _combine([devin, devin_b, noah])
+    assert (winner, agreeing, confidence) == (devin, 2, "low")
+
+    assert _combine([devin, devin_b]) == (devin, 2, "medium")
+    assert _combine([nothing]) == (None, 0, "low")
+    assert _combine([devin, nothing])[2] == "low"

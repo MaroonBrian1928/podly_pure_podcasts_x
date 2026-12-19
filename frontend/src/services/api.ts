@@ -1125,6 +1125,13 @@ export const voicesApi = {
     confidence: 'high' | 'medium' | 'low';
     evidence: string;
     identity_id: number | null;
+    agreeing: number;
+    votes: Array<{
+      episode: string;
+      name: string | null;
+      confidence: 'high' | 'medium' | 'low';
+      evidence: string;
+    }>;
   }> => {
     const response = await api.post('/api/voices/guess-name', payload);
     return response.data;
