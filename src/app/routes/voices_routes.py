@@ -19,6 +19,7 @@ from sqlalchemy.orm import defer
 from app.auth.guards import require_admin
 from app.cut_stats import rebuild_recorded_windows
 from app.extensions import db
+from app.failure_explainer import complete_chat
 from app.models import (
     Feed,
     Identification,
@@ -29,6 +30,7 @@ from app.models import (
 )
 from app.routes.post_stats_utils import merge_time_windows, parse_time_windows
 from app.runtime_config import config as runtime_config
+from app.voice_name_guess import GUESS_MAX_TOKENS, guess_speaker_name
 from app.writer.client import writer_client
 from podcast_processor.audio_processor import AudioProcessor
 from podcast_processor.voiceprints import (
@@ -808,6 +810,55 @@ def api_voices_reject() -> flask.Response:
             400,
         )
     return flask.jsonify(res.data or {"updated": 0})
+
+
+@voices_bp.route("/api/voices/guess-name", methods=["POST"])
+def api_voices_guess_name() -> flask.Response:
+    """Ask the chat model who a voice is, from its episodes' transcripts. Writes nothing."""
+    _, auth_error = require_admin("guess speaker names")
+    if auth_error is not None:
+        return auth_error
+
+    payload = request.get_json(silent=True) or {}
+    vp_ids = payload.get("voiceprint_ids")
+    if (
+        not isinstance(vp_ids, list)
+        or not vp_ids
+        or not all(isinstance(v, int) and not isinstance(v, bool) for v in vp_ids)
+    ):
+        return flask.make_response(
+            jsonify({"error": "voiceprint_ids must be a non-empty list of ids."}), 400
+        )
+    if not getattr(runtime_config, "llm_api_key", None):
+        return flask.make_response(
+            jsonify({"error": "No LLM API key is configured. Add one in Settings."}),
+            400,
+        )
+
+    try:
+        guess = guess_speaker_name(
+            vp_ids,
+            lambda system, user: complete_chat(
+                system, user, runtime_config, max_tokens=GUESS_MAX_TOKENS
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Speaker name guess failed for voiceprints %s: %s", vp_ids, exc)
+        return flask.make_response(
+            jsonify({"error": "The model call failed. Please try again."}), 502
+        )
+    if guess is None:
+        return flask.make_response(
+            jsonify({"error": "No transcript is available for this voice."}), 404
+        )
+    return flask.jsonify(
+        {
+            "name": guess.name,
+            "confidence": guess.confidence,
+            "evidence": guess.evidence,
+            "identity_id": guess.identity_id,
+        }
+    )
 
 
 @voices_bp.route("/api/voices/match", methods=["POST"])
