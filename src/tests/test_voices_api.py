@@ -192,7 +192,9 @@ def test_select_speaker_clips_skips_ads_coalesces_turns_and_caps_duration() -> N
 # ---------------------------------------------------------------------------
 
 
-def test_voices_api_full_catalogue_review_and_actions_flow(tmp_path: Path) -> None:
+def test_voices_api_full_catalogue_review_and_actions_flow(
+    tmp_path: Path, monkeypatch
+) -> None:
     app = _make_voices_app(tmp_path, require_auth=False)
     processed_mp3 = tmp_path / "ep1_processed.mp3"
     processed_mp3.write_bytes(b"fake-mp3-data")
@@ -396,6 +398,49 @@ def test_voices_api_full_catalogue_review_and_actions_flow(tmp_path: Path) -> No
         assert clip["audio_available"] is True
         assert clip["audio_url"] == f"/api/posts/guid-alpha-1/audio?feed_id={feed1.id}"
 
+        from app.routes import voices_routes
+
+        def unexpected_clip_work(*args, **kwargs):
+            raise AssertionError("Paged requests must defer transcript clip work")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                voices_routes, "_transcript_end_by_post", unexpected_clip_work
+            )
+            patch.setattr(
+                voices_routes, "_clips_for_group_appearances", unexpected_clip_work
+            )
+            url = "/api/voices/review-queue?limit=2"
+            first = client.get(url).get_json()
+            last = client.get(url + "&offset=2").get_json()
+            empty = client.get(url + "&offset=3").get_json()
+            assert (
+                first["summary"]
+                == last["summary"]
+                == empty["summary"]
+                == cat_data["summary"]
+            )
+            assert first["review_cards"] == [
+                dict(q_data["review_cards"][0], clips=None)
+            ]
+            assert first["unknown_groups"] == [dict(multi_group, clips=None)]
+            assert (
+                last["review_cards"]
+                == empty["review_cards"]
+                == empty["unknown_groups"]
+                == []
+            )
+            assert last["unknown_groups"] == [
+                dict(q_data["unknown_groups"][1], clips=None)
+            ]
+
+        for card in [multi_group, q_data["review_cards"][0]]:
+            response = client.post(
+                "/api/voices/clips", json={"voiceprint_ids": card["voiceprint_ids"]}
+            )
+            assert response.status_code == 200
+            assert response.get_json()["clips"] == card["clips"]
+
         # 3. POST /api/voices/assign on the unknown group -> creates "Guest Bob" and verifies both
         res_assign = client.post(
             "/api/voices/assign",
@@ -456,6 +501,33 @@ def test_voices_api_full_catalogue_review_and_actions_flow(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
+def test_voice_pagination_and_clip_validation(tmp_path: Path) -> None:
+    app = _make_voices_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        client = app.test_client()
+        for args in (
+            "limit=0",
+            "limit=101",
+            "limit=x",
+            "offset=1",
+            "limit=1&offset=-1",
+            "limit=1&offset=y",
+        ):
+            assert client.get("/api/voices/review-queue?" + args).status_code == 400
+        for ids in ([], [True], ["1"], [0], [2**63], None):
+            assert (
+                client.post(
+                    "/api/voices/clips", json={"voiceprint_ids": ids}
+                ).status_code
+                == 400
+            )
+        assert (
+            client.post("/api/voices/clips", json={"voiceprint_ids": [999]}).status_code
+            == 404
+        )
+
+
 def test_voices_api_enforces_admin_auth(tmp_path: Path) -> None:
     app = _make_voices_app(tmp_path, require_auth=True)
     with app.app_context():
@@ -479,6 +551,10 @@ def test_voices_api_enforces_admin_auth(tmp_path: Path) -> None:
     assert client.get("/api/voices").status_code == 401
     assert client.get("/api/voices/review-queue").status_code == 401
     assert (
+        client.post("/api/voices/clips", json={"voiceprint_ids": [1]}).status_code
+        == 401
+    )
+    assert (
         client.post(
             "/api/voices/assign", json={"voiceprint_ids": [1], "name": "X"}
         ).status_code
@@ -491,6 +567,10 @@ def test_voices_api_enforces_admin_auth(tmp_path: Path) -> None:
     )
     assert client.get("/api/voices").status_code == 403
     assert client.get("/api/voices/review-queue").status_code == 403
+    assert (
+        client.post("/api/voices/clips", json={"voiceprint_ids": [1]}).status_code
+        == 403
+    )
     assert (
         client.post(
             "/api/voices/assign", json={"voiceprint_ids": [1], "name": "X"}
@@ -985,9 +1065,7 @@ def test_grouping_ignores_rust_groups_from_a_different_snapshot(
                 )
             ],
         )
-        groups = voices_routes._group_unknown(
-            voices_routes._load_voiceprint_rows(), 0.8
-        )
+        groups = voices_routes._group_unknown(voices_routes._load_unknown_inputs(), 0.8)
         assert [g.voiceprint_ids for g in groups] == [(int(vp.id),)]
 
 

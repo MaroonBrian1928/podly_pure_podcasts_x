@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
 import { toast } from 'react-hot-toast';
 import { voicesApi } from '../services/api';
@@ -80,6 +80,13 @@ export default function NameAssignForm({
   const [active, setActive] = useState(-1);
   const [guessing, setGuessing] = useState(false);
   const [guess, setGuess] = useState<Guess | null>(null);
+  const [justFilled, setJustFilled] = useState(false);
+
+  useEffect(() => {
+    if (!justFilled) return;
+    const timer = window.setTimeout(() => setJustFilled(false), 1200);
+    return () => window.clearTimeout(timer);
+  }, [justFilled]);
 
   const options = useMemo(() => rankMatches(identities, value), [identities, value]);
   const trimmed = value.trim();
@@ -137,6 +144,7 @@ export default function NameAssignForm({
       setGuess(result);
       if (result.name) {
         setValue(result.name);
+        setJustFilled(true);
         setOpen(false);
         setActive(-1);
       }
@@ -176,7 +184,9 @@ export default function NameAssignForm({
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
             aria-label="Speaker name"
-            className="input w-full text-base sm:text-sm"
+            className={`input w-full text-base transition-shadow duration-300 sm:text-sm ${
+              justFilled ? 'ring-2 ring-blue-400 ring-offset-1' : ''
+            }`}
           />
           {showList && (
             <ul
@@ -210,8 +220,15 @@ export default function NameAssignForm({
           type="button"
           onClick={handleGuess}
           disabled={busy || guessing}
-          className="btn btn-secondary btn-sm min-h-11 justify-center sm:min-h-0"
+          aria-busy={guessing}
+          className="btn btn-secondary btn-sm min-h-11 touch-manipulation justify-center gap-2 transition-transform duration-100 active:scale-95 motion-reduce:transform-none sm:min-h-0"
         >
+          {guessing && (
+            <span
+              aria-hidden="true"
+              className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
+            />
+          )}
           {guessing ? 'Reading transcript…' : 'Guess name'}
         </button>
         <button

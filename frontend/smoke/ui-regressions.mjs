@@ -195,6 +195,65 @@ async function scenario(name, viewport, run) {
 }
 
 const settle = (page) => page.waitForTimeout(2500);
+await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async (page) => {
+  const summary = { identity_count: 1, review_count: 0, unknown_group_count: 488, unknown_voiceprint_count: 488 };
+  const appearances = episodes.map((ep) => ({
+    voiceprint_id: ep.id, post_title: ep.title, post_id: ep.id, feed_title: 'Mock Feed',
+    feed_id: 1, speaker_label: 'Host', talk_seconds: 30, match_status: 'verified', match_score: null, release_date: null,
+  }));
+  const identities = [{ id: 1, name: 'Host', appearance_count: 30, feed_count: 1, total_talk_seconds: 900, appearances }];
+  let polls = 0;
+  let queueCalls = 0;
+  await page.route('**/api/voices/backfill', (route) => {
+    polls++;
+    return route.fulfill({ json: {
+      running: polls < 3, done: Math.min(polls, 3), total: 3, failed: 0, skipped: {},
+    } });
+  });
+  let catalogueCalls = 0;
+  let clipCalls = 0;
+  await page.route('**/api/voices', (route) => {
+    catalogueCalls++;
+    return route.fulfill({ json: { identities, feeds: [], summary } });
+  });
+  await page.route('**/api/voices/review-queue*', (route) => {
+    queueCalls++;
+    const params = new URL(route.request().url()).searchParams;
+    const offset = Number(params.get('offset'));
+    const unknown_groups = Array.from({ length: Number(params.get('limit')) }, (_, i) => ({
+      card_id: `unknown-${offset + i + 1}`, group_number: offset + i + 1,
+      voiceprint_ids: [offset + i + 1], appearances: [appearances[i]], episode_count: 1, clips: null,
+    }));
+    return route.fulfill({ json: { summary, identities, unknown_groups, review_cards: [] } });
+  });
+  await page.route('**/api/voices/clips', (route) => {
+    clipCalls++;
+    return route.fulfill({ json: { clips: [] } });
+  });
+  await page.goto(`${base}/voices`);
+  const listen = page.getByRole('button', { name: 'Listen to clips' });
+  await listen.first().waitFor();
+  check(await listen.count() === 20 && !clipCalls && !catalogueCalls, 'only the first page loads');
+  await page.getByText(/Backfill: 2\/3 done/).waitFor();
+  const refreshed = page.waitForResponse((r) => r.url().includes('/api/voices/review-queue'));
+  await page.getByText(/Backfill: 3\/3 done/).waitFor();
+  await refreshed;
+  check(queueCalls === 2 && !catalogueCalls, 'backfill refreshes only the queue on completion');
+  await listen.first().click();
+  await page.getByText(/No non-ad transcript clips/).waitFor();
+  check(clipCalls === 1, 'clips load on request');
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await page.getByText('Unknown voice #21', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Catalogue (1)' }).click();
+  await page.getByText('Show all 30 appearances').waitFor();
+  check(await page.locator('tbody tr').count() === 10, 'catalogue starts collapsed');
+  await page.getByText('Show all 30 appearances').click();
+  check(await page.locator('tbody tr').count() === 30, 'all appearances expand');
+  await page.setViewportSize({ width: 390, height: 700 });
+  await page.locator('tbody').waitFor({ state: 'detached' });
+  check(await page.getByText('Episode 30', { exact: true }).count() === 1, 'phone mounts one list');
+});
+
 const openFeed = async (page, title = 'Mock Feed') => {
   await page.goto(`${base}/`);
   await page.getByRole('button', { name: new RegExp(`^${title}`) }).first().click().catch(() => page.getByText(title, { exact: true }).first().click());
