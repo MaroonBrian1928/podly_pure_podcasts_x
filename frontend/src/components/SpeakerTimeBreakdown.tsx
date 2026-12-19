@@ -20,9 +20,22 @@ const getIdentityStatusBadgeClass = (status: string) => {
   }
 };
 
+export interface SpeakerCutAnomaly {
+  identity_id: number;
+  name: string;
+  speech_seconds: number;
+  removed_seconds: number;
+  cut_share: number;
+  typical_share: number;
+  history_episodes: number;
+}
+
 interface SpeakerTimeBreakdownProps {
   speakerBreakdown?: SpeakerBreakdownEntry[];
+  speakerCutAnomalies?: SpeakerCutAnomaly[];
 }
+
+const formatPercent = (share: number) => `${Math.round(share * 100)}%`;
 
 const formatSpeakingTime = (seconds: number) => {
   if (seconds < 60) {
@@ -47,6 +60,7 @@ const formatSpeakingTime = (seconds: number) => {
 
 export default function SpeakerTimeBreakdown({
   speakerBreakdown = [],
+  speakerCutAnomalies = [],
 }: SpeakerTimeBreakdownProps) {
   if (speakerBreakdown.length === 0) {
     return null;
@@ -70,6 +84,22 @@ export default function SpeakerTimeBreakdown({
           Total tracked: <span className="font-semibold text-gray-900">{formatSpeakingTime(totalSpeakingTimeSeconds)}</span>
         </div>
       </div>
+
+      {speakerCutAnomalies.length > 0 && (
+        <div className="mb-4 space-y-2 text-left">
+          {speakerCutAnomalies.map((anomaly) => (
+            <div
+              key={anomaly.identity_id}
+              role="status"
+              className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"
+            >
+              {anomaly.name} lost {formatPercent(anomaly.cut_share)} of their speech in this
+              episode (usually about {formatPercent(anomaly.typical_share)} across{' '}
+              {anomaly.history_episodes} earlier episodes). Check the removed segments.
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="overflow-hidden rounded-lg border border-gray-200 bg-surface">
         <div className="overflow-x-auto">

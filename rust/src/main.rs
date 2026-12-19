@@ -3586,7 +3586,12 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
     let chapters = build_stats_chapters(&post, feed.as_ref(), ad_detection_strategy)?;
     let related_logs = build_related_logs_for_stats(&args.log_path, &post, &recent_jobs);
 
+    let speaker_cut_anomalies =
+        speaker_history::run("anomalies", &conn, &json!({ "post_id": post.id }))
+            .unwrap_or_else(|_| json!([]));
+
     let mut stats = json!({
+        "speaker_cut_anomalies": speaker_cut_anomalies,
         "post": {
             "guid": post.guid,
             "title": post.title,
@@ -8837,6 +8842,114 @@ mod tests {
         assert_eq!(
             stats["related_logs"]["entries"].as_array().unwrap().len(),
             1
+        );
+    }
+
+    #[test]
+    fn stats_render_includes_speaker_cut_anomalies() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("podly.sqlite");
+        let log_path = dir.path().join("app.log");
+        fs::write(&log_path, "").unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE feed (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, ad_detection_strategy TEXT NOT NULL,
+                chapter_filter_strings TEXT
+            );
+            CREATE TABLE post (
+                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL, guid TEXT NOT NULL,
+                title TEXT NOT NULL, download_url TEXT NOT NULL, unprocessed_audio_path TEXT,
+                processed_audio_path TEXT, release_date TEXT, duration REAL, whitelisted INTEGER NOT NULL,
+                download_count INTEGER, chapter_data TEXT, bleep_windows TEXT, refined_ad_boundaries TEXT,
+                removed_ad_windows TEXT, original_duration_seconds REAL, cut_stats_source TEXT
+            );
+            CREATE TABLE model_call (
+                id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, first_segment_sequence_num INTEGER NOT NULL,
+                last_segment_sequence_num INTEGER NOT NULL, model_name TEXT NOT NULL, prompt TEXT NOT NULL,
+                response TEXT, timestamp TEXT, status TEXT NOT NULL, error_message TEXT, retry_attempts INTEGER,
+                next_retry_at TEXT, service_tier TEXT, prompt_tokens INTEGER, cached_prompt_tokens INTEGER,
+                completion_tokens INTEGER, total_tokens INTEGER
+            );
+            CREATE TABLE transcript_segment (
+                id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, sequence_num INTEGER NOT NULL,
+                start_time REAL NOT NULL, end_time REAL NOT NULL, text TEXT NOT NULL, speaker_label TEXT
+            );
+            CREATE TABLE audio_segment (
+                id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, model_call_id INTEGER,
+                label TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL NOT NULL
+            );
+            CREATE TABLE identification (
+                id INTEGER PRIMARY KEY, transcript_segment_id INTEGER NOT NULL, model_call_id INTEGER NOT NULL,
+                confidence REAL, label TEXT NOT NULL
+            );
+            CREATE TABLE processing_job (
+                id TEXT PRIMARY KEY, post_guid TEXT NOT NULL, created_at TEXT
+            );
+            CREATE TABLE speaker_identity (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            CREATE TABLE speaker_voiceprint (
+                id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, speaker_label TEXT NOT NULL,
+                match_status TEXT, match_score REAL, identity_id INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO feed VALUES (1, 'Feed', 'llm', NULL)", [])
+            .unwrap();
+        conn.execute("INSERT INTO speaker_identity VALUES (1, 'Brad')", [])
+            .unwrap();
+        // Posts 1-6 are history (40s of 1000s cut); post 7 loses 340s of 1000s.
+        for id in 1..=7 {
+            let cut_end = if id == 7 { 340.0 } else { 40.0 };
+            conn.execute(
+                "INSERT INTO post VALUES (?1, 1, ?2, 'Episode', 'https://example.com/a.mp3',
+                    NULL, NULL, ?3, 1000.0, 1, 0, NULL, NULL, NULL, ?4, 2000.0, NULL)",
+                rusqlite::params![
+                    id,
+                    format!("guid-{id}"),
+                    format!("2026-05-{id:02} 12:00:00.000000"),
+                    format!("[[0.0, {cut_end}]]"),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transcript_segment VALUES (?1, ?1, 0, 0.0, 1000.0, 'x', 'A')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO speaker_voiceprint VALUES (?1, ?1, 'A', 'verified', NULL, 1)",
+                [id],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let render = |guid: &str| {
+            render_stats(StatsRenderArgs {
+                db: db_path.clone(),
+                post_guid: guid.to_string(),
+                min_confidence: 0.8,
+                min_ad_segment_separation_seconds: 60.0,
+                min_ad_segment_length_seconds: 0.0,
+                enable_boundary_refinement: true,
+                stats_debug: false,
+                log_path: log_path.clone(),
+                in_root: dir.path().join("in"),
+                srv_root: dir.path().join("srv"),
+            })
+            .unwrap()
+        };
+
+        let anomalies = &render("guid-7")["stats"]["speaker_cut_anomalies"];
+        assert_eq!(anomalies.as_array().unwrap().len(), 1);
+        assert_eq!(anomalies[0]["name"], "Brad");
+        assert_eq!(anomalies[0]["removed_seconds"], 340.0);
+        assert_eq!(anomalies[0]["cut_share"], 0.34);
+        assert_eq!(anomalies[0]["typical_share"], 0.04);
+        assert_eq!(anomalies[0]["history_episodes"], 6);
+        assert_eq!(
+            render("guid-3")["stats"]["speaker_cut_anomalies"],
+            serde_json::json!([])
         );
     }
 

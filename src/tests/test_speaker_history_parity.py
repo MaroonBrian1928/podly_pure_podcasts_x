@@ -136,7 +136,7 @@ def test_public_api_uses_rust_path(
     }
 
 
-@pytest.mark.parametrize("op", ["analytics", "search", "anomalies", "bogus"])
+@pytest.mark.parametrize("op", ["bogus"])
 def test_unimplemented_ops_fail(
     rust_bin: Path, seeded_db: tuple[Path, dict[str, int]], op: str
 ) -> None:

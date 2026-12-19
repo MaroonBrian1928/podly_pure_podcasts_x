@@ -27,7 +27,7 @@ import type {
 
 const API_BASE_URL = '';
 
-const api = axios.create({
+export const api = axios.create({
   baseURL: API_BASE_URL,
   withCredentials: true,
 });
@@ -363,6 +363,16 @@ export const feedsApi = {
       model_call_statuses: Record<string, number>;
       model_types: Record<string, number>;
     };
+    speaker_cut_anomalies?: Array<{
+      identity_id: number;
+      name: string;
+      speaker_labels: string[];
+      speech_seconds: number;
+      removed_seconds: number;
+      cut_share: number;
+      typical_share: number;
+      history_episodes: number;
+    }>;
     model_calls: Array<{
       id: number;
       model_name: string;
@@ -597,6 +607,16 @@ export const feedsApi = {
       model_call_statuses: Record<string, number>;
       model_types: Record<string, number>;
     };
+    speaker_cut_anomalies?: Array<{
+      identity_id: number;
+      name: string;
+      speaker_labels: string[];
+      speech_seconds: number;
+      removed_seconds: number;
+      cut_share: number;
+      typical_share: number;
+      history_episodes: number;
+    }>;
     model_calls: Array<{
       id: number;
       model_name: string;

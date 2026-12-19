@@ -705,6 +705,7 @@ export default function LLMStatsBody({ episodeGuid, onClose }: LLMStatsBodyProps
                     <div>
                       <SpeakerTimeBreakdown
                         speakerBreakdown={stats.processing_stats?.speaker_breakdown}
+                        speakerCutAnomalies={stats.speaker_cut_anomalies}
                       />
                     </div>
                   )}
