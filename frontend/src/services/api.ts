@@ -1118,6 +1118,17 @@ export const voicesApi = {
     const response = await api.post('/api/voices/match', { all });
     return response.data;
   },
+  guessName: async (payload: {
+    voiceprint_ids: number[];
+  }): Promise<{
+    name: string | null;
+    confidence: 'high' | 'medium' | 'low';
+    evidence: string;
+    identity_id: number | null;
+  }> => {
+    const response = await api.post('/api/voices/guess-name', payload);
+    return response.data;
+  },
   renameIdentity: async (
     identityId: number,
     name: string

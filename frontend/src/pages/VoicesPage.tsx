@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
+import NameAssignForm from '../components/NameAssignForm';
 import {
   voicesApi,
   type VoiceAppearance,
@@ -378,29 +379,20 @@ function AppearanceRows({ rows, lead }: { rows: AppearanceRow[]; lead: 'show' | 
 
 function ReviewVoiceCard({
   card,
-  datalistId,
+  identities,
   player,
   busy,
   onAssign,
   onReject,
 }: {
   card: VoiceReviewCard;
-  datalistId: string;
+  identities: { id: number; name: string }[];
   player: ClipPlayerState;
   busy: boolean;
   onAssign: (voiceprintIds: number[], name: string) => void;
   onReject: (voiceprintIds: number[]) => void;
 }) {
-  const [nameInput, setNameInput] = useState('');
   const appearance = card.appearances[0];
-
-  const handleAssignSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = nameInput.trim();
-    if (!trimmed) return;
-    onAssign(card.voiceprint_ids, trimmed);
-    setNameInput('');
-  };
 
   return (
     <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
@@ -455,54 +447,33 @@ function ReviewVoiceCard({
 
       <ClipList cardId={card.card_id} clips={card.clips} player={player} />
 
-      <form
-        onSubmit={handleAssignSubmit}
-        className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center"
-      >
-        <input
-          type="text"
-          list={datalistId}
-          value={nameInput}
-          onChange={(e) => setNameInput(e.target.value)}
-          placeholder="Or assign a different name…"
-          aria-label="Speaker name"
-          className="input w-full text-base sm:min-w-[12rem] sm:flex-1 sm:text-sm"
-        />
-        <button
-          type="submit"
-          disabled={busy || !nameInput.trim()}
-          className="btn btn-secondary btn-sm min-h-11 justify-center sm:min-h-0"
-        >
-          Assign
-        </button>
-      </form>
+      <NameAssignForm
+        identities={identities}
+        voiceprintIds={card.voiceprint_ids}
+        busy={busy}
+        placeholder="Or assign a different name…"
+        submitLabel="Assign"
+        submitClassName="btn btn-secondary btn-sm"
+        onAssign={onAssign}
+      />
     </div>
   );
 }
 
 function UnknownGroupCard({
   card,
-  datalistId,
+  identities,
   player,
   busy,
   onAssign,
 }: {
   card: VoiceUnknownGroupCard;
-  datalistId: string;
+  identities: { id: number; name: string }[];
   player: ClipPlayerState;
   busy: boolean;
   onAssign: (voiceprintIds: number[], name: string) => void;
 }) {
-  const [nameInput, setNameInput] = useState('');
   const [expanded, setExpanded] = useState(false);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = nameInput.trim();
-    if (!trimmed) return;
-    onAssign(card.voiceprint_ids, trimmed);
-    setNameInput('');
-  };
 
   return (
     <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
@@ -551,24 +522,15 @@ function UnknownGroupCard({
 
       <ClipList cardId={card.card_id} clips={card.clips} player={player} />
 
-      <form onSubmit={handleSubmit} className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center">
-        <input
-          type="text"
-          list={datalistId}
-          value={nameInput}
-          onChange={(e) => setNameInput(e.target.value)}
-          placeholder="Type speaker name (new or existing)…"
-          aria-label="Speaker name"
-          className="input w-full text-base sm:min-w-[14rem] sm:flex-1 sm:text-sm"
-        />
-        <button
-          type="submit"
-          disabled={busy || !nameInput.trim()}
-          className="btn btn-primary btn-sm min-h-11 justify-center sm:min-h-0"
-        >
-          Assign &amp; Match
-        </button>
-      </form>
+      <NameAssignForm
+        identities={identities}
+        voiceprintIds={card.voiceprint_ids}
+        busy={busy}
+        placeholder="Type a name or pick an existing person…"
+        submitLabel="Assign & Match"
+        submitClassName="btn btn-primary btn-sm"
+        onAssign={onAssign}
+      />
     </div>
   );
 }
@@ -908,7 +870,7 @@ export default function VoicesPage() {
     (reviewQueue?.review_cards.length ?? catalogue?.summary.review_count ?? 0) +
     (reviewQueue?.unknown_groups.length ?? catalogue?.summary.unknown_group_count ?? 0);
 
-  const datalistId = 'voices-existing-identities';
+  const identities = reviewQueue?.identities ?? catalogue?.identities ?? [];
 
   return (
     <div className="mx-auto max-w-6xl space-y-4">
@@ -1003,12 +965,6 @@ export default function VoicesPage() {
         </button>
       </div>
 
-      <datalist id={datalistId}>
-        {(reviewQueue?.identities ?? catalogue?.identities ?? []).map((item) => (
-          <option key={item.id} value={item.name} />
-        ))}
-      </datalist>
-
       {activeTab === 'review' && (
         <div className="space-y-6">
           {queueLoading && (
@@ -1040,7 +996,7 @@ export default function VoicesPage() {
                   <ReviewVoiceCard
                     key={card.card_id}
                     card={card}
-                    datalistId={datalistId}
+                    identities={identities}
                     player={player}
                     busy={anyBusy}
                     onAssign={(ids, name) =>
@@ -1067,7 +1023,7 @@ export default function VoicesPage() {
                     // review becomes a fresh card instead of keeping the typed name.
                     key={card.voiceprint_ids.join('-')}
                     card={card}
-                    datalistId={datalistId}
+                    identities={identities}
                     player={player}
                     busy={anyBusy}
                     onAssign={(ids, name) =>
