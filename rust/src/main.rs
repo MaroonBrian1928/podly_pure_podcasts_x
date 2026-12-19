@@ -718,7 +718,6 @@ struct StatsPostRow {
 
 struct StatsFeedRow {
     ad_detection_strategy: String,
-    chapter_filter_strings: Option<String>,
 }
 
 #[derive(Clone)]
@@ -4063,15 +4062,13 @@ fn query_stats_post(conn: &Connection, guid: &str) -> Result<Option<StatsPostRow
 }
 
 fn query_stats_feed(conn: &Connection, feed_id: i64) -> Result<Option<StatsFeedRow>> {
-    let mut stmt = conn
-        .prepare("SELECT ad_detection_strategy, chapter_filter_strings FROM feed WHERE id = ?1")?;
+    let mut stmt = conn.prepare("SELECT ad_detection_strategy FROM feed WHERE id = ?1")?;
     let mut rows = stmt.query([feed_id])?;
     if let Some(row) = rows.next()? {
         Ok(Some(StatsFeedRow {
             ad_detection_strategy: row
                 .get::<_, Option<String>>(0)?
                 .unwrap_or_else(|| "llm".to_string()),
-            chapter_filter_strings: row.get(1)?,
         }))
     } else {
         Ok(None)
@@ -5022,26 +5019,55 @@ fn build_stats_chapters(
         }
         return Ok(Value::Null);
     };
-    let data: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-    let kept = data
-        .get("chapters_kept")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let removed = data
-        .get("chapters_removed")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    // Mirrors post_routes._get_chapter_stats. Malformed data goes back to
+    // Python, whose handler falls through to reading chapters from the audio.
+    let Ok(data) = serde_json::from_str::<Value>(raw) else {
+        return Err(anyhow!(
+            "stats chapter_data is not JSON; falling back to Python"
+        ));
+    };
+    let labelled = |key: &str, label: &str| -> Result<Vec<Value>> {
+        let items = data
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        items
+            .into_iter()
+            .map(|item| match item {
+                Value::Object(mut chapter) => {
+                    chapter.insert("label".into(), json!(label));
+                    Ok(Value::Object(chapter))
+                }
+                _ => Err(anyhow!(
+                    "stats chapter entry is not an object; falling back to Python"
+                )),
+            })
+            .collect()
+    };
+    let mut kept = labelled("chapters_kept", "content")?;
+    let removed = labelled("chapters_removed", "ad")?;
+    // Chapter-insert posts store only the chapters written to the output file.
     if kept.is_empty() && removed.is_empty() {
-        return Ok(Value::Null);
+        kept = labelled("chapters_for_output", "content")?;
     }
+    let mut chapters: Vec<(f64, Value)> = Vec::with_capacity(kept.len() + removed.len());
+    for chapter in kept.iter().chain(removed.iter()) {
+        let Some(start) = chapter.get("start_time").and_then(Value::as_f64) else {
+            return Err(anyhow!(
+                "stats chapter has no start_time; falling back to Python"
+            ));
+        };
+        chapters.push((start, chapter.clone()));
+    }
+    // Stable, like Python's sorted().
+    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
     Ok(json!({
-        "chapters_kept": kept,
-        "chapters_removed": removed,
-        "chapters_kept_count": kept.len(),
-        "chapters_removed_count": removed.len(),
-        "filter_strings": feed.and_then(|feed| feed.chapter_filter_strings.clone()),
+        "total_chapters": kept.len() + removed.len(),
+        "chapters_kept": kept.len(),
+        "chapters_removed": removed.len(),
+        "filter_strings": data.get("filter_strings").cloned().unwrap_or_else(|| json!([])),
+        "chapters": chapters.into_iter().map(|(_, chapter)| chapter).collect::<Vec<_>>(),
     }))
 }
 

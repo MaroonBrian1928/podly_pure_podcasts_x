@@ -503,10 +503,10 @@ export default function ChapterStatsBody({ episodeGuid, onClose }: ChapterStatsB
                                 }`}>
                                   <td className="px-4 py-3 text-sm text-gray-900">{idx + 1}</td>
                                   <td className="px-4 py-3 text-sm text-gray-900 font-medium">{chapter.title}</td>
-                                  <td className="px-4 py-3 text-sm text-gray-600">
+                                  <td className="px-4 py-3 text-sm text-gray-600 whitespace-nowrap tabular-nums">
                                     {chapter.start_time}s - {chapter.end_time}s
                                   </td>
-                                  <td className="px-4 py-3 text-sm text-gray-600">
+                                  <td className="px-4 py-3 text-sm text-gray-600 text-right tabular-nums">
                                     {Math.round(chapter.end_time - chapter.start_time)}s
                                   </td>
                                   <td className="px-4 py-3">

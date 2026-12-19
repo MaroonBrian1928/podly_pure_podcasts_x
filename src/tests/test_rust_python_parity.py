@@ -653,3 +653,77 @@ def test_split_uses_the_probed_track_when_the_source_has_several(
         for path, _offset in chunks:
             assert path.suffix == ".flac"
             assert audio._probe_audio_codec(path) == "flac"
+
+
+@pytest.mark.parametrize(
+    "chapter_data",
+    [
+        # Chapter-insert posts store only the chapters written to the file.
+        {
+            "chapter_source": "embedded",
+            "chapters_for_output": [
+                {"title": "Intro", "start_time": 10.2, "end_time": 91.1},
+                {"title": "Note", "start_time": 0.0, "end_time": 10.2},
+            ],
+        },
+        {
+            "chapters_kept": [
+                {"title": "Story", "start_time": 60.0, "end_time": 900.0}
+            ],
+            "chapters_removed": [
+                {"title": "Sponsor", "start_time": 0.0, "end_time": 60.0}
+            ],
+            "filter_strings": ["sponsor"],
+        },
+    ],
+)
+def test_rust_stats_chapters_match_python(
+    app,
+    tmp_path: Path,
+    rust_bin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chapter_data: dict,
+) -> None:
+    from app.models import Feed, Post
+    from app.routes.post_routes import _get_chapter_stats
+    from shared import rust_sidecar
+
+    guid = "parity-chapters"
+    _seed_merge_fixture(
+        tmp_path / "parity.sqlite",
+        guid=guid,
+        post_duration=900.0,
+        transcript=[(0.0, 900.0)],
+        ad_idx=[],
+    )
+    conn = sqlite3.connect(tmp_path / "parity.sqlite")
+    conn.execute("UPDATE feed SET ad_detection_strategy = 'chapter_insert'")
+    conn.execute("UPDATE post SET chapter_data = ?", (json.dumps(chapter_data),))
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("PODLY_RUST_TOOLS_BIN", str(rust_bin))
+    monkeypatch.setenv("PODLY_RUST_STATS_ENABLED", "true")
+    log_path = tmp_path / "app.log"
+    log_path.write_text("")
+    rust_stats = rust_sidecar.try_render_post_stats(
+        db_path=tmp_path / "parity.sqlite",
+        post_guid=guid,
+        min_confidence=0.8,
+        min_ad_segment_separation_seconds=60.0,
+        min_ad_segment_length_seconds=10.0,
+        enable_boundary_refinement=False,
+        stats_debug=False,
+        log_path=log_path,
+        in_root=tmp_path / "in",
+        srv_root=tmp_path / "srv",
+    )
+    assert isinstance(rust_stats, dict), "Rust stats render fell back to Python"
+
+    with app.app_context():
+        python_chapters = _get_chapter_stats(
+            Post(chapter_data=json.dumps(chapter_data)),
+            Feed(title="F", rss_url="https://example.com/f.xml"),
+        )
+
+    assert rust_stats["chapters"] == python_chapters
