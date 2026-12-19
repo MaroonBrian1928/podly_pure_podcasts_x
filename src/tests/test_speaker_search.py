@@ -111,15 +111,51 @@ def test_processed_times(ids: dict[str, int]) -> None:
     assert (merged_cut["processed_start"], merged_cut["processed_end"]) == (0.0, 60.0)
 
 
-def test_unknown_cuts_give_no_processed_time(ids: dict[str, int]) -> None:
+def _unverified_b(
+    ids: dict[str, int], monkeypatch: pytest.MonkeyPatch, windows: list
+) -> list[dict]:
+    from app.routes import voices_routes
+
     post = db.session.get(Post, ids["post_b"])
     post.processed_audio_path = "/srv/b.mp3"
     db.session.commit()
-    rows = speaker_search.search_speaker_speech(ids["alice"], [1], "another")
-    assert len(rows) == 1
-    assert rows[0]["processed_start"] is None
-    assert rows[0]["audio_url"] is None
-    assert rows[0]["cut"] is False
+    monkeypatch.setattr(
+        voices_routes, "_removed_windows_for_post", lambda *a, **k: windows
+    )
+    return speaker_search.search_speaker_speech(ids["alice"], [1], "world")
+
+
+def test_unverified_cuts_play_approximately(
+    ids: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = _unverified_b(ids, monkeypatch, [(10.0, 20.0)])
+    (first,) = [r for r in rows if r["post_id"] == ids["post_b"]]
+    assert first["approximate"] is True and first["cut"] is False
+    assert (first["processed_start"], first["processed_end"]) == (0.0, 10.0)
+    assert first["audio_url"] == "/api/posts/b/audio?feed_id=1"
+
+
+def test_line_inside_rebuilt_cut_is_cut(
+    ids: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = _unverified_b(ids, monkeypatch, [(0.0, 35.0)])
+    first = next(
+        r for r in rows if r["post_id"] == ids["post_b"] and r["original_start"] == 0.0
+    )
+    assert first["cut"] is True and first["approximate"] is False
+    assert first["processed_start"] is None and first["audio_url"] is None
+
+
+def test_verified_and_unprocessed_posts_are_not_approximate(
+    ids: dict[str, int],
+) -> None:
+    rows = speaker_search.search_speaker_speech(ids["alice"], ALL, "world")
+    by_key = {(r["post_id"], r["original_start"]): r for r in rows}
+    assert by_key[(ids["post_a"], 0.0)]["approximate"] is False
+    assert by_key[(ids["post_a"], 52.0)]["approximate"] is False
+    no_audio = by_key[(ids["post_b"], 0.0)]
+    assert no_audio["approximate"] is False
+    assert no_audio["processed_start"] is None and no_audio["audio_url"] is None
 
 
 def test_audio_url_quotes_guid() -> None:

@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
 import { useClipPlayer } from '../../hooks/useClipPlayer';
 import type { VoiceClip } from '../../services/api';
 import { speechSearchApi, type SpeechSearchResult } from '../../services/speechSearchApi';
@@ -169,7 +170,12 @@ export default function PersonSpeechSearch({
           {groups.map(group => (
             <div key={group[0].post_id}>
               <p className="break-words text-sm font-medium text-gray-900">
-                {group[0].post_title}
+                <Link
+                  to={`/feeds/${group[0].feed_id}?episode=${encodeURIComponent(group[0].post_guid)}`}
+                  className="hover:underline"
+                >
+                  {group[0].post_title}
+                </Link>
               </p>
               <p className="text-xs text-gray-500">
                 <span className="font-medium text-gray-800">{group[0].feed_title}</span>
@@ -201,7 +207,7 @@ export default function PersonSpeechSearch({
                         </p>
                         <p className="mt-0.5 text-xs tabular-nums text-gray-500">
                           {formatTimestamp(clip ? result.processed_start! : result.original_start)}
-                          {!clip && !result.cut && ' · ad cuts unverified'}
+                          {clip && result.approximate && ' · timing approximate'}
                         </p>
                       </div>
                     </li>

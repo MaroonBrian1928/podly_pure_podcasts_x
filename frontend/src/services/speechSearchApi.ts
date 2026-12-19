@@ -16,6 +16,8 @@ export interface SpeechSearchResult {
   /** Whole line removed with an ad; false when timing is just unavailable. */
   cut: boolean;
   audio_url: string | null;
+  /** Timing comes from rebuilt ad cuts and can be a few seconds off. */
+  approximate: boolean;
 }
 
 export interface SpeechSearchResponse {

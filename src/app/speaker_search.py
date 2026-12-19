@@ -147,6 +147,49 @@ def _search_python(
     return [row[4] for row in ordered[:limit]]
 
 
+def _approximate_unverified(results: list[dict]) -> list[dict]:
+    """Play lines in posts whose stored cuts are unverified, using rebuilt cut points."""
+    from app.routes.voices_routes import _removed_windows_for_post
+    from podcast_processor.voiceprints import map_original_range_to_processed
+
+    pending = [
+        r
+        for r in results
+        if r.get("processed_start") is None
+        and r.get("processed_end") is None
+        and not r.get("cut")
+    ]
+    for r in results:
+        r["approximate"] = False
+    if not pending:
+        return results
+    posts = {
+        int(p.id): p
+        for chunk in _chunks(sorted({int(r["post_id"]) for r in pending}))
+        for p in db.session.query(Post).filter(Post.id.in_(chunk)).all()
+    }
+    windows_by_post: dict[int, list[tuple[float, float]]] = {}
+    for r in pending:
+        post_id = int(r["post_id"])
+        post = posts.get(post_id)
+        if post is None or not post.processed_audio_path:
+            continue
+        if post_id not in windows_by_post:
+            windows_by_post[post_id] = _removed_windows_for_post(post)
+        mapped = map_original_range_to_processed(
+            float(r["original_start"]),
+            float(r["original_end"]),
+            windows_by_post[post_id],
+        )
+        if mapped is None:
+            r["cut"] = True
+            continue
+        r["processed_start"], r["processed_end"] = mapped
+        r["audio_url"] = audio_url(post.guid, int(post.feed_id))
+        r["approximate"] = True
+    return results
+
+
 def search_speaker_speech(
     identity_id: int, feed_ids: Sequence[int], query: str, limit: int = 50
 ) -> list[dict]:
@@ -161,9 +204,9 @@ def search_speaker_speech(
         },
         db_path=_sidecar_db_path(),
     )
-    if isinstance(result, list):
-        return result
-    return _search_python(int(identity_id), list(feed_ids), query, int(limit))
+    if not isinstance(result, list):
+        result = _search_python(int(identity_id), list(feed_ids), query, int(limit))
+    return _approximate_unverified(result)
 
 
 __all__ = ["ascii_lower", "audio_url", "search_speaker_speech"]
