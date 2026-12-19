@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import random
 import sqlite3
 import struct
 from pathlib import Path
@@ -41,9 +42,12 @@ from podcast_processor.voiceprints import (
     CANONICAL_WESPEAKER_SPACE,
     GalleryVector,
     MatchCandidate,
+    UnknownClusterNode,
     VoiceprintMatchConfig,
     canonical_space,
     cosine_similarity,
+    default_unknown_group_centroid_floor,
+    group_unknown_voiceprints,
     match_post_voiceprints,
     match_single_voiceprint,
     pack_embedding,
@@ -653,7 +657,6 @@ def test_rust_matcher_decisions_match_python_on_same_database(tmp_path: Path) ->
                     auto_threshold=0.80,
                     review_threshold=0.60,
                     min_margin=0.10,
-                    same_post_duplicate_threshold=0.85,
                 )
                 assert rust is not None and rust["engine"] == "rust"
                 targets = {
@@ -775,67 +778,51 @@ def test_matching_same_post_duplicate_rule() -> None:
         GalleryVector(1, 10, CANONICAL_WESPEAKER_SPACE, 4, (1.0, 0.0, 0.0, 0.0)),
     ]
 
-    # Case 1: One label scores 0.92, second label scores 0.82 (<0.85) -> second blocked!
-    cands_block = [
-        MatchCandidate(
-            10, 1, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.92)
-        ),
-        MatchCandidate(
-            11, 1, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.82)
-        ),
-    ]
-    decs_block = match_post_voiceprints(cands_block, gallery)
-    assert decs_block[0].identity_id == 10
-    assert decs_block[0].match_status == "auto"
-    assert decs_block[1].identity_id is None
-    assert decs_block[1].match_status == "unknown"
+    def cand(vp_id: int, label: str, score: float) -> MatchCandidate:
+        return MatchCandidate(
+            vp_id, 1, label, CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(score)
+        )
 
-    # Case 2: Both labels score >= 0.85 (0.92 and 0.87) -> both allowed (over-segmentation)!
-    cands_allow = [
-        MatchCandidate(
-            12, 1, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.92)
-        ),
-        MatchCandidate(
-            13, 1, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.87)
-        ),
+    # Two labels above the old 0.85 duplicate threshold: one auto, one review.
+    decs = match_post_voiceprints(
+        [cand(12, "SPEAKER_00", 0.92), cand(13, "SPEAKER_01", 0.87)], gallery
+    )
+    assert [(d.identity_id, d.match_status) for d in decs] == [
+        (10, "auto"),
+        (10, "review"),
     ]
-    decs_allow = match_post_voiceprints(cands_allow, gallery)
-    assert decs_allow[0].identity_id == 10
-    assert decs_allow[0].match_status == "auto"
-    assert decs_allow[1].identity_id == 10
-    assert decs_allow[1].match_status == "auto"
 
-    # Case 3: Existing verified label in same post blocks <0.85, allows >=0.85.
-    cands_vs_verified = [
-        MatchCandidate(
-            14, 1, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.82)
-        ),
-        MatchCandidate(
-            15, 1, "SPEAKER_02", CANONICAL_WESPEAKER_SPACE, 4, _vec_with_cos(0.88)
-        ),
+    # Equal scores: the lower voiceprint id keeps the identity.
+    decs = match_post_voiceprints(
+        [cand(21, "SPEAKER_01", 0.9), cand(20, "SPEAKER_00", 0.9)], gallery
+    )
+    assert [(d.voiceprint_id, d.match_status) for d in decs] == [
+        (21, "review"),
+        (20, "auto"),
     ]
-    decs_verified = match_post_voiceprints(
-        cands_vs_verified,
+
+    # A verified holder in the post leaves every other claim as a suggestion.
+    decs = match_post_voiceprints(
+        [cand(14, "SPEAKER_01", 0.82), cand(15, "SPEAKER_02", 0.97)],
         gallery,
         existing_verified_in_post={10: {"SPEAKER_00"}},
     )
-    assert decs_verified[0].identity_id is None
-    assert decs_verified[0].match_status == "unknown"
-    assert decs_verified[1].identity_id == 10
-    assert decs_verified[1].match_status == "auto"
+    assert [(d.identity_id, d.match_status) for d in decs] == [
+        (10, "review"),
+        (10, "review"),
+    ]
+    assert decs[1].match_score is not None
 
 
 def test_match_config_reads_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VOICEPRINT_AUTO_THRESHOLD", "0.70")
     monkeypatch.setenv("VOICEPRINT_REVIEW_THRESHOLD", "0.50")
     monkeypatch.setenv("VOICEPRINT_MIN_MARGIN", "0.15")
-    monkeypatch.setenv("VOICEPRINT_SAME_POST_DUPLICATE_THRESHOLD", "0.80")
 
     cfg = VoiceprintMatchConfig.from_env()
     assert cfg.auto_threshold == 0.70
     assert cfg.review_threshold == 0.50
     assert cfg.min_margin == 0.15
-    assert cfg.same_post_duplicate_threshold == 0.80
 
 
 # ---------------------------------------------------------------------------
@@ -1335,7 +1322,7 @@ def test_post_stats_includes_speaker_identity_and_status(tmp_path: Path) -> None
             assert "speaker_identity" not in rust_payload["transcript_segments"][1]
 
 
-def test_stored_auto_claim_is_not_overtaken_below_duplicate_threshold() -> None:
+def test_stored_auto_claim_is_not_overtaken_by_a_new_match() -> None:
     gallery = [
         GalleryVector(1, 10, CANONICAL_WESPEAKER_SPACE, 4, (1.0, 0.0, 0.0, 0.0)),
     ]
@@ -1345,10 +1332,10 @@ def test_stored_auto_claim_is_not_overtaken_below_duplicate_threshold() -> None:
     decisions = match_post_voiceprints(
         [candidate], gallery, existing_auto_in_post={10: [("SPEAKER_00", 0.81)]}
     )
-    # The stored SPEAKER_00 match is never demoted by this update, so letting
-    # SPEAKER_01 win would leave two labels on one person below 0.85.
-    assert decisions[0].identity_id is None
-    assert decisions[0].match_status == "unknown"
+    # The stored SPEAKER_00 match is never demoted by this update, so
+    # SPEAKER_01 can only be a suggestion.
+    assert decisions[0].identity_id == 10
+    assert decisions[0].match_status == "review"
 
 
 def test_writer_rejects_stale_backfill_and_rejected_match(tmp_path: Path) -> None:
@@ -1489,6 +1476,298 @@ def test_rust_grouping_matches_python_on_same_database(tmp_path: Path) -> None:
         for g in rust
     ] == expected
     assert len(expected) == 3
+
+
+def _node(
+    vp_id: int, post_id: int, vector: tuple[float, ...], space: str = "s"
+) -> UnknownClusterNode:
+    return UnknownClusterNode(
+        voiceprint_id=vp_id,
+        post_id=post_id,
+        speaker_label=f"SPEAKER_{vp_id}",
+        space=space,
+        dim=len(vector),
+        vector=vector,
+    )
+
+
+def _group_ids(groups: list[Any]) -> list[tuple[int, ...]]:
+    return sorted(g.voiceprint_ids for g in groups)
+
+
+def _two_hosts_with_bridge() -> list[UnknownClusterNode]:
+    """Manny voices around angle 0, Noah around 60 degrees, one bridging pair."""
+    manny = [_unit_2d(math.radians(a)) for a in (0, 2, -2)]
+    noah = [_unit_2d(math.radians(a)) for a in (60, 62, 58)]
+    nodes = [_node(1 + i, 1 + i, v) for i, v in enumerate(manny)]
+    nodes += [_node(11 + i, 1 + i, v) for i, v in enumerate(noah)]
+    # Bridge: one Noah-labelled voice that is close to Manny (cos ~0.9 to 1).
+    nodes.append(_node(20, 4, _unit_2d(math.radians(25))))
+    return nodes
+
+
+def test_grouping_keeps_two_co_occurring_hosts_apart() -> None:
+    nodes = _two_hosts_with_bridge()
+    groups = group_unknown_voiceprints(nodes, 0.80, 0.75)
+    manny_group = next(g for g in groups if 1 in g.voiceprint_ids)
+    noah_group = next(g for g in groups if 11 in g.voiceprint_ids)
+    assert manny_group is not noah_group
+    assert set(manny_group.voiceprint_ids).isdisjoint(noah_group.voiceprint_ids)
+
+
+def test_grouping_never_links_two_labels_of_one_post_transitively() -> None:
+    # A(post1)-B(post2)-C(post1): A and C are both close to B but share a post.
+    nodes = [
+        _node(1, 1, _unit_2d(math.radians(0))),
+        _node(2, 2, _unit_2d(math.radians(10))),
+        _node(3, 1, _unit_2d(math.radians(20))),
+    ]
+    groups = group_unknown_voiceprints(nodes, 0.80, -1.0)
+    for group in groups:
+        assert not {1, 3} <= set(group.voiceprint_ids)
+    assert _group_ids(groups) == [(1, 2), (3,)]
+
+
+def test_grouping_centroid_floor_blocks_bridge_between_groups() -> None:
+    # Two tight pairs from different posts, 70 degrees apart, joined by one
+    # 0.9 pair: single link would merge them, the centroid floor must not.
+    angle = math.radians
+    nodes = [
+        _node(1, 1, _unit_2d(angle(0))),
+        _node(2, 2, _unit_2d(angle(1))),
+        _node(3, 3, _unit_2d(angle(27))),
+        _node(4, 4, _unit_2d(angle(28))),
+        _node(5, 5, _unit_2d(angle(55))),
+    ]
+    assert _group_ids(group_unknown_voiceprints(nodes, 0.80, -1.0)) == [(1, 2, 3, 4, 5)]
+    blocked = group_unknown_voiceprints(nodes, 0.80, 0.95)
+    assert len(blocked) > 1
+
+
+def test_grouping_merges_strongest_pairs_first_and_ignores_input_order() -> None:
+    nodes = [
+        *_two_hosts_with_bridge(),
+        _node(30, 5, (1.0, 0.0)),
+        _node(31, 6, (1.0, 0.0)),
+        _node(32, 7, (1.0, 0.0)),
+    ]
+    expected = [
+        (g.group_number, g.voiceprint_ids, g.post_ids)
+        for g in group_unknown_voiceprints(nodes, 0.80, 0.75)
+    ]
+    for seed in range(5):
+        shuffled = list(nodes)
+        random.Random(seed).shuffle(shuffled)
+        assert [
+            (g.group_number, g.voiceprint_ids, g.post_ids)
+            for g in group_unknown_voiceprints(shuffled, 0.80, 0.75)
+        ] == expected
+    # Equal-cosine ties resolve by ascending ids: 30 joins 31 before 32.
+    tie_nodes = [
+        _node(30, 5, (1.0, 0.0)),
+        _node(31, 6, (1.0, 0.0)),
+        _node(32, 6, (1.0, 0.0)),
+    ]
+    assert _group_ids(group_unknown_voiceprints(tie_nodes, 0.80, 0.75)) == [
+        (30, 31),
+        (32,),
+    ]
+
+
+def test_centroid_floor_env_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR", raising=False)
+    assert default_unknown_group_centroid_floor() == 0.75
+    monkeypatch.setenv("VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR", "0.9")
+    assert default_unknown_group_centroid_floor() == 0.9
+
+
+def _add_voiceprint(
+    post: Post,
+    label: str,
+    vec: tuple[float, ...],
+    identity_id: int | None = None,
+    status: str | None = "unknown",
+    score: float | None = None,
+    space: str = "s",
+) -> None:
+    blob, dim = pack_embedding(vec)
+    db.session.add(
+        SpeakerVoiceprint(
+            post_id=post.id,
+            speaker_label=label,
+            model=space,
+            space=space,
+            dim=dim,
+            embedding=blob,
+            source="server",
+            identity_id=identity_id,
+            match_status=status,
+            match_score=score,
+        )
+    )
+
+
+def test_rust_grouping_guards_match_python_on_same_database(tmp_path: Path) -> None:
+    from app.routes.voices_routes import _load_unknown_inputs, _unknown_cluster_nodes
+    from shared.rust_sidecar import try_group_unknown_voiceprints
+
+    binary = _rust_tools_bin()
+    if binary is None:
+        pytest.skip("podly_tools binary not built; skipping Rust grouping parity check")
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        posts = _seed_feed_and_posts(6)
+        nodes = _two_hosts_with_bridge()
+        for node in nodes:
+            _add_voiceprint(posts[node.post_id - 1], node.speaker_label, node.vector)
+        _add_voiceprint(posts[5], "H", (0.0, 1.0), status="held")
+        db.session.commit()
+        cluster = _unknown_cluster_nodes(_load_unknown_inputs())
+        with patch.dict(
+            "os.environ",
+            {
+                "PODLY_RUST_TOOLS_BIN": str(binary),
+                "PODLY_RUST_VOICEPRINT_GROUP_ENABLED": "true",
+            },
+        ):
+            for floor in (0.75, 0.99, -1.0):
+                expected = [
+                    (g.group_number, g.space, list(g.voiceprint_ids), list(g.post_ids))
+                    for g in group_unknown_voiceprints(cluster, 0.8, floor)
+                ]
+                rust = try_group_unknown_voiceprints(
+                    db_path=tmp_path / "voiceprints_test.db",
+                    threshold=0.8,
+                    centroid_floor=floor,
+                )
+                assert rust is not None
+                assert [
+                    (g["group_number"], g["space"], g["voiceprint_ids"], g["post_ids"])
+                    for g in rust
+                ] == expected
+        assert len(cluster) == len(nodes)
+
+
+def test_matching_leaves_held_rows_alone_and_never_uses_them(tmp_path: Path) -> None:
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        posts = _seed_feed_and_posts(2)
+        alice = SpeakerIdentity(name="Alice")
+        db.session.add(alice)
+        db.session.flush()
+        _add_voiceprint(posts[0], "A", (1.0, 0.0), alice.id, "verified")
+        _add_voiceprint(posts[1], "H", (1.0, 0.0), alice.id, "held", 0.99)
+        db.session.commit()
+        rows = SpeakerVoiceprint.query.order_by(SpeakerVoiceprint.id).all()
+        held = rows[1]
+        for rematch_all in (False, True):
+            targets = {
+                int(r.id)
+                for r in rows
+                if r.match_status != "verified"
+                and (rematch_all or r.match_status != "auto")
+            }
+            decisions, _ = voiceprints_module._run_matching_for_rows(
+                rows, targets, seed_auto=not rematch_all
+            )
+            assert all(d.voiceprint_id != held.id for d in decisions)
+        # A held row is not a gallery example either.
+        _add_voiceprint(posts[1], "B", (1.0, 0.0), None, "unknown")
+        db.session.commit()
+        rows = SpeakerVoiceprint.query.order_by(SpeakerVoiceprint.id).all()
+        decisions, _ = voiceprints_module._run_matching_for_rows(
+            rows, {int(rows[2].id)}, seed_auto=True
+        )
+        assert [(d.identity_id, d.match_status) for d in decisions] == [
+            (alice.id, "auto")
+        ]
+        gallery_ids = {
+            int(r.id) for r in rows if r.match_status in ("verified", "auto")
+        }
+        assert int(held.id) not in gallery_ids
+
+
+def test_rust_matcher_same_post_and_held_rules_match_python(tmp_path: Path) -> None:
+    from shared.rust_sidecar import try_match_voiceprints
+
+    binary = _rust_tools_bin()
+    if binary is None:
+        pytest.skip("podly_tools binary not built; skipping Rust matcher parity check")
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        posts = _seed_feed_and_posts(4)
+        alice = SpeakerIdentity(name="Alice")
+        bob = SpeakerIdentity(name="Bob")
+        db.session.add_all([alice, bob])
+        db.session.flush()
+        _add_voiceprint(posts[0], "G", (1.0, 0.0, 0.0), alice.id, "verified")
+        _add_voiceprint(posts[0], "V", (0.0, 1.0, 0.0), bob.id, "verified")
+        # Two labels above 0.85 for Alice in one post.
+        _add_voiceprint(posts[1], "A", _vec_with_cos(0.92, 3))
+        _add_voiceprint(posts[1], "B", _vec_with_cos(0.97, 3))
+        # Equal scores: tie goes to the lower voiceprint id.
+        _add_voiceprint(posts[2], "A", _vec_with_cos(0.9, 3))
+        _add_voiceprint(posts[2], "B", _vec_with_cos(0.9, 3))
+        # Verified Alice already in this post, plus a stored auto Bob.
+        _add_voiceprint(posts[3], "V", (1.0, 0.0, 0.0), alice.id, "verified")
+        _add_voiceprint(posts[3], "A", _vec_with_cos(0.99, 3))
+        _add_voiceprint(posts[3], "H", (1.0, 0.0, 0.0), alice.id, "held", 0.9)
+        db.session.commit()
+        rows = SpeakerVoiceprint.query.order_by(
+            SpeakerVoiceprint.post_id, SpeakerVoiceprint.id
+        ).all()
+        by_key = {(r.post_id, r.speaker_label): r for r in rows}
+        with patch.dict(
+            "os.environ",
+            {
+                "PODLY_RUST_TOOLS_BIN": str(binary),
+                "PODLY_RUST_VOICEPRINT_MATCH_ENABLED": "true",
+            },
+        ):
+            for rematch_all in (False, True):
+                rust = try_match_voiceprints(
+                    db_path=tmp_path / "voiceprints_test.db",
+                    post_id=None,
+                    rematch_all=rematch_all,
+                    only_unassigned=False,
+                    auto_threshold=0.80,
+                    review_threshold=0.60,
+                    min_margin=0.10,
+                )
+                assert rust is not None and rust["engine"] == "rust"
+                targets = {
+                    int(r.id)
+                    for r in rows
+                    if r.match_status not in ("verified", "held")
+                    and (rematch_all or r.match_status != "auto")
+                }
+                expected, _ = voiceprints_module._run_matching_for_rows(
+                    rows, targets, seed_auto=not rematch_all
+                )
+                assert sorted(
+                    (
+                        d["id"],
+                        d["identity_id"],
+                        d["match_status"],
+                        d["match_score"],
+                    )
+                    for d in rust["decisions"]
+                ) == sorted(
+                    (d.voiceprint_id, d.identity_id, d.match_status, d.match_score)
+                    for d in expected
+                )
+                by_id = {d["id"]: d for d in rust["decisions"]}
+                assert by_key[(posts[3].id, "H")].id not in by_id
+                p2 = [by_id[by_key[(posts[1].id, lbl)].id] for lbl in "AB"]
+                assert [d["match_status"] for d in p2] == ["review", "auto"]
+                p3 = [by_id[by_key[(posts[2].id, lbl)].id] for lbl in "AB"]
+                assert [d["match_status"] for d in p3] == ["auto", "review"]
+                assert by_id[by_key[(posts[3].id, "A")].id]["match_status"] == "review"
 
 
 def test_diarize_with_embeddings_parses_route_and_falls_back_on_404(

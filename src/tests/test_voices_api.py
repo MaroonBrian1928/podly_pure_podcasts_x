@@ -60,9 +60,10 @@ def _vec_angle(deg: float) -> tuple[float, float, float, float]:
 # ---------------------------------------------------------------------------
 
 
-def test_group_unknown_voiceprints_connected_components_and_space_separation() -> None:
-    # A (0 deg) ~ B (35 deg, cos=0.819 >= 0.80) ~ C (70 deg, cos(B,C)=0.819 >= 0.80)
-    # Transitive chain connects A, B, C into one group across 3 posts.
+def test_group_unknown_voiceprints_stops_chains_and_separates_spaces() -> None:
+    # A (0 deg) ~ B (35 deg, cos=0.819 >= 0.80) group together.
+    # C (70 deg) passes the pair threshold against B, but the A+B centroid sits
+    # at 17.5 deg (cos 52.5 deg = 0.61 < 0.75 floor), so the chain stops.
     # D (115 deg, cos(C,D)=cos(45)=0.707 < 0.80) -> separate singleton group.
     # E (0 deg, different space) -> separate singleton group despite identical vector!
     nodes = [
@@ -82,15 +83,15 @@ def test_group_unknown_voiceprints_connected_components_and_space_separation() -
     ]
 
     groups = group_unknown_voiceprints(nodes)
-    assert len(groups) == 3
+    assert len(groups) == 4
 
-    # Largest group (3 episodes) comes first
+    # Largest group (2 episodes) comes first
     assert groups[0].group_number == 10
-    assert groups[0].voiceprint_ids == (10, 11, 12)
-    assert groups[0].post_ids == (1, 2, 3)
+    assert groups[0].voiceprint_ids == (10, 11)
+    assert groups[0].post_ids == (1, 2)
 
     singleton_ids = {g.voiceprint_ids for g in groups[1:]}
-    assert singleton_ids == {(13,), (14,)}
+    assert singleton_ids == {(12,), (13,), (14,)}
 
 
 # ---------------------------------------------------------------------------

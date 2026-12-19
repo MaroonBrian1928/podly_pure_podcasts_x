@@ -8,7 +8,7 @@ import math
 import os
 import struct
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,10 +17,11 @@ CANONICAL_WESPEAKER_SPACE = "wespeaker-resnet34-lm"
 DEFAULT_AUTO_THRESHOLD = 0.80
 DEFAULT_REVIEW_THRESHOLD = 0.60
 DEFAULT_MIN_MARGIN = 0.10
-DEFAULT_SAME_POST_DUPLICATE_THRESHOLD = 0.85
 DEFAULT_UNKNOWN_GROUP_THRESHOLD = 0.80
+DEFAULT_UNKNOWN_GROUP_CENTROID_FLOOR = 0.75
 
-VALID_MATCH_STATUSES = frozenset({"auto", "verified", "review", "unknown"})
+# "held": a human reset the row; it needs a name and is never auto-matched or grouped.
+VALID_MATCH_STATUSES = frozenset({"auto", "verified", "review", "unknown", "held"})
 VALID_SOURCES = frozenset({"server", "backfill"})
 
 
@@ -40,7 +41,6 @@ class VoiceprintMatchConfig:
     auto_threshold: float = DEFAULT_AUTO_THRESHOLD
     review_threshold: float = DEFAULT_REVIEW_THRESHOLD
     min_margin: float = DEFAULT_MIN_MARGIN
-    same_post_duplicate_threshold: float = DEFAULT_SAME_POST_DUPLICATE_THRESHOLD
 
     @classmethod
     def from_env(cls) -> VoiceprintMatchConfig:
@@ -52,10 +52,6 @@ class VoiceprintMatchConfig:
                 "VOICEPRINT_REVIEW_THRESHOLD", DEFAULT_REVIEW_THRESHOLD
             ),
             min_margin=_read_env_float("VOICEPRINT_MIN_MARGIN", DEFAULT_MIN_MARGIN),
-            same_post_duplicate_threshold=_read_env_float(
-                "VOICEPRINT_SAME_POST_DUPLICATE_THRESHOLD",
-                DEFAULT_SAME_POST_DUPLICATE_THRESHOLD,
-            ),
         )
 
 
@@ -126,20 +122,48 @@ def default_unknown_group_threshold() -> float:
     )
 
 
+def default_unknown_group_centroid_floor() -> float:
+    return _read_env_float(
+        "VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR",
+        DEFAULT_UNKNOWN_GROUP_CENTROID_FLOOR,
+    )
+
+
+def _unit_vector(vector: Sequence[float]) -> list[float]:
+    norm = math.sqrt(sum(x * x for x in vector))
+    if norm <= 0.0 or not math.isfinite(norm):
+        return [0.0] * len(vector)
+    return [x / norm for x in vector]
+
+
 def group_unknown_voiceprints(
     nodes: Sequence[UnknownClusterNode],
     threshold: float = DEFAULT_UNKNOWN_GROUP_THRESHOLD,
+    centroid_floor: float | None = None,
 ) -> list[UnknownVoiceGroup]:
-    """Group unknown voiceprints into connected components at cosine >= threshold.
+    """Group unknown voiceprints, strongest pairs first.
 
+    Pairs at cosine >= ``threshold`` are merged in descending cosine order
+    (ties by ascending voiceprint ids), and a merge is refused when the two
+    components share an episode (two labels of one episode are different
+    people) or when their centroids' cosine is below ``centroid_floor``.
     Comparisons only occur within the same ``(space, dim)``.
     """
     if not nodes:
         return []
+    floor = (
+        default_unknown_group_centroid_floor()
+        if centroid_floor is None
+        else centroid_floor
+    )
 
     ordered = sorted(nodes, key=lambda n: n.voiceprint_id)
     count = len(ordered)
     parent = list(range(count))
+    members: dict[int, list[int]] = {idx: [idx] for idx in range(count)}
+    posts: dict[int, set[int]] = {idx: {ordered[idx].post_id} for idx in range(count)}
+    units = [_unit_vector(node.vector) for node in ordered]
+    sums: dict[int, list[float]] = {idx: list(units[idx]) for idx in range(count)}
 
     def find(idx: int) -> int:
         while parent[idx] != idx:
@@ -147,43 +171,50 @@ def group_unknown_voiceprints(
             idx = parent[idx]
         return idx
 
-    def union(a: int, b: int) -> None:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            if ra < rb:
-                parent[rb] = ra
-            else:
-                parent[ra] = rb
-
     by_space_dim: dict[tuple[str, int], list[int]] = defaultdict(list)
     for idx, node in enumerate(ordered):
         by_space_dim[(node.space, node.dim)].append(idx)
 
     for indices in by_space_dim.values():
+        pairs: list[tuple[float, int, int]] = []
         n = len(indices)
         for pos_a in range(n):
             idx_a = indices[pos_a]
             vec_a = ordered[idx_a].vector
             for pos_b in range(pos_a + 1, n):
                 idx_b = indices[pos_b]
-                if cosine_similarity(vec_a, ordered[idx_b].vector) >= threshold:
-                    union(idx_a, idx_b)
-
-    components: dict[int, list[UnknownClusterNode]] = defaultdict(list)
-    for idx, node in enumerate(ordered):
-        components[find(idx)].append(node)
+                score = cosine_similarity(vec_a, ordered[idx_b].vector)
+                if score >= threshold:
+                    pairs.append((score, idx_a, idx_b))
+        # Indices follow ascending voiceprint id, so index order is id order.
+        pairs.sort(key=lambda p: (-p[0], p[1], p[2]))
+        for _, idx_a, idx_b in pairs:
+            ra, rb = find(idx_a), find(idx_b)
+            if ra == rb or posts[ra] & posts[rb]:
+                continue
+            if cosine_similarity(sums[ra], sums[rb]) < floor:
+                continue
+            keep, drop = min(ra, rb), max(ra, rb)
+            parent[drop] = keep
+            members[keep] = sorted(members[keep] + members.pop(drop))
+            posts[keep] |= posts.pop(drop)
+            del sums[drop]
+            total = [0.0] * len(units[keep])
+            for member in members[keep]:
+                for pos, value in enumerate(units[member]):
+                    total[pos] += value
+            sums[keep] = total
 
     groups: list[UnknownVoiceGroup] = []
-    for members in components.values():
-        members_sorted = sorted(members, key=lambda m: m.voiceprint_id)
+    for root, indices in members.items():
+        members_sorted = [ordered[i] for i in indices]
         vp_ids = tuple(m.voiceprint_id for m in members_sorted)
-        post_ids = tuple(sorted({m.post_id for m in members_sorted}))
         groups.append(
             UnknownVoiceGroup(
                 group_number=vp_ids[0],
                 space=members_sorted[0].space,
                 voiceprint_ids=vp_ids,
-                post_ids=post_ids,
+                post_ids=tuple(sorted(posts[root])),
             )
         )
 
@@ -544,34 +575,6 @@ def match_single_voiceprint(
     )
 
 
-def _label_claims(
-    *,
-    verified_labels: Iterable[str],
-    stored_auto: Iterable[tuple[str, float]],
-    candidate_claims: Iterable[tuple[str, float]],
-) -> dict[str, tuple[bool, bool, float]]:
-    """Best claim per speaker label on one identity: (verified, stored, score).
-
-    Stored claims (verified, or an earlier auto match outside this update) are
-    never demoted by the caller, so they outrank new candidates regardless of
-    score.
-    """
-    claims: dict[str, tuple[bool, bool, float]] = {}
-    for label in verified_labels:
-        claims[label] = (True, True, 1.0)
-    for label, score in stored_auto:
-        prev = claims.get(label)
-        if prev is None or (not prev[0] and score > prev[2]):
-            claims[label] = (False, True, score)
-    for label, score in candidate_claims:
-        prev = claims.get(label)
-        if prev is None:
-            claims[label] = (False, False, score)
-        elif not prev[0] and score > prev[2]:
-            claims[label] = (False, prev[1], score)
-    return claims
-
-
 def match_post_voiceprints(
     candidates: Sequence[MatchCandidate],
     gallery: Sequence[GalleryVector],
@@ -583,10 +586,10 @@ def match_post_voiceprints(
 ) -> list[MatchDecision]:
     """Match all candidate voiceprints belonging to one post.
 
-    Enforces the same-post rule: two different speaker labels in the same post
-    cannot be assigned the same identity unless both score at least
-    ``same_post_duplicate_threshold`` (0.85 by default), or one is verified and
-    the other scores at least ``same_post_duplicate_threshold``.
+    Within a post at most one label holds an identity as verified or auto. A
+    verified or already-stored auto label keeps it; among new claims the highest
+    score wins (ties: lower voiceprint id). Every other claim becomes ``review``
+    with the identity kept as the suggestion.
     """
     cfg = config or VoiceprintMatchConfig()
     decisions = [
@@ -602,49 +605,37 @@ def match_post_voiceprints(
     verified_map = existing_verified_in_post or {}
     auto_map = existing_auto_in_post or {}
 
-    # Group candidate indices by assigned identity_id.
-    indices_by_identity: dict[int, list[int]] = defaultdict(list)
+    auto_by_identity: dict[int, list[int]] = defaultdict(list)
     for idx, decision in enumerate(decisions):
-        if decision.identity_id is not None:
-            indices_by_identity[decision.identity_id].append(idx)
+        if decision.match_status == "auto" and decision.identity_id is not None:
+            auto_by_identity[decision.identity_id].append(idx)
 
-    for identity_id, cand_indices in indices_by_identity.items():
-        claims_by_label = _label_claims(
-            verified_labels=verified_map.get(identity_id, ()),
-            stored_auto=auto_map.get(identity_id, ()),
-            candidate_claims=[
-                (candidates[idx].speaker_label, decisions[idx].match_score or 0.0)
-                for idx in cand_indices
-            ],
-        )
-        if len(claims_by_label) <= 1:
-            continue
-
-        # Winning label: verified, then stored, then highest score, then label.
-        winner_label, (winner_verified, _, winner_score) = min(
-            claims_by_label.items(),
-            key=lambda item: (not item[1][0], not item[1][1], -item[1][2], item[0]),
-        )
-        winner_allows_dup = (
-            winner_verified or winner_score >= cfg.same_post_duplicate_threshold
-        )
-
+    for identity_id, cand_indices in auto_by_identity.items():
+        held_labels = set(verified_map.get(identity_id, ())) | {
+            label for label, _ in auto_map.get(identity_id, ())
+        }
+        winner: int | None = None
+        eligible = [
+            idx
+            for idx in cand_indices
+            if not (held_labels - {candidates[idx].speaker_label})
+        ]
+        if eligible:
+            winner = min(
+                eligible,
+                key=lambda i: (
+                    -(decisions[i].match_score or 0.0),
+                    candidates[i].voiceprint_id,
+                ),
+            )
         for idx in cand_indices:
-            label = candidates[idx].speaker_label
-            if label == winner_label:
-                continue
-            cand_score = decisions[idx].match_score
-            if (
-                winner_allows_dup
-                and cand_score is not None
-                and cand_score >= cfg.same_post_duplicate_threshold
-            ):
+            if idx == winner:
                 continue
             decisions[idx] = MatchDecision(
                 voiceprint_id=decisions[idx].voiceprint_id,
-                identity_id=None,
-                match_score=cand_score,
-                match_status="unknown",
+                identity_id=identity_id,
+                match_score=decisions[idx].match_score,
+                match_status="review",
             )
 
     return decisions
@@ -693,6 +684,8 @@ def _run_matching_for_rows(
         status = row.match_status
         identity_id = row.identity_id
 
+        if status == "held":
+            continue
         if row_id in target_ids:
             if status == "verified":
                 continue
@@ -823,7 +816,6 @@ def _try_rust_match(
         auto_threshold=cfg.auto_threshold,
         review_threshold=cfg.review_threshold,
         min_margin=cfg.min_margin,
-        same_post_duplicate_threshold=cfg.same_post_duplicate_threshold,
     )
     if payload is None:
         return None
@@ -878,6 +870,7 @@ def run_matching_for_post(
             if rematch_all
             else row.match_status not in ("verified", "auto")
         )
+        and row.match_status != "held"
     }
     if not target_ids:
         return {"matched": 0, "auto": 0, "review": 0, "unknown": 0, "updated": 0}
@@ -935,14 +928,22 @@ def run_matching_all(
         .all()
     )
     if rematch_all:
-        target_ids = {int(row.id) for row in all_rows if row.match_status != "verified"}
+        target_ids = {
+            int(row.id)
+            for row in all_rows
+            if row.match_status not in ("verified", "held")
+        }
     elif only_unassigned:
-        target_ids = {int(row.id) for row in all_rows if row.identity_id is None}
+        target_ids = {
+            int(row.id)
+            for row in all_rows
+            if row.identity_id is None and row.match_status != "held"
+        }
     else:
         target_ids = {
             int(row.id)
             for row in all_rows
-            if row.match_status not in ("verified", "auto")
+            if row.match_status not in ("verified", "auto", "held")
         }
     if not target_ids:
         return {"matched": 0, "auto": 0, "review": 0, "unknown": 0, "updated": 0}

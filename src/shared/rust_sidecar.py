@@ -180,7 +180,6 @@ def try_match_voiceprints(
     auto_threshold: float,
     review_threshold: float,
     min_margin: float,
-    same_post_duplicate_threshold: float,
 ) -> dict[str, Any] | None:
     """Return Rust-computed decisions; the caller writes them through the writer."""
     if not env_flag_enabled(RUST_VOICEPRINT_MATCH_ENABLED_ENV, RUST_DEFAULT_ENABLED):
@@ -196,8 +195,6 @@ def try_match_voiceprints(
         str(review_threshold),
         "--min-margin",
         str(min_margin),
-        "--same-post-duplicate-threshold",
-        str(same_post_duplicate_threshold),
     ]
     if post_id is not None:
         args.extend(["--post-id", str(post_id)])
@@ -228,7 +225,7 @@ def try_match_voiceprints(
 
 
 def try_group_unknown_voiceprints(
-    *, db_path: Path, threshold: float
+    *, db_path: Path, threshold: float, centroid_floor: float | None = None
 ) -> list[dict[str, Any]] | None:
     """Rust grouping of unknown voiceprints; None means use the Python path.
 
@@ -237,9 +234,24 @@ def try_group_unknown_voiceprints(
     """
     if not env_flag_enabled(RUST_VOICEPRINT_GROUP_ENABLED_ENV, RUST_DEFAULT_ENABLED):
         return None
+    from podcast_processor.voiceprints import default_unknown_group_centroid_floor
+
+    floor = (
+        default_unknown_group_centroid_floor()
+        if centroid_floor is None
+        else centroid_floor
+    )
     try:
         payload = run_podly_tools(
-            ["voices", "group", "--db", str(db_path), "--threshold", str(threshold)]
+            [
+                "voices",
+                "group",
+                "--db",
+                str(db_path),
+                "--threshold",
+                str(threshold),
+                f"--centroid-floor={floor}",
+            ]
         )
         groups = payload.get("groups")
         if payload.get("engine") != "rust" or not isinstance(groups, list):
