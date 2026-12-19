@@ -600,7 +600,7 @@ def test_backfill_only_covers_feeds_with_voiceprints_on(tmp_path, monkeypatch):
             ),
             raising=False,
         )
-        assert backfill.eligible_posts() == [p_allowed.id, p_inherit.id]
+        assert backfill.eligible_posts() == [p_inherit.id, p_allowed.id]
 
 
 def test_backfill_post_rechecks_the_show_after_waiting(tmp_path, monkeypatch):
@@ -655,13 +655,17 @@ def test_eligible_posts_are_newest_release_first(tmp_path, monkeypatch):
     monkeypatch.setattr(
         backfill.runtime_config,
         "whisper",
-        RemoteWhisperConfig(api_key="k", base_url="http://remote.invalid", diarize=True),
+        RemoteWhisperConfig(
+            api_key="k", base_url="http://remote.invalid", diarize=True
+        ),
         raising=False,
     )
     app = _make_app(tmp_path)
     with app.app_context():
         db.create_all()
-        feed = Feed(title="F", rss_url="https://example.com/f.xml", voiceprints_enabled=True)
+        feed = Feed(
+            title="F", rss_url="https://example.com/f.xml", voiceprints_enabled=True
+        )
         db.session.add(feed)
         db.session.flush()
         old = _seed_post(feed, 1, release_date=datetime(2026, 1, 1))
