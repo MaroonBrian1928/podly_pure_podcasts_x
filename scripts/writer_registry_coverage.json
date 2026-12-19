@@ -34,6 +34,7 @@
     "mark_classification_parse_error": {"parity_case": "action_mark_classification_parse_error"},
     "delete_feed_voiceprints": {"parity_case": "voiceprints_delete_feed"},
     "mark_model_call_failed": {"parity_case": "processor_mark_model_call_failed_unicode"},
+    "hold_voiceprints": {"parity_cases": ["voiceprints_hold", "voiceprints_hold_mismatch"]},
     "merge_speaker_identities": {"parity_case": "voiceprints_merge_identities"},
     "name_speaker_voiceprint": {"parity_case": "voiceprints_name_speaker"},
     "prepare_post_for_auto_retry": {"parity_case": "cleanup_prepare_auto_retry_preserves_input"},

@@ -376,7 +376,9 @@ pub fn run_group(args: GroupArgs) -> Result<Value> {
             nodes.push(node);
         }
     }
-    Ok(json!({"groups": group_nodes(&nodes, args.threshold, args.centroid_floor), "engine": "rust"}))
+    Ok(
+        json!({"groups": group_nodes(&nodes, args.threshold, args.centroid_floor), "engine": "rust"}),
+    )
 }
 
 fn group_nodes(

@@ -61,9 +61,10 @@ def _vec_angle(deg: float) -> tuple[float, float, float, float]:
 
 
 def test_group_unknown_voiceprints_stops_chains_and_separates_spaces() -> None:
-    # A (0 deg) ~ B (35 deg, cos=0.819 >= 0.80) group together.
-    # C (70 deg) passes the pair threshold against B, but the A+B centroid sits
-    # at 17.5 deg (cos 52.5 deg = 0.61 < 0.75 floor), so the chain stops.
+    # A (0 deg) ~ B (34 deg, cos=0.829) is the strongest pair, so they group.
+    # C (70 deg) passes the pair threshold against B (cos 36 deg = 0.809), but
+    # the A+B centroid sits at 17 deg (cos 53 deg = 0.60 < 0.75 floor), so the
+    # chain stops.
     # D (115 deg, cos(C,D)=cos(45)=0.707 < 0.80) -> separate singleton group.
     # E (0 deg, different space) -> separate singleton group despite identical vector!
     nodes = [
@@ -71,7 +72,7 @@ def test_group_unknown_voiceprints_stops_chains_and_separates_spaces() -> None:
             10, 1, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(0)
         ),
         UnknownClusterNode(
-            11, 2, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(35)
+            11, 2, "SPEAKER_01", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(34)
         ),
         UnknownClusterNode(
             12, 3, "SPEAKER_00", CANONICAL_WESPEAKER_SPACE, 4, _vec_angle(70)
