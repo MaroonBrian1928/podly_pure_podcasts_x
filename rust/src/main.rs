@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
+mod speaker_history;
 mod voiceprint_match;
 
 #[derive(Parser)]
@@ -35,6 +36,16 @@ enum Commands {
     Transcript(TranscriptCommand),
     Chapters(ChaptersCommand),
     Voices(VoicesCommand),
+    Speakers(SpeakersArgs),
+}
+
+#[derive(Args)]
+struct SpeakersArgs {
+    op: String,
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long = "request-json")]
+    request_json: String,
 }
 
 #[derive(Args)]
@@ -819,6 +830,13 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Speakers(args) => {
+            let request: Value = serde_json::from_str(&args.request_json)
+                .with_context(|| "invalid --request-json")?;
+            let conn = open_readonly_sqlite(&args.db)?;
+            let result = speaker_history::run(&args.op, &conn, &request)?;
+            print_json(&json!({ "result": result }))
+        }
         Commands::Voices(voices) => match voices.command {
             VoicesSubcommand::Match(args) => print_json(&voiceprint_match::run(args)?),
             VoicesSubcommand::Group(args) => print_json(&voiceprint_match::run_group(args)?),

@@ -29,6 +29,7 @@ RUST_COSTS_ENABLED_ENV = "PODLY_RUST_COSTS_ENABLED"
 RUST_REPEAT_AD_ENABLED_ENV = "PODLY_RUST_REPEAT_AD_ENABLED"
 RUST_VOICEPRINT_MATCH_ENABLED_ENV = "PODLY_RUST_VOICEPRINT_MATCH_ENABLED"
 RUST_VOICEPRINT_GROUP_ENABLED_ENV = "PODLY_RUST_VOICEPRINT_GROUP_ENABLED"
+RUST_SPEAKERS_ENABLED_ENV = "PODLY_RUST_SPEAKERS_ENABLED"
 
 # Audio operations (cut/bleep/split) re-encode the full episode and, for
 # profanity bleeping, run one ffmpeg pass per 96-window chunk serially -- an
@@ -138,6 +139,36 @@ def rust_costs_enabled() -> bool:
 
 def rust_repeat_ad_enabled() -> bool:
     return env_flag_enabled(RUST_REPEAT_AD_ENABLED_ENV, RUST_DEFAULT_ENABLED)
+
+
+def rust_speakers_enabled() -> bool:
+    return env_flag_enabled(RUST_SPEAKERS_ENABLED_ENV, RUST_DEFAULT_ENABLED)
+
+
+def try_speakers(op: str, request: dict[str, Any], *, db_path: Path) -> Any | None:
+    """Run a read-only speaker-history query; None means use the Python path."""
+    if not rust_speakers_enabled():
+        return None
+
+    try:
+        payload = run_podly_tools(
+            [
+                "speakers",
+                op,
+                "--db",
+                str(db_path),
+                "--request-json",
+                json.dumps(request),
+            ]
+        )
+    except RustSidecarError:
+        LOGGER.exception("Rust speakers %s failed; falling back to Python behavior", op)
+        return None
+
+    if "result" not in payload:
+        LOGGER.error("Rust speakers %s returned invalid payload: %r", op, payload)
+        return None
+    return payload["result"]
 
 
 def try_match_voiceprints(
