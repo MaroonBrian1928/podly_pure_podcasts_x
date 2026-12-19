@@ -217,14 +217,20 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
     return route.fulfill({ json: { identities, feeds: [], summary } });
   });
   await page.route('**/api/voices/review-queue*', (route) => {
-    queueCalls++;
     const params = new URL(route.request().url()).searchParams;
+    const section = params.get('section');
     const offset = Number(params.get('offset'));
-    const unknown_groups = Array.from({ length: Number(params.get('limit')) }, (_, i) => ({
-      card_id: `unknown-${offset + i + 1}`, group_number: offset + i + 1,
-      voiceprint_ids: [offset + i + 1], appearances: [appearances[i]], episode_count: 1, clips: null,
-    }));
-    return route.fulfill({ json: { summary, identities, unknown_groups, review_cards: [], held_cards: [] } });
+    const counts = { suggestions: 0, low_confidence: 0, held: 0, recurring: 488, guests: 0, short: 0 };
+    const feeds = [{ id: 1, title: 'Mock Feed' }];
+    let cards = [];
+    if (section === 'recurring') {
+      queueCalls++;
+      cards = Array.from({ length: Number(params.get('limit')) }, (_, i) => ({
+        card_id: `unknown-${offset + i + 1}`, kind: 'unknown_group', group_number: offset + i + 1,
+        voiceprint_ids: [offset + i + 1], appearances: [appearances[i]], episode_count: 2, clips: null,
+      }));
+    }
+    return route.fulfill({ json: { section, cards, counts, summary, feeds, identities, threshold: 0.8 } });
   });
   await page.route('**/api/voices/voiceprints/*/clips', (route) => {
     clipCalls++;
@@ -259,6 +265,9 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   check(await page.getByLabel('Same person').count() === 1, 'conflict panel offers a per-episode confirmation');
   await page.getByRole('button', { name: 'Cancel' }).click();
   check(await nameInput.inputValue() === 'Manny', 'cancelling the conflict keeps the typed name');
+  check(await page.getByRole('combobox', { name: 'Show' }).count() === 1, 'queue has a show filter');
+  check(await page.getByRole('button', { name: /^Short one-off voices \(0\)$/ }).getAttribute('aria-expanded') === 'false', 'short voices start collapsed');
+  check(await page.getByRole('heading', { name: 'Recurring voices (488)' }).count() === 1, 'recurring heading carries its count');
   await page.getByRole('button', { name: 'Next', exact: true }).click();
   await page.getByText('Unknown voice #21', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Catalogue (1)' }).click();

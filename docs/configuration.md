@@ -104,6 +104,8 @@ VOICEPRINT_REVIEW_THRESHOLD=0.60
 VOICEPRINT_MIN_MARGIN=0.10
 VOICEPRINT_UNKNOWN_GROUP_THRESHOLD=0.80
 VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR=0.75
+VOICEPRINT_SUGGESTION_MIN_SCORE=0.70
+VOICEPRINT_SUGGESTION_MIN_LEAD=0.10
 ```
 
 Automatic matching assigns a person to at most one speaker label per episode.
@@ -121,8 +123,16 @@ during transcription and are skipped by backfill. Embeddings need
 Admins can also manage speakers in the web UI at **`/voices`** (the **Voices**
 nav tab):
 
-- **Review Queue:** `review` suggestions, **Needs a name** voices, and
-  `unknown` voices grouped by similarity. Each row plays a 6–10s clip from the
+- **Review Queue:** a **Show** filter and three sections: **Suggestions**,
+  **Needs a name** and **Recurring voices** (unknown voices seen in 2 or more
+  episodes). A suggestion needs a match score of at least
+  `VOICEPRINT_SUGGESTION_MIN_SCORE` (default `0.70`) and a lead of at least
+  `VOICEPRINT_SUGGESTION_MIN_LEAD` (default `0.10`): its similarity to the
+  suggested person's average voice minus its similarity to the closest other
+  person's. Three collapsed sections hold everything else:
+  **Low-confidence suggestions**, **Guests, one episode** (5 minutes of talk or
+  more) and **Short one-off voices**. Nothing is deleted. `unknown` voices are
+  grouped by similarity. Each row plays a 6–10s clip from the
   processed audio. Naming a group verifies it and re-runs matching.
   Groups merge on the most similar pairs first, and only when the pair is at
   least `VOICEPRINT_UNKNOWN_GROUP_THRESHOLD` (default `0.80`), the groups

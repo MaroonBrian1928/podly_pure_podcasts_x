@@ -1483,3 +1483,202 @@ def test_catalogue_is_cached_until_a_voiceprint_changes(
         db.session.commit()
         client.get("/api/voices")
         assert calls["n"] == 3
+
+
+# ---------------------------------------------------------------------------
+# Review queue sections
+# ---------------------------------------------------------------------------
+
+_DIM = 10
+
+
+def _axes(**weights: float) -> tuple[float, ...]:
+    vec = [0.0] * _DIM
+    for key, value in weights.items():
+        vec[int(key[1:])] = value
+    return tuple(vec)
+
+
+def _seed_queue_sections(
+    tmp_path: Path,
+) -> tuple[Flask, dict[str, int], dict[str, int]]:
+    from app.routes import voices_routes
+
+    voices_routes._queue_sections_cache.clear()
+    app = _make_voices_app(tmp_path)
+    ids: dict[str, int] = {}
+    feeds: dict[str, int] = {}
+    with app.app_context():
+        db.create_all()
+        for name in ("A", "B"):
+            feed = Feed(title=f"Show {name}", rss_url=f"https://example.com/{name}.xml")
+            db.session.add(feed)
+            db.session.flush()
+            feeds[name] = int(feed.id)
+        manny = SpeakerIdentity(name="Manny")
+        noah = SpeakerIdentity(name="Noah")
+        ghost = SpeakerIdentity(name="Ghost")
+        db.session.add_all([manny, noah, ghost])
+        db.session.flush()
+        counter = 0
+
+        def add(
+            key: str,
+            feed: str,
+            vec: tuple[float, ...],
+            status: str,
+            identity: SpeakerIdentity | None = None,
+            score: float | None = None,
+            seconds: float = 60.0,
+            post_id: int | None = None,
+        ) -> None:
+            nonlocal counter
+            if post_id is None:
+                counter += 1
+                post = Post(
+                    feed_id=feeds[feed],
+                    guid=f"g{counter}",
+                    download_url=f"https://example.com/{counter}.mp3",
+                    title=f"Ep {counter}",
+                    whitelisted=True,
+                )
+                db.session.add(post)
+                db.session.flush()
+                post_id = int(post.id)
+            blob, dim = pack_embedding(vec)
+            row = SpeakerVoiceprint(
+                post_id=post_id,
+                speaker_label="SPEAKER_00",
+                model="m",
+                space=CANONICAL_WESPEAKER_SPACE,
+                dim=dim,
+                embedding=blob,
+                source="server",
+                identity_id=identity.id if identity else None,
+                match_status=status,
+                match_score=score,
+                clean_seconds=seconds,
+            )
+            db.session.add(row)
+            db.session.flush()
+            ids[key] = int(row.id)
+
+        add("manny_v", "A", _axes(a0=1), "verified", manny)
+        add("noah_v", "A", _axes(a1=1), "verified", noah)
+        near_manny = _axes(a0=1, a8=0.05)
+        add("sug", "A", near_manny, "review", manny, 0.75)
+        add("sug_edge", "B", near_manny, "review", manny, 0.70)
+        add("low_score", "A", near_manny, "review", manny, 0.69)
+        add("tie", "A", _axes(a0=1, a1=1), "review", manny, 0.85)
+        add("no_centroid", "B", _axes(a9=1), "review", ghost, 0.72)
+        add("held", "B", _axes(a7=1, a8=0.1), "held")
+        add("rec_1", "A", _axes(a2=1), "unknown")
+        add("rec_2", "B", _axes(a2=1), "unknown")
+        add("guest", "A", _axes(a3=1), "unknown", seconds=300.0)
+        add("short_edge", "A", _axes(a4=1), "unknown", seconds=299.9)
+        add("short", "B", _axes(a5=1), "unknown", seconds=10.0)
+        db.session.commit()
+    return app, ids, feeds
+
+
+def _section(client: Any, name: str, query: str = "") -> dict[str, Any]:
+    res = client.get(f"/api/voices/review-queue?section={name}{query}")
+    assert res.status_code == 200
+    return res.get_json()
+
+
+def _card_ids(body: dict[str, Any]) -> set[int]:
+    return {i for card in body["cards"] for i in card["voiceprint_ids"]}
+
+
+def test_queue_sections_membership_and_counts(tmp_path: Path) -> None:
+    app, ids, _feeds = _seed_queue_sections(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        expected = {
+            "suggestions": {ids["sug"], ids["sug_edge"], ids["no_centroid"]},
+            "low_confidence": {ids["low_score"], ids["tie"]},
+            "held": {ids["held"]},
+            "recurring": {ids["rec_1"], ids["rec_2"]},
+            "guests": {ids["guest"]},
+            "short": {ids["short_edge"], ids["short"]},
+        }
+        for name, vp_ids in expected.items():
+            body = _section(client, name)
+            assert _card_ids(body) == vp_ids, name
+            assert body["section"] == name
+            assert body["counts"] == {
+                "suggestions": 3,
+                "low_confidence": 2,
+                "held": 1,
+                "recurring": 1,
+                "guests": 1,
+                "short": 2,
+            }
+        recurring = _section(client, "recurring")["cards"]
+        assert [c["episode_count"] for c in recurring] == [2]
+        assert recurring[0]["kind"] == "unknown_group"
+        assert _section(client, "suggestions")["cards"][0]["kind"] == "review"
+        assert _section(client, "held")["cards"][0]["kind"] == "held"
+        assert client.get("/api/voices/review-queue?section=nope").status_code == 400
+
+
+def test_queue_sections_score_and_lead_thresholds_are_configurable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, ids, _feeds = _seed_queue_sections(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        monkeypatch.setenv("VOICEPRINT_SUGGESTION_MIN_SCORE", "0.80")
+        body = _section(client, "suggestions")
+        assert _card_ids(body) == set()
+        assert body["counts"]["low_confidence"] == 5
+
+        monkeypatch.setenv("VOICEPRINT_SUGGESTION_MIN_SCORE", "0.70")
+        # Only an identity with no centroid has an unbounded lead.
+        monkeypatch.setenv("VOICEPRINT_SUGGESTION_MIN_LEAD", "1.5")
+        assert _card_ids(_section(client, "suggestions")) == {ids["no_centroid"]}
+        monkeypatch.setenv("VOICEPRINT_SUGGESTION_MIN_LEAD", "0.0")
+        assert ids["tie"] in _card_ids(_section(client, "suggestions"))
+
+
+def test_queue_sections_feed_filter_and_paging(tmp_path: Path) -> None:
+    app, ids, feeds = _seed_queue_sections(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        only_b = f"&feed_id={feeds['B']}"
+        body = _section(client, "suggestions", only_b)
+        assert _card_ids(body) == {ids["sug_edge"], ids["no_centroid"]}
+        assert body["counts"] == {
+            "suggestions": 2,
+            "low_confidence": 0,
+            "held": 1,
+            "recurring": 1,
+            "guests": 0,
+            "short": 1,
+        }
+        # A group belongs to a feed when any of its voiceprints does.
+        assert _card_ids(_section(client, "recurring", only_b)) == {
+            ids["rec_1"],
+            ids["rec_2"],
+        }
+        assert {f["title"] for f in body["feeds"]} == {"Show A", "Show B"}
+
+        first = _section(client, "suggestions", "&limit=2&offset=0")
+        second = _section(client, "suggestions", "&limit=2&offset=2")
+        assert len(first["cards"]) == 2 and len(second["cards"]) == 1
+        assert _card_ids(first).isdisjoint(_card_ids(second))
+        assert first["counts"]["suggestions"] == 3
+        assert first["cards"][0]["clips"] is None
+        assert _section(client, "short", "&limit=1&offset=1")["cards"] != []
+        assert _section(client, "short", "&limit=1&offset=2")["cards"] == []
+
+
+def test_review_queue_without_section_keeps_flat_shape(tmp_path: Path) -> None:
+    app, _ids, _feeds = _seed_queue_sections(tmp_path)
+    with app.app_context():
+        body = app.test_client().get("/api/voices/review-queue").get_json()
+        assert len(body["review_cards"]) == 5
+        assert len(body["held_cards"]) == 1
+        assert len(body["unknown_groups"]) == 4
+        assert "cards" not in body

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
 import threading
 from collections import defaultdict
 from collections.abc import Sequence
@@ -601,6 +603,263 @@ def _held_ids() -> list[int]:
     ]
 
 
+QUEUE_SECTIONS = (
+    "suggestions",
+    "low_confidence",
+    "held",
+    "recurring",
+    "guests",
+    "short",
+)
+DEFAULT_SUGGESTION_MIN_SCORE = 0.70
+DEFAULT_SUGGESTION_MIN_LEAD = 0.10
+_GUEST_MIN_TALK_SECONDS = 300.0
+_QUEUE_SECTIONS_CACHE_SIZE = 4
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return default
+    return value if math.isfinite(value) else default
+
+
+def suggestion_min_score() -> float:
+    return _env_float("VOICEPRINT_SUGGESTION_MIN_SCORE", DEFAULT_SUGGESTION_MIN_SCORE)
+
+
+def suggestion_min_lead() -> float:
+    return _env_float("VOICEPRINT_SUGGESTION_MIN_LEAD", DEFAULT_SUGGESTION_MIN_LEAD)
+
+
+class _QueueSections(NamedTuple):
+    """Review-queue membership: voiceprint ids, or unknown groups for group sections."""
+
+    sections: dict[str, tuple[Any, ...]]
+    feeds_by_voiceprint: dict[int, int]
+    unknown_voiceprint_count: int
+
+
+_queue_sections_cache: dict[tuple[Any, ...], _QueueSections] = {}
+_queue_sections_lock = threading.Lock()
+
+
+def _unit(vec: Sequence[float]) -> list[float] | None:
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm <= 0.0 or not math.isfinite(norm):
+        return None
+    return [x / norm for x in vec]
+
+
+def _identity_centroids(
+    rows: Sequence[Any],
+) -> dict[tuple[str, int], list[tuple[int, list[float]]]]:
+    """Normalised mean of each identity's verified and auto voiceprints, per space."""
+    sums: dict[tuple[str, int, int], list[float]] = {}
+    for row in rows:
+        if row.match_status not in _APPEARANCE_STATUS_RANK or row.identity_id is None:
+            continue
+        vec = _decode_unit(row)
+        if vec is None:
+            continue
+        total = sums.setdefault(
+            (row.space, len(vec), int(row.identity_id)), [0.0] * len(vec)
+        )
+        for i, x in enumerate(vec):
+            total[i] += x
+    by_space: dict[tuple[str, int], list[tuple[int, list[float]]]] = defaultdict(list)
+    for (space, dim, identity_id), total in sums.items():
+        centroid = _unit(total)
+        if centroid is not None:
+            by_space[(space, dim)].append((identity_id, centroid))
+    return by_space
+
+
+def _decode_unit(row: Any) -> list[float] | None:
+    try:
+        return _unit(unpack_embedding(row.embedding, int(row.dim)))
+    except ValueError:
+        return None
+
+
+def _is_suggestion(
+    row: Any,
+    centroids: dict[tuple[str, int], list[tuple[int, list[float]]]],
+    min_score: float,
+    min_lead: float,
+) -> bool:
+    if row.identity_id is None or row.match_score is None:
+        return False
+    if round(float(row.match_score), 6) < min_score:
+        return False
+    vec = _decode_unit(row)
+    if vec is None:
+        return False
+    candidates = centroids.get((row.space, len(vec)), [])
+    own = next((c for i, c in candidates if i == int(row.identity_id)), None)
+    if own is None:
+        return True
+    others = [
+        sum(a * b for a, b in zip(vec, c, strict=True))
+        for i, c in candidates
+        if i != int(row.identity_id)
+    ]
+    if not others:
+        return True
+    lead = sum(a * b for a, b in zip(vec, own, strict=True)) - max(others)
+    return round(lead, 6) >= min_lead
+
+
+def _group_talk_seconds(
+    groups: Sequence[UnknownVoiceGroup],
+) -> dict[int, float]:
+    """Total talk seconds per group number, as the cards show it."""
+    ids = {vp_id for group in groups for vp_id in group.voiceprint_ids}
+    vp = SpeakerVoiceprint
+    meta: dict[int, tuple[int, str, float | None]] = {}
+    for batch in _chunked_ints(ids):
+        for vp_id, post_id, label, clean in db.session.query(
+            vp.id, vp.post_id, vp.speaker_label, vp.clean_seconds
+        ).filter(vp.id.in_(batch)):
+            meta[int(vp_id)] = (int(post_id), label.strip(), clean)
+    talk_map = _talk_seconds_by_post_label({post_id for post_id, _, _ in meta.values()})
+    totals: dict[int, float] = {}
+    for group in groups:
+        total = 0.0
+        for vp_id in group.voiceprint_ids:
+            post_id, label, clean = meta[vp_id]
+            seconds = talk_map.get((post_id, label))
+            if seconds is None and clean is not None:
+                seconds = float(clean)
+            total += seconds or 0.0
+        totals[group.group_number] = total
+    return totals
+
+
+def _compute_queue_sections(threshold: float) -> _QueueSections:
+    vp = SpeakerVoiceprint
+    min_score = suggestion_min_score()
+    min_lead = suggestion_min_lead()
+    rows = (
+        db.session.query(
+            vp.id,
+            vp.identity_id,
+            vp.match_status,
+            vp.match_score,
+            vp.space,
+            vp.dim,
+            vp.embedding,
+            Post.feed_id,
+        )
+        .join(Post, vp.post_id == Post.id)
+        .join(Feed, Post.feed_id == Feed.id)
+        .filter(vp.match_status.in_(("verified", "auto", "review", "held")))
+        .all()
+    )
+    centroids = _identity_centroids(rows)
+    review_order = {vp_id: i for i, vp_id in enumerate(_review_ids())}
+    suggestions: list[int] = []
+    low_confidence: list[int] = []
+    for row in sorted(
+        (r for r in rows if r.match_status == "review"),
+        key=lambda r: review_order.get(int(r.id), len(review_order)),
+    ):
+        target = (
+            suggestions
+            if _is_suggestion(row, centroids, min_score, min_lead)
+            else low_confidence
+        )
+        target.append(int(row.id))
+    held = _held_ids()
+
+    unknown_inputs = _load_unknown_inputs()
+    groups = _group_unknown(unknown_inputs, threshold)
+    talk = _group_talk_seconds(groups)
+    recurring = sorted(
+        (g for g in groups if len(g.post_ids) >= 2),
+        key=lambda g: -len(g.post_ids),
+    )
+    single = [g for g in groups if len(g.post_ids) < 2]
+    guests = sorted(
+        (g for g in single if talk[g.group_number] >= _GUEST_MIN_TALK_SECONDS),
+        key=lambda g: -talk[g.group_number],
+    )
+    short = sorted(
+        (g for g in single if talk[g.group_number] < _GUEST_MIN_TALK_SECONDS),
+        key=lambda g: -talk[g.group_number],
+    )
+
+    feeds_by_vp = {int(r.id): int(r.feed_id) for r in rows}
+    unknown_ids = {i for g in groups for i in g.voiceprint_ids}
+    for batch in _chunked_ints(unknown_ids):
+        for vp_id, feed_id in (
+            db.session.query(vp.id, Post.feed_id)
+            .join(Post, vp.post_id == Post.id)
+            .filter(vp.id.in_(batch))
+        ):
+            feeds_by_vp[int(vp_id)] = int(feed_id)
+    return _QueueSections(
+        sections={
+            "suggestions": tuple(suggestions),
+            "low_confidence": tuple(low_confidence),
+            "held": tuple(held),
+            "recurring": tuple(recurring),
+            "guests": tuple(guests),
+            "short": tuple(short),
+        },
+        feeds_by_voiceprint=feeds_by_vp,
+        unknown_voiceprint_count=len(unknown_inputs),
+    )
+
+
+def _queue_sections(threshold: float) -> _QueueSections:
+    key = (
+        _catalogue_fingerprint(),
+        threshold,
+        default_unknown_group_centroid_floor(),
+        suggestion_min_score(),
+        suggestion_min_lead(),
+    )
+    with _queue_sections_lock:
+        cached = _queue_sections_cache.get(key)
+        if cached is None:
+            cached = _compute_queue_sections(threshold)
+            if len(_queue_sections_cache) >= _QUEUE_SECTIONS_CACHE_SIZE:
+                _queue_sections_cache.pop(next(iter(_queue_sections_cache)))
+            _queue_sections_cache[key] = cached
+    return cached
+
+
+def _section_items(
+    sections: _QueueSections, name: str, feed_id: int | None
+) -> list[Any]:
+    items = sections.sections[name]
+    if feed_id is None:
+        return list(items)
+    feeds = sections.feeds_by_voiceprint
+    if name in ("suggestions", "low_confidence", "held"):
+        return [i for i in items if feeds.get(i) == feed_id]
+    return [g for g in items if any(feeds.get(i) == feed_id for i in g.voiceprint_ids)]
+
+
+def _queue_feeds() -> list[dict[str, Any]]:
+    rows = (
+        db.session.query(Feed.id, Feed.title)
+        .join(Post, Post.feed_id == Feed.id)
+        .join(SpeakerVoiceprint, SpeakerVoiceprint.post_id == Post.id)
+        .group_by(Feed.id, Feed.title)
+        .all()
+    )
+    return sorted(
+        ({"id": int(i), "title": t} for i, t in rows),
+        key=lambda f: (f["title"] or "").lower(),
+    )
+
+
 @voices_bp.route("/api/voices", methods=["GET"])
 def api_list_voices() -> flask.Response:
     """Catalogue view: every identity with its appearances, filterable by identity or feed."""
@@ -772,48 +1031,124 @@ def _voices_catalogue_python(
     }
 
 
-@voices_bp.route("/api/voices/review-queue", methods=["GET"])
-def api_voices_review_queue() -> flask.Response:
-    """With limit, page suggestions, held voices, then unknown groups and defer clips to /clips."""
-    _, auth_error = require_admin("review speaker voices")
-    if auth_error is not None:
-        return auth_error
+class _QueueRequest(NamedTuple):
+    threshold: float
+    limit: int | None
+    offset: int
+    section: str | None
+    feed_id: int | None
 
+
+def _parse_queue_request() -> tuple[_QueueRequest | None, flask.Response | None]:
     threshold, err = _parse_threshold_arg()
     if err is not None:
-        return err
-
+        return None, err
     limit, err = _parse_optional_int_arg("limit")
     if err is not None:
-        return err
+        return None, err
     offset, err = _parse_optional_int_arg("offset")
     if err is not None:
-        return err
+        return None, err
     offset = offset or 0
     if (
         (limit is not None and not 1 <= limit <= 100)
         or offset < 0
         or (offset and limit is None)
     ):
-        return flask.make_response(
+        return None, flask.make_response(
             jsonify({"error": "Use limit 1–100 and a nonnegative offset."}), 400
         )
+    section = request.args.get("section")
+    if section is not None and section not in QUEUE_SECTIONS:
+        return None, flask.make_response(
+            jsonify({"error": "Invalid section parameter."}), 400
+        )
+    feed_id, err = _parse_optional_int_arg("feed_id")
+    if err is not None:
+        return None, err
+    return _QueueRequest(threshold, limit, offset, section, feed_id), None
 
-    review_ids = _review_ids()
-    held_ids = _held_ids()
-    unknown_inputs = _load_unknown_inputs()
-    unknown_groups = _group_unknown(unknown_inputs, threshold)
-    review_count = len(review_ids)
-    held_count = len(held_ids)
-    group_count = len(unknown_groups)
+
+class _QueueSelection(NamedTuple):
+    review_ids: list[int]
+    held_ids: list[int]
+    unknown_groups: list[UnknownVoiceGroup]
+    review_count: int
+    held_count: int
+    group_count: int
+    unknown_voiceprint_count: int
+    counts: dict[str, int]
+
+
+def _select_queue(req: _QueueRequest) -> _QueueSelection:
+    """The review queue entries to render: one section, or today's flat paging."""
+    limit, offset = req.limit, req.offset
+    if req.section is None:
+        review_ids = _review_ids()
+        held_ids = _held_ids()
+        unknown_inputs = _load_unknown_inputs()
+        unknown_groups = _group_unknown(unknown_inputs, req.threshold)
+        review_count = len(review_ids)
+        held_count = len(held_ids)
+        group_count = len(unknown_groups)
+        if limit is not None:
+            end = offset + limit
+            review_ids = review_ids[offset:end]
+            held_ids = held_ids[
+                max(0, offset - review_count) : max(0, end - review_count)
+            ]
+            before_groups = review_count + held_count
+            unknown_groups = unknown_groups[
+                max(0, offset - before_groups) : max(0, end - before_groups)
+            ]
+        return _QueueSelection(
+            review_ids,
+            held_ids,
+            unknown_groups,
+            review_count,
+            held_count,
+            group_count,
+            len(unknown_inputs),
+            {},
+        )
+
+    queue = _queue_sections(req.threshold)
+    counts = {
+        name: len(_section_items(queue, name, req.feed_id)) for name in QUEUE_SECTIONS
+    }
+    items = _section_items(queue, req.section, req.feed_id)
     if limit is not None:
-        end = offset + limit
-        review_ids = review_ids[offset:end]
-        held_ids = held_ids[max(0, offset - review_count) : max(0, end - review_count)]
-        before_groups = review_count + held_count
-        unknown_groups = unknown_groups[
-            max(0, offset - before_groups) : max(0, end - before_groups)
-        ]
+        items = items[offset : offset + limit]
+    sizes = {name: len(queue.sections[name]) for name in QUEUE_SECTIONS}
+    return _QueueSelection(
+        items if req.section in ("suggestions", "low_confidence") else [],
+        items if req.section == "held" else [],
+        items if req.section in ("recurring", "guests", "short") else [],
+        sizes["suggestions"] + sizes["low_confidence"],
+        sizes["held"],
+        sizes["recurring"] + sizes["guests"] + sizes["short"],
+        queue.unknown_voiceprint_count,
+        counts,
+    )
+
+
+@voices_bp.route("/api/voices/review-queue", methods=["GET"])
+def api_voices_review_queue() -> flask.Response:
+    """With limit, page suggestions, held voices, then unknown groups and defer clips to /clips.
+
+    With section, page only that section and report every section's count.
+    """
+    _, auth_error = require_admin("review speaker voices")
+    if auth_error is not None:
+        return auth_error
+
+    req, err = _parse_queue_request()
+    if err is not None or req is None:
+        return cast(flask.Response, err)
+    limit, section, threshold = req.limit, req.section, req.threshold
+    selection = _select_queue(req)
+    review_ids, held_ids = selection.review_ids, selection.held_ids
+    unknown_groups = selection.unknown_groups
 
     ids = set(review_ids) | set(held_ids)
     for group in unknown_groups:
@@ -923,15 +1258,29 @@ def api_voices_review_queue() -> flask.Response:
         .all()
     ]
 
+    summary = {
+        "identity_count": len(identities),
+        "review_count": selection.review_count,
+        "held_count": selection.held_count,
+        "unknown_group_count": selection.group_count,
+        "unknown_voiceprint_count": selection.unknown_voiceprint_count,
+    }
+    if section is not None:
+        return flask.jsonify(
+            {
+                "section": section,
+                "cards": review_cards or held_cards or unknown_cards,
+                "counts": selection.counts,
+                "summary": summary,
+                "feeds": _queue_feeds(),
+                "identities": identities,
+                "threshold": threshold,
+            }
+        )
+
     return flask.jsonify(
         {
-            "summary": {
-                "identity_count": len(identities),
-                "review_count": review_count,
-                "held_count": held_count,
-                "unknown_group_count": group_count,
-                "unknown_voiceprint_count": len(unknown_inputs),
-            },
+            "summary": summary,
             "review_cards": review_cards,
             "held_cards": held_cards,
             "unknown_groups": unknown_cards,

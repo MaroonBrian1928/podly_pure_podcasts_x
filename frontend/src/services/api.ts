@@ -1121,6 +1121,24 @@ export interface VoicesReviewQueueResponse {
   threshold: number;
 }
 
+export type VoiceQueueSection =
+  | 'suggestions'
+  | 'low_confidence'
+  | 'held'
+  | 'recurring'
+  | 'guests'
+  | 'short';
+
+export interface VoicesQueueSectionResponse {
+  section: VoiceQueueSection;
+  cards: Array<VoiceReviewCard | VoiceHeldCard | VoiceUnknownGroupCard>;
+  counts: Record<VoiceQueueSection, number>;
+  summary: VoicesCatalogueResponse['summary'];
+  feeds: Array<{ id: number; title: string }>;
+  identities: Array<{ id: number; name: string }>;
+  threshold: number;
+}
+
 export const voicesApi = {
   getBackfillStatus: async (): Promise<{
     running: boolean;
@@ -1149,6 +1167,15 @@ export const voicesApi = {
     offset?: number;
     threshold?: number;
   }): Promise<VoicesReviewQueueResponse> => {
+    const response = await api.get('/api/voices/review-queue', { params });
+    return response.data;
+  },
+  getReviewQueueSection: async (params: {
+    section: VoiceQueueSection;
+    limit?: number;
+    offset?: number;
+    feed_id?: number;
+  }): Promise<VoicesQueueSectionResponse> => {
     const response = await api.get('/api/voices/review-queue', { params });
     return response.data;
   },

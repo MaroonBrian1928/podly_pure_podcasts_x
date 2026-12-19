@@ -13,8 +13,10 @@ import {
   type VoiceClip,
   type VoiceHeldCard,
   type VoiceIdentityEntry,
+  type VoiceQueueSection,
   type VoiceReviewCard,
   type VoiceUnknownGroupCard,
+  type VoicesQueueSectionResponse,
 } from '../services/api';
 
 type ActionOutcome =
@@ -851,16 +853,156 @@ function IdentityCatalogueCard({
 
 const PAGE_SIZE = 20;
 
+type QueueCard = VoicesQueueSectionResponse['cards'][number];
+
+function QueueSection({
+  section,
+  title,
+  count,
+  feedId,
+  collapsible,
+  identities,
+  player,
+  busy,
+  onAssign,
+  onReject,
+}: {
+  section: VoiceQueueSection;
+  title: string;
+  count: number;
+  feedId: number | null;
+  collapsible: boolean;
+  identities: Array<{ id: number; name: string }>;
+  player: ClipPlayerState;
+  busy: boolean;
+  onAssign: AssignHandler;
+  onReject: (ids: number[]) => void;
+}) {
+  const [open, setOpen] = useState(!collapsible);
+  const [offset, setOffset] = useState(0);
+  const top = useRef<HTMLElement>(null);
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['voices', 'review-queue', section, feedId, offset],
+    queryFn: () =>
+      voicesApi.getReviewQueueSection({
+        section,
+        limit: PAGE_SIZE,
+        offset,
+        ...(feedId !== null ? { feed_id: feedId } : {}),
+      }),
+    enabled: open,
+  });
+
+  if (!collapsible && count === 0) return null;
+
+  function changePage(next: number) {
+    player.stopClip();
+    top.current?.scrollIntoView({ block: 'start' });
+    setOffset(next);
+  }
+
+  function renderCard(card: QueueCard) {
+    switch (card.kind) {
+      case 'review':
+        return (
+          <ReviewVoiceCard
+            key={card.card_id}
+            card={card}
+            identities={identities}
+            player={player}
+            busy={busy}
+            onAssign={onAssign}
+            onReject={onReject}
+          />
+        );
+      case 'held':
+        return (
+          <HeldVoiceCard
+            key={card.card_id}
+            card={card}
+            identities={identities}
+            player={player}
+            busy={busy}
+            onAssign={onAssign}
+          />
+        );
+      default:
+        return (
+          <UnknownGroupCard
+            // Membership in the key: a group that gains voices during
+            // review becomes a fresh card instead of keeping the typed name.
+            key={card.voiceprint_ids.join('-')}
+            card={card}
+            identities={identities}
+            player={player}
+            busy={busy}
+            onAssign={onAssign}
+          />
+        );
+    }
+  }
+
+  const headingClass = 'text-sm font-semibold uppercase tracking-wide text-gray-600';
+  return (
+    <section ref={top} className="space-y-3" aria-label={title}>
+      {collapsible ? (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className={`${headingClass} flex w-full items-center gap-2 text-left hover:text-gray-900`}
+        >
+          <span aria-hidden="true">{open ? '▾' : '▸'}</span>
+          {title} ({count})
+        </button>
+      ) : (
+        <h2 className={headingClass}>
+          {title} ({count})
+        </h2>
+      )}
+      {open && isLoading && <div className="text-sm text-gray-500">Loading…</div>}
+      {open && error && (
+        <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+          Failed to load {title.toLowerCase()}.
+        </div>
+      )}
+      {open && data && data.cards.length === 0 && offset === 0 && (
+        <div className="text-sm text-gray-500">None.</div>
+      )}
+      {open && data && data.cards.length > 0 && (
+        <div className="space-y-3">{data.cards.map(renderCard)}</div>
+      )}
+      {open && (offset > 0 || count > PAGE_SIZE) && (
+        <nav aria-label={`${title} pages`} className="flex items-center justify-between text-sm">
+          <button
+            type="button"
+            className="text-blue-600 disabled:text-gray-400"
+            disabled={!offset}
+            onClick={() => changePage(Math.max(0, offset - PAGE_SIZE))}
+          >
+            Previous
+          </button>
+          {offset >= count
+            ? 'No more voices on this page'
+            : `${offset + 1}–${Math.min(offset + PAGE_SIZE, count)} of ${count}`}
+          <button
+            type="button"
+            className="text-blue-600 disabled:text-gray-400"
+            disabled={offset + PAGE_SIZE >= count}
+            onClick={() => changePage(offset + PAGE_SIZE)}
+          >
+            Next
+          </button>
+        </nav>
+      )}
+    </section>
+  );
+}
+
 export default function VoicesPage() {
   const queryClient = useQueryClient();
   const player = useClipPlayer();
-  const [offset, setOffset] = useState(0);
-  const queueTop = useRef<HTMLDivElement>(null);
-  function changePage(nextOffset: number) {
-    player.stopClip();
-    queueTop.current?.scrollIntoView({ block: 'start' });
-    setOffset(nextOffset);
-  }
+  const [queueFeedId, setQueueFeedId] = useState<number | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('review');
   const [catalogueView, setCatalogueView] = useState<CatalogueView>('identity');
@@ -882,8 +1024,13 @@ export default function VoicesPage() {
     isLoading: queueLoading,
     error: queueError,
   } = useQuery({
-    queryKey: ['voices', 'review-queue', offset],
-    queryFn: () => voicesApi.getReviewQueue({ limit: PAGE_SIZE, offset }),
+    queryKey: ['voices', 'review-queue', 'meta', queueFeedId],
+    queryFn: () =>
+      voicesApi.getReviewQueueSection({
+        section: 'suggestions',
+        limit: 1,
+        ...(queueFeedId !== null ? { feed_id: queueFeedId } : {}),
+      }),
     enabled: activeTab === 'review',
   });
 
@@ -1100,11 +1247,15 @@ export default function VoicesPage() {
   const summary = activeTab === 'catalogue'
     ? catalogue?.summary ?? reviewQueue?.summary
     : reviewQueue?.summary ?? catalogue?.summary;
-  const queueCount = (summary?.review_count ?? 0) +
-    (summary?.held_count ?? 0) +
-    (summary?.unknown_group_count ?? 0);
-
-  const identities = reviewQueue?.identities ?? catalogue?.identities ?? [];
+  const queueCounts = reviewQueue?.counts;
+  const defaultViewCount = queueCounts
+    ? queueCounts.suggestions + queueCounts.held + queueCounts.recurring
+    : 0;
+  const queueCount = queueCounts
+    ? defaultViewCount
+    : (summary?.review_count ?? 0) +
+      (summary?.held_count ?? 0) +
+      (summary?.unknown_group_count ?? 0);
 
   return (
     <div className="mx-auto max-w-6xl space-y-4">
@@ -1200,7 +1351,25 @@ export default function VoicesPage() {
       </div>
 
       {activeTab === 'review' && (
-        <div ref={queueTop} className="space-y-6">
+        <div className="space-y-6">
+          <label className="flex items-center gap-2 text-sm text-gray-700">
+            Show
+            <select
+              value={queueFeedId ?? ''}
+              onChange={(e) => {
+                player.stopClip();
+                setQueueFeedId(e.target.value ? Number(e.target.value) : null);
+              }}
+              className="rounded-md border border-gray-300 bg-surface px-2 py-1 text-sm"
+            >
+              <option value="">All shows</option>
+              {(reviewQueue?.feeds ?? []).map((feed) => (
+                <option key={feed.id} value={feed.id}>
+                  {feed.title}
+                </option>
+              ))}
+            </select>
+          </label>
           {queueLoading && (
             <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-500">
               Loading review queue…
@@ -1211,103 +1380,38 @@ export default function VoicesPage() {
               Failed to load voice review queue.
             </div>
           )}
-
-          {reviewQueue &&
-            offset === 0 &&
-            reviewQueue.review_cards.length === 0 &&
-            (reviewQueue.held_cards ?? []).length === 0 &&
-            reviewQueue.unknown_groups.length === 0 && (
-              <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-600">
-                No voiceprints need review right now.
-              </div>
-            )}
-
-          {reviewQueue && reviewQueue.review_cards.length > 0 && (
-            <section className="space-y-3">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-600">
-                Review suggestions ({reviewQueue.summary.review_count})
-              </h2>
-              <div className="space-y-3">
-                {reviewQueue.review_cards.map((card) => (
-                  <ReviewVoiceCard
-                    key={card.card_id}
-                    card={card}
-                    identities={identities}
-                    player={player}
-                    busy={anyBusy}
-                    onAssign={assign}
-                    onReject={(ids) =>
-                      rejectMutation.mutate({ voiceprint_ids: ids })
-                    }
-                  />
-                ))}
-              </div>
-            </section>
-          )}
-
-          {reviewQueue && (reviewQueue.held_cards ?? []).length > 0 && (
-            <section className="space-y-3">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-600">
-                Needs a name ({reviewQueue.summary.held_count})
-              </h2>
-              <div className="space-y-3">
-                {(reviewQueue.held_cards ?? []).map((card) => (
-                  <HeldVoiceCard
-                    key={card.card_id}
-                    card={card}
-                    identities={identities}
-                    player={player}
-                    busy={anyBusy}
-                    onAssign={assign}
-                  />
-                ))}
-              </div>
-            </section>
-          )}
-
-          {reviewQueue && reviewQueue.unknown_groups.length > 0 && (
-            <section className="space-y-3">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-gray-600">
-                Unknown voices ({reviewQueue.summary.unknown_group_count})
-              </h2>
-              <div className="space-y-3">
-                {reviewQueue.unknown_groups.map((card) => (
-                  <UnknownGroupCard
-                    // Membership in the key: a group that gains voices during
-                    // review becomes a fresh card instead of keeping the typed name.
-                    key={card.voiceprint_ids.join('-')}
-                    card={card}
-                    identities={identities}
-                    player={player}
-                    busy={anyBusy}
-                    onAssign={assign}
-                  />
-                ))}
-              </div>
-            </section>
-          )}
-          {(offset > 0 || queueCount > PAGE_SIZE) && (
-            <nav aria-label="Review queue pages" className="flex items-center justify-between text-sm">
-              <button
-                type="button"
-                className="text-blue-600 disabled:text-gray-400"
-                disabled={!offset}
-                onClick={() => changePage(Math.max(0, offset - PAGE_SIZE))}
-              >
-                Previous
-              </button>
-              {reviewQueue && (offset >= queueCount
-                ? 'No more voices on this page'
-                : `${offset + 1}–${Math.min(offset + PAGE_SIZE, queueCount)} of ${queueCount}`)}
-              <button
-                type="button"
-                className="text-blue-600 disabled:text-gray-400"
-                disabled={!reviewQueue || offset + PAGE_SIZE >= queueCount}
-                onClick={() => changePage(offset + PAGE_SIZE)}
-              >
-                Next
-              </button>
-            </nav>
+          {reviewQueue && queueCounts && (
+            <>
+              {defaultViewCount === 0 && (
+                <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-600">
+                  Nothing to review.
+                </div>
+              )}
+              {(
+                [
+                  ['suggestions', 'Suggestions', false],
+                  ['held', 'Needs a name', false],
+                  ['recurring', 'Recurring voices', false],
+                  ['low_confidence', 'Low-confidence suggestions', true],
+                  ['guests', 'Guests, one episode', true],
+                  ['short', 'Short one-off voices', true],
+                ] as const
+              ).map(([section, title, collapsible]) => (
+                <QueueSection
+                  key={`${section}-${queueFeedId ?? 'all'}`}
+                  section={section}
+                  title={title}
+                  count={queueCounts[section]}
+                  feedId={queueFeedId}
+                  collapsible={collapsible}
+                  identities={reviewQueue.identities}
+                  player={player}
+                  busy={anyBusy}
+                  onAssign={assign}
+                  onReject={(ids) => rejectMutation.mutate({ voiceprint_ids: ids })}
+                />
+              ))}
+            </>
           )}
         </div>
       )}
