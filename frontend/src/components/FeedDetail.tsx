@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { toast } from 'react-hot-toast';
+import { useSearchParams } from 'react-router-dom';
 import type { Feed, Episode, PagedResult, ConfigResponse } from '../types';
 import { feedsApi, configApi } from '../services/api';
 import EpisodeRow, { EpisodeRowSkeleton, type EpisodeDescriptionView } from './EpisodeRow';
@@ -12,6 +13,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { copyToClipboard } from '../utils/clipboard';
 import { emitDiagnosticError } from '../utils/diagnostics';
 import { getHttpErrorInfo } from '../utils/httpError';
+import { episodeDomId } from '../utils/episodeLink';
 import { useDelayedFlag } from '../hooks/useDelayedFlag';
 import { gsap, prefersFullMotion, SETTLE_EASE, useGSAP } from '../utils/gsap';
 import { EASE } from '../utils/nativeMotion';
@@ -99,6 +101,10 @@ export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = fa
   const [isEstimating, setIsEstimating] = useState(false);
   const [estimateError, setEstimateError] = useState<string | null>(null);
   const [page, setPage] = useState(1);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const deepLinkGuid = searchParams.get('episode');
+  // The episode a deep link asked for, until its page has been found and shown.
+  const [seekGuid, setSeekGuid] = useState<string | null>(null);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [isFeedTransitionActive, setIsFeedTransitionActive] = useState(false);
   // The old feed fades out at once, but the skeleton only appears for a slow
@@ -126,6 +132,7 @@ export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = fa
     data: episodesPage,
     isLoading,
     isFetching,
+    isPlaceholderData,
     error,
   } = useQuery<PagedResult<Episode>, Error, PagedResult<Episode>, [string, number, number, boolean]>({
     queryKey: ['episodes', currentFeed.id, page, whitelistedOnly],
@@ -358,6 +365,20 @@ export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = fa
     scrollContainerRef.current?.scrollTo({ top: 0 });
   }, [currentFeed.id]);
 
+  useEffect(() => {
+    if (!deepLinkGuid) return;
+    setSeekGuid(deepLinkGuid);
+    setPage(1);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('episode');
+        return next;
+      },
+      { replace: true }
+    );
+  }, [deepLinkGuid, setSearchParams]);
+
   // Show/hide sticky header
   useEffect(() => {
     const scrollContainer = scrollContainerRef.current;
@@ -493,6 +514,50 @@ export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = fa
       setPage(totalPages);
     }
   }, [page, totalPages]);
+
+  // Step through pages until the linked episode is on screen.
+  const seekFoundHere = seekGuid !== null && episodes.some((ep) => ep.guid === seekGuid);
+  useEffect(() => {
+    if (seekGuid === null || !episodesPage || isPlaceholderData || isFetching) return;
+    if (seekFoundHere) return;
+    if (page < totalPages) {
+      setPage(page + 1);
+    } else {
+      setSeekGuid(null);
+      toast.error('Episode not found in this feed');
+    }
+  }, [seekGuid, seekFoundHere, episodesPage, isPlaceholderData, isFetching, page, totalPages]);
+
+  // Scroll to the linked row once the rows have finished rising in, then ring it.
+  const seekRowsReady = seekFoundHere && !isPlaceholderData && !isLoading && !holdContent && !isFeedTransitionActive;
+  useEffect(() => {
+    if (seekGuid === null || !seekRowsReady) return;
+    const reveal = () => {
+      const row = document.getElementById(episodeDomId(seekGuid));
+      if (!row) return;
+      // Rows below the fold only estimate their height until rendered, so
+      // settle on a second pass once the first jump has laid them out.
+      row.scrollIntoView({ block: 'center' });
+      requestAnimationFrame(() => row.scrollIntoView({ block: 'center' }));
+      row.animate(
+        [
+          { boxShadow: 'inset 0 0 0 3px rgb(59 130 246)' },
+          { boxShadow: 'inset 0 0 0 3px rgb(59 130 246 / 0)' },
+        ],
+        {
+          duration: 1500,
+          easing: prefersFullMotion() ? 'ease-out' : 'steps(1, end)',
+          delay: 150,
+          fill: 'backwards',
+        }
+      );
+    };
+    const timer = window.setTimeout(() => {
+      reveal();
+      setSeekGuid(null);
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [seekGuid, seekRowsReady]);
 
   const handleBulkWhitelistToggle = () => {
     if (requireAuth && !isAdmin) {

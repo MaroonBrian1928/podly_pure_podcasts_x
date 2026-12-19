@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
+import { episodeLink } from '../utils/episodeLink';
 import MinSecondsFilter from '../components/people/MinSecondsFilter';
 import MonthBars from '../components/people/MonthBars';
 import PersonSpeechSearch from '../components/people/PersonSpeechSearch';
@@ -140,7 +141,7 @@ export default function PersonPage() {
                 {(allEpisodes ? data.appearances : data.appearances.slice(0, EPISODES_SHOWN)).map((a) => (
                   <li key={a.post_id}>
                     <Link
-                      to={`/feeds/${a.feed_id}`}
+                      to={episodeLink(a.feed_id, a.post_guid)}
                       className="block min-h-11 rounded-lg border border-gray-200 bg-surface px-4 py-3 hover:bg-gray-50"
                     >
                       <div className="font-medium text-gray-900 break-words">{a.post_title}</div>

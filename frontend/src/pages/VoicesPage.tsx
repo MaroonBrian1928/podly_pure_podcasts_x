@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
+import { Link } from 'react-router-dom';
+import { episodeLink } from '../utils/episodeLink';
 import NameAssignForm from '../components/NameAssignForm';
 import { useClipPlayer, type ClipPlayerState } from '../hooks/useClipPlayer';
 import {
@@ -91,6 +93,8 @@ function MatchChip({ status, score }: { status: string | null; score: number | n
 
 interface AppearanceRow {
   voiceprint_id: number;
+  post_guid: string;
+  feed_id: number;
   feed_title: string;
   post_title: string;
   release_date: string | null;
@@ -190,7 +194,12 @@ function AppearanceItem({
         </button>
         <div className="min-w-0 flex-1">
           <p className="line-clamp-2 break-words text-sm font-medium text-gray-900">
-            {row.post_title}
+            <Link
+              to={episodeLink(row.feed_id, row.post_guid)}
+              className="hover:text-blue-600 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+            >
+              {row.post_title}
+            </Link>
           </p>
           <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500">
             {[
@@ -343,7 +352,18 @@ function SamePostConflictPanel({
       {conflicts.map((conflict) => (
         <div key={conflict.post_id} className="rounded-md border border-amber-200 bg-surface">
           <div className="px-3 pt-2">
-            <p className="break-words text-sm font-medium text-gray-900">{conflict.post_title}</p>
+            <p className="break-words text-sm font-medium text-gray-900">
+              {conflict.voiceprints.length > 0 ? (
+                <Link
+                  to={episodeLink(conflict.voiceprints[0].feed_id, conflict.voiceprints[0].post_guid)}
+                  className="hover:text-blue-600 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+                >
+                  {conflict.post_title}
+                </Link>
+              ) : (
+                conflict.post_title
+              )}
+            </p>
             <p className="text-xs text-gray-500">
               {conflict.feed_title} · {formatDate(conflict.release_date)}
             </p>

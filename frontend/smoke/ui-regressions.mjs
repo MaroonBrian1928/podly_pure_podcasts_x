@@ -364,6 +364,59 @@ await scenario('feed panel (phone)', { width: 390, height: 700 }, async (page) =
   await expectWheelScrolls(page, page.locator('.overscroll-contain'), page.getByText('Episode 5', { exact: true }), 'feed pane (phone)');
 });
 
+await scenario('episode deep link (desktop)', { width: 1280, height: 700 }, async (page) => {
+  const total = 60;
+  const all = Array.from({ length: total }, (_, i) => ({ ...episodes[0], id: i + 1, guid: `deep-${i + 1}`, title: `Deep episode ${i + 1}` }));
+  await page.route('**/api/feeds/*/posts*', (r) => {
+    const url = new URL(r.request().url());
+    const pg = Number(url.searchParams.get('page') || 1);
+    r.fulfill({
+      json: {
+        items: all.slice((pg - 1) * 25, pg * 25),
+        total,
+        page: pg,
+        page_size: 25,
+        total_pages: 3,
+        whitelisted_total: total,
+      },
+    });
+  });
+  await page.goto(`${base}/`);
+  await page.getByText('Mock Feed 12', { exact: true }).first().waitFor({ timeout: 15000 });
+  // The dev server proxies direct loads of /feeds/*, so enter the route client-side.
+  await page.evaluate((p) => {
+    window.history.pushState({}, '', p);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }, '/feeds/1?episode=deep-60');
+  const row = page.locator('#episode-deep-60');
+  await row.waitFor({ timeout: 15000 });
+  const ringed = await page
+    .waitForFunction(
+      (id) => document.getElementById(id)?.getAnimations().some((a) => a.effect?.getKeyframes().some((k) => k.boxShadow)),
+      'episode-deep-60',
+      { timeout: 5000 }
+    )
+    .then(() => true, () => false);
+  await page.waitForTimeout(300);
+  const box = await row.boundingBox();
+  const viewport = page.viewportSize();
+  check(box !== null && box.y >= 0 && box.y + box.height <= viewport.height, 'deep link: episode from page 3 is in view');
+  check(ringed, 'deep link: episode row is highlighted');
+  check(!page.url().includes('episode='), 'deep link: param cleared from the URL');
+});
+
+await scenario('episode deep link to a missing episode', { width: 1280, height: 700 }, async (page) => {
+  await page.goto(`${base}/`);
+  await page.getByText('Mock Feed 12', { exact: true }).first().waitFor({ timeout: 15000 });
+  // The dev server proxies direct loads of /feeds/*, so enter the route client-side.
+  await page.evaluate((p) => {
+    window.history.pushState({}, '', p);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }, '/feeds/1?episode=nope');
+  await page.getByText('Episode not found in this feed').waitFor({ timeout: 15000 });
+  check(true, 'deep link: missing episode shows a notice');
+});
+
 await browser.close();
 
 if (failures.length) {
