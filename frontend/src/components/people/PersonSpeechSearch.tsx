@@ -84,9 +84,11 @@ function groupByEpisode(results: SpeechSearchResult[]): SpeechSearchResult[][] {
 /** Search what one person said across the episodes you can access. */
 export default function PersonSpeechSearch({
   identityId,
+  name,
   onActiveChange,
 }: {
   identityId: number;
+  name: string;
   /** Told whether a search is showing results, so the page can make room for them. */
   onActiveChange?: (active: boolean) => void;
 }) {
@@ -117,7 +119,7 @@ export default function PersonSpeechSearch({
     <section className="space-y-3">
       <div>
         <label htmlFor={inputId} className="block text-sm font-medium text-gray-900">
-          Search what they said
+          Search what {name} said
         </label>
         <div className="mt-1 flex gap-2">
           <input
@@ -127,7 +129,6 @@ export default function PersonSpeechSearch({
             autoComplete="off"
             value={input}
             onChange={e => setInput(e.target.value)}
-            placeholder="A word or phrase, across every episode"
             maxLength={100}
             enterKeyHint="search"
             className="input w-full text-base sm:text-sm"
@@ -145,7 +146,7 @@ export default function PersonSpeechSearch({
       </div>
 
       {input.trim().length > 0 && !active && (
-        <p className="text-sm text-gray-500">Keep typing: at least {MIN_CHARS} characters.</p>
+        <p className="text-sm text-gray-500">Type at least {MIN_CHARS} characters.</p>
       )}
       {active && data && !isError && groups.length > 0 && (
         <p className="text-sm text-gray-600">
@@ -162,7 +163,7 @@ export default function PersonSpeechSearch({
         </p>
       )}
       {active && data && !isError && groups.length === 0 && (
-        <p className="text-sm text-gray-500">No matches for “{debounced}”.</p>
+        <p className="text-sm text-gray-500">{name} doesn't say “{debounced}” in these episodes.</p>
       )}
 
       {active && !isError && groups.length > 0 && (
@@ -193,7 +194,7 @@ export default function PersonSpeechSearch({
                         </button>
                       ) : (
                         <span className="min-w-[5.5rem] flex-shrink-0 text-xs text-gray-500">
-                          {result.cut ? 'Cut from the episode' : 'Timing not available'}
+                          {result.cut ? 'Removed with an ad' : "Can't play"}
                         </span>
                       )}
                       <div className="min-w-0 flex-1">
@@ -202,6 +203,7 @@ export default function PersonSpeechSearch({
                         </p>
                         <p className="mt-0.5 text-xs tabular-nums text-gray-500">
                           {formatTimestamp(clip ? result.processed_start! : result.original_start)}
+                          {!clip && !result.cut && ' · ad cuts not verified for this episode'}
                         </p>
                       </div>
                     </li>
@@ -212,7 +214,7 @@ export default function PersonSpeechSearch({
           ))}
           {data?.truncated && (
             <p className="text-xs text-gray-500">
-              Showing the first {data.results.length} matches. Narrow your search to see more.
+              First {data.results.length} lines shown. Add a word to narrow it down.
             </p>
           )}
         </div>

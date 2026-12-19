@@ -93,9 +93,9 @@ export default function SpeakerTimeBreakdown({
               role="status"
               className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"
             >
-              {anomaly.name} lost {formatPercent(anomaly.cut_share)} of their speech in this
-              episode (usually about {formatPercent(anomaly.typical_share)} across{' '}
-              {anomaly.history_episodes} earlier episodes). Check the removed segments.
+              Podly cut {formatPercent(anomaly.cut_share)} of {anomaly.name}'s speech from this
+              episode. In {anomaly.history_episodes} earlier episodes it cut about{' '}
+              {formatPercent(anomaly.typical_share)}. Check the removed segments.
             </div>
           ))}
         </div>

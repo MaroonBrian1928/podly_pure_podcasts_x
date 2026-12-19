@@ -106,9 +106,9 @@ VOICEPRINT_UNKNOWN_GROUP_THRESHOLD=0.80
 VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR=0.75
 ```
 
-Within one episode, at most one speaker label can be matched to a person
-automatically. When two labels compete for the same person, the stronger match
-stays and the rest become review suggestions.
+Automatic matching gives a person at most one speaker label per episode. If
+two labels match the same person, Podly keeps the stronger match and turns the
+others into review suggestions.
 
 Voiceprints can be limited to particular shows. `WHISPER_REMOTE_SPEAKER_EMBEDDINGS`
 is the default for every feed, and each feed's **Feed Settings → Speaker
@@ -121,25 +121,25 @@ during transcription and are skipped by backfill. Embeddings need
 Admins can also manage speakers in the web UI at **`/voices`** (the **Voices**
 nav tab):
 
-- **Review Queue:** lists `review` suggestions and similarity-grouped `unknown`
-  voices, with 2–3 playable 6–10s processed-audio clips and transcript quotes
-  per card. Assign a new or existing name (with autocomplete) to verify the
-  group and re-run matching across episodes, confirm a review suggestion, or
-  dismiss it with *Not this person*. Unknown voices are grouped
-  strongest pair first: a pair joins two groups only at
-  `VOICEPRINT_UNKNOWN_GROUP_THRESHOLD` (default `0.80`) or above, only when
-  the groups never share an episode (two labels of one episode are two people),
-  and only when the groups' average voices are at least
-  `VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR` (default `0.75`) alike.
+- **Review Queue:** lists `review` suggestions, voices waiting under **Needs a
+  name**, and `unknown` voices grouped by similarity. Each row plays a 6–10s
+  clip of that episode's processed audio and shows the quote. Name a group to
+  verify it and re-run matching, confirm a suggestion, or dismiss it with *Not
+  this person*. Podly builds unknown groups from the most similar pairs first.
+  It joins two groups only when the pair scores at least
+  `VOICEPRINT_UNKNOWN_GROUP_THRESHOLD` (default `0.80`), the groups share no
+  episode, and their average voices score at least
+  `VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR` (default `0.75`). Two labels in
+  one episode belong to two people, so they never share a group.
 - **Catalogue:** browse every speaker identity by identity or by show, inspect
   appearances (show, episode, date, speaker label, talk time, match score and
-  status), and rename or merge identities. *Not this person* on any appearance,
-  verified ones included, takes the name off and moves it to **Needs a name**
-  in the review queue, where matching leaves it alone until someone names it.
-- Naming, confirming or merging is refused when it would give one person two
-  different speaker labels in the same episode. The page lists those episodes
-  with playable rows; confirm *Both are …* for a real diarization split, or
-  leave those episodes out.
+  status), and rename or merge identities. Use *Not this person* on any
+  appearance, verified ones included, to take the name off. The voice moves to
+  **Needs a name**, and matching skips it until you name it.
+- Podly refuses to name, confirm or merge when the result would put one person
+  on two speaker labels in the same episode. It lists those episodes so you can
+  play each voice. Tick *They're all …* when diarization split one person, or
+  assign without those episodes.
 
 Use the `voiceprints` Flask CLI group to manage identities and backfill
 historical embeddings:

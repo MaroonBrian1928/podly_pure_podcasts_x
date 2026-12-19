@@ -134,7 +134,7 @@ function useAppearanceClips(voiceprintId: number, player: ClipPlayerState) {
       }
     }
     if (list.length === 0) {
-      toast.error('No clean clip of this speaker in the processed audio');
+      toast.error('This speaker has no ad-free clip long enough to play');
       return;
     }
     const next = (index + step) % list.length;
@@ -338,7 +338,7 @@ function SamePostConflictPanel({
       className="space-y-3 rounded-lg border border-amber-200 bg-amber-50 p-3"
     >
       <p id={headingId} className="text-sm font-medium text-amber-900">
-        Each of these episodes would give {name} more than one voice.
+        These episodes would have more than one {name}. Play each voice before you decide.
       </p>
       {conflicts.map((conflict) => (
         <div key={conflict.post_id} className="rounded-md border border-amber-200 bg-surface">
@@ -353,7 +353,7 @@ function SamePostConflictPanel({
               <AppearanceItem
                 key={vp.voiceprint_id}
                 row={{ ...vp, identity_name: vp.identity_name ?? undefined }}
-                lead={vp.requested ? 'In this selection' : (vp.identity_name ?? undefined)}
+                lead={vp.requested ? 'This voice' : (vp.identity_name ?? undefined)}
                 check={{ player, busy }}
               />
             ))}
@@ -365,7 +365,7 @@ function SamePostConflictPanel({
               checked={allowed.has(conflict.post_id)}
               onChange={() => toggle(conflict.post_id)}
             />
-            Both are {name}
+            They're all {name}
           </label>
         </div>
       ))}
@@ -376,7 +376,7 @@ function SamePostConflictPanel({
           onClick={() => onRetry([...allowed])}
           className="btn btn-primary btn-sm min-h-11 sm:min-h-0"
         >
-          Assign with {pluralize(allowed.size, 'episode')} confirmed
+          Assign {name} ({pluralize(allowed.size, 'episode')} confirmed)
         </button>
         {onLeaveOut && (
           <button
@@ -385,7 +385,7 @@ function SamePostConflictPanel({
             onClick={onLeaveOut}
             className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
           >
-            Leave these episodes out
+            Assign without these episodes
           </button>
         )}
         <button
@@ -941,7 +941,7 @@ export default function VoicesPage() {
     onSuccess: (_res, { row, name }) => {
       player.stopClip();
       toast.success(
-        `Removed ${name} from ${row.speaker_label} in ${row.post_title}; it's in the review queue`
+        `Took ${name} off ${row.speaker_label} in ${row.post_title}. It's waiting under Needs a name.`
       );
       invalidateAll();
     },

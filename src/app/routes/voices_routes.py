@@ -766,7 +766,9 @@ def api_voices_review_queue() -> flask.Response:
             for i in group.voiceprint_ids
         )
     ):
-        return flask.make_response(jsonify({"error": "Queue changed, retry."}), 409)
+        return flask.make_response(
+            jsonify({"error": "The queue changed while it loaded. Reload it."}), 409
+        )
     review_rows = [by_vp_id[i] for i in review_ids]
     held_rows = [by_vp_id[i] for i in held_ids]
     needed_post_ids = {int(post.id) for _, post, _, _ in rows}
@@ -1226,7 +1228,7 @@ def api_voices_guess_name() -> flask.Response:
     except Exception as exc:  # noqa: BLE001
         logger.error("Speaker name guess failed for voiceprints %s: %s", vp_ids, exc)
         return flask.make_response(
-            jsonify({"error": "The model call failed. Please try again."}), 502
+            jsonify({"error": "The model call failed. Try again."}), 502
         )
     if guess is None:
         return flask.make_response(
