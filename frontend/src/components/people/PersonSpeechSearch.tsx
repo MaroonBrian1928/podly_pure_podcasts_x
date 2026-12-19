@@ -82,7 +82,14 @@ function groupByEpisode(results: SpeechSearchResult[]): SpeechSearchResult[][] {
 }
 
 /** Search what one person said across the episodes you can access. */
-export default function PersonSpeechSearch({ identityId }: { identityId: number }) {
+export default function PersonSpeechSearch({
+  identityId,
+  onActiveChange,
+}: {
+  identityId: number;
+  /** Told whether a search is showing results, so the page can make room for them. */
+  onActiveChange?: (active: boolean) => void;
+}) {
   const inputId = useId();
   const [input, setInput] = useState('');
   const [debounced, setDebounced] = useState('');
@@ -102,26 +109,50 @@ export default function PersonSpeechSearch({ identityId }: { identityId: number 
 
   const groups = useMemo(() => groupByEpisode(data?.results ?? []), [data]);
 
+  useEffect(() => {
+    onActiveChange?.(active);
+  }, [active, onActiveChange]);
+
   return (
     <section className="space-y-3">
       <div>
         <label htmlFor={inputId} className="block text-sm font-medium text-gray-900">
           Search what they said
         </label>
-        <input
-          id={inputId}
-          type="search"
-          value={input}
-          onChange={e => setInput(e.target.value)}
-          placeholder="A word or phrase"
-          maxLength={100}
-          className="mt-1 min-h-11 w-full rounded-md border border-gray-300 px-3 py-2 text-base focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
-        />
+        <div className="mt-1 flex gap-2">
+          <input
+            id={inputId}
+            type="text"
+            inputMode="search"
+            autoComplete="off"
+            value={input}
+            onChange={e => setInput(e.target.value)}
+            placeholder="A word or phrase, across every episode"
+            maxLength={100}
+            enterKeyHint="search"
+            className="input w-full text-base sm:text-sm"
+          />
+          {input && (
+            <button
+              type="button"
+              onClick={() => setInput('')}
+              className="btn btn-secondary shrink-0"
+            >
+              Clear
+            </button>
+          )}
+        </div>
       </div>
 
-      {!active && (
-        <p className="text-sm text-gray-500">
-          Type at least {MIN_CHARS} characters to find every line they said containing it.
+      {input.trim().length > 0 && !active && (
+        <p className="text-sm text-gray-500">Keep typing: at least {MIN_CHARS} characters.</p>
+      )}
+      {active && data && !isError && groups.length > 0 && (
+        <p className="text-sm text-gray-600">
+          <span className="tabular-nums">{data.results.length}</span>
+          {data.truncated ? '+' : ''} {data.results.length === 1 ? 'line' : 'lines'} in{' '}
+          <span className="tabular-nums">{groups.length}</span>{' '}
+          {groups.length === 1 ? 'episode' : 'episodes'}
         </p>
       )}
       {active && isFetching && !data && <p className="text-sm text-gray-500">Searching…</p>}

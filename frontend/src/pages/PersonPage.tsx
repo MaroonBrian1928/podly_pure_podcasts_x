@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
 import MinSecondsFilter from '../components/people/MinSecondsFilter';
@@ -12,15 +12,7 @@ import {
 } from '../components/people/peopleFormat';
 import { peopleApi } from '../services/peopleApi';
 
-function Tile({ label, value, hint }: { label: string; value: string; hint?: string }) {
-  return (
-    <div className="rounded-lg border border-gray-200 bg-surface px-4 py-3">
-      <div className="text-xs text-gray-500">{label}</div>
-      <div className="mt-1 text-lg font-semibold tabular-nums text-gray-900">{value}</div>
-      {hint && <div className="mt-0.5 text-xs text-gray-500">{hint}</div>}
-    </div>
-  );
-}
+const EPISODES_SHOWN = 20;
 
 /** One person: their episodes, speaking analytics and searchable speech. */
 export default function PersonPage() {
@@ -28,6 +20,9 @@ export default function PersonPage() {
   const id = Number(identityId);
   const valid = Number.isInteger(id) && id > 0;
   const [minSeconds, setMinSeconds] = useState(60);
+  const [searching, setSearching] = useState(false);
+  const [allEpisodes, setAllEpisodes] = useState(false);
+  const onSearchActive = useCallback((active: boolean) => setSearching(active), []);
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['person', id, minSeconds],
@@ -61,9 +56,26 @@ export default function PersonPage() {
           ← People
         </Link>
         <h1 className="text-xl font-semibold text-gray-900">{data?.identity.name ?? 'Person'}</h1>
+        {totals && (
+          <p className="text-sm text-gray-600 tabular-nums">
+            {plural(totals.episodes, 'episode')} · {plural(totals.feeds, 'show')} ·{' '}
+            {formatDuration(totals.speaking_seconds)} speaking
+            {totals.removed_share !== null && (
+              <>
+                {' · '}
+                {formatPercent(totals.removed_share)} cut with ads
+                <span className="text-gray-500">
+                  {' '}(in {plural(totals.removed_known_episodes, 'episode')} with cut data)
+                </span>
+              </>
+            )}
+          </p>
+        )}
       </div>
 
-      <MinSecondsFilter value={minSeconds} onChange={setMinSeconds} />
+      <PersonSpeechSearch identityId={id} onActiveChange={onSearchActive} />
+
+      {!searching && <MinSecondsFilter value={minSeconds} onChange={setMinSeconds} />}
 
       {isLoading && <p className="text-sm text-gray-500">Loading…</p>}
       {isError && (
@@ -75,22 +87,8 @@ export default function PersonPage() {
         </div>
       )}
 
-      {data && totals && (
+      {data && totals && !searching && (
         <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <Tile label="Episodes" value={String(totals.episodes)} />
-            <Tile label="Shows" value={String(totals.feeds)} />
-            <Tile label="Speaking time" value={formatDuration(totals.speaking_seconds)} />
-            <Tile
-              label="Speech removed"
-              value={totals.removed_share === null ? '–' : formatPercent(totals.removed_share)}
-              hint={
-                totals.removed_share === null
-                  ? 'No cut data yet'
-                  : `${formatDuration(totals.removed_seconds)} in ${plural(totals.removed_known_episodes, 'episode')}`
-              }
-            />
-          </div>
           {coverage && coverage.episodes_with_voices < coverage.processed_episodes && (
             <p className="text-xs text-gray-500">
               Voices are recognised in {coverage.episodes_with_voices} of{' '}
@@ -136,7 +134,7 @@ export default function PersonPage() {
               </div>
             ) : (
               <ul className="space-y-2">
-                {data.appearances.map((a) => (
+                {(allEpisodes ? data.appearances : data.appearances.slice(0, EPISODES_SHOWN)).map((a) => (
                   <li key={a.post_id}>
                     <Link
                       to={`/feeds/${a.feed_id}`}
@@ -158,11 +156,19 @@ export default function PersonPage() {
                 ))}
               </ul>
             )}
+            {data.appearances.length > EPISODES_SHOWN && (
+              <button
+                type="button"
+                aria-expanded={allEpisodes}
+                onClick={() => setAllEpisodes(!allEpisodes)}
+                className="btn btn-ghost btn-sm -ml-2.5"
+              >
+                {allEpisodes ? 'Show fewer' : `Show all ${data.appearances.length} episodes`}
+              </button>
+            )}
           </section>
         </>
       )}
-
-      <PersonSpeechSearch identityId={id} />
     </div>
   );
 }

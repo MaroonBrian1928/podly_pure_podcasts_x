@@ -1,11 +1,11 @@
 import { useId } from 'react';
 
 const OPTIONS = [
-  { value: 0, label: 'Show every appearance' },
-  { value: 30, label: 'At least 30 s' },
-  { value: 60, label: 'At least 1 min' },
-  { value: 300, label: 'At least 5 min' },
-  { value: 600, label: 'At least 10 min' },
+  { value: 0, label: 'any length' },
+  { value: 30, label: '30 s or more' },
+  { value: 60, label: '1 min or more' },
+  { value: 300, label: '5 min or more' },
+  { value: 600, label: '10 min or more' },
 ];
 
 /** Hides cameos: only appearances with at least this much speaking time count. */
@@ -19,15 +19,15 @@ export default function MinSecondsFilter({
   const id = useId();
   const options = OPTIONS.some((o) => o.value === value)
     ? OPTIONS
-    : [...OPTIONS, { value, label: `At least ${value} s` }];
+    : [...OPTIONS, { value, label: `${value} s or more` }];
   return (
     <div className="flex flex-wrap items-center gap-2">
       <label htmlFor={id} className="text-sm text-gray-600">
-        Minimum speaking time
+        Count appearances of
       </label>
       <select
         id={id}
-        className="input min-h-11 text-sm sm:min-h-0"
+        className="input w-auto min-h-11 text-sm sm:min-h-0"
         value={value}
         onChange={(event) => onChange(Number(event.target.value))}
       >
