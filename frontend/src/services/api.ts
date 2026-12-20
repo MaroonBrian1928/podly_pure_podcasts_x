@@ -1129,6 +1129,8 @@ export type VoiceQueueSection =
   | 'guests'
   | 'short';
 
+export type SuggestionSort = 'score' | 'newest';
+
 export interface VoicesQueueSectionResponse {
   section: VoiceQueueSection;
   cards: Array<VoiceReviewCard | VoiceHeldCard | VoiceUnknownGroupCard>;
@@ -1175,6 +1177,7 @@ export const voicesApi = {
     limit?: number;
     offset?: number;
     feed_id?: number;
+    sort?: SuggestionSort;
   }): Promise<VoicesQueueSectionResponse> => {
     const response = await api.get('/api/voices/review-queue', { params });
     return response.data;

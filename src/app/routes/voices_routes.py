@@ -1041,6 +1041,10 @@ class _QueueRequest(NamedTuple):
     offset: int
     section: str | None
     feed_id: int | None
+    sort: str = "score"
+
+
+SUGGESTION_SORTS = ("score", "newest")
 
 
 def _parse_queue_request() -> tuple[_QueueRequest | None, flask.Response | None]:
@@ -1070,7 +1074,12 @@ def _parse_queue_request() -> tuple[_QueueRequest | None, flask.Response | None]
     feed_id, err = _parse_optional_int_arg("feed_id")
     if err is not None:
         return None, err
-    return _QueueRequest(threshold, limit, offset, section, feed_id), None
+    sort = request.args.get("sort", "score")
+    if sort not in SUGGESTION_SORTS:
+        return None, flask.make_response(
+            jsonify({"error": "Invalid sort parameter."}), 400
+        )
+    return _QueueRequest(threshold, limit, offset, section, feed_id, sort), None
 
 
 class _QueueSelection(NamedTuple):
@@ -1121,6 +1130,9 @@ def _select_queue(req: _QueueRequest) -> _QueueSelection:
         name: len(_section_items(queue, name, req.feed_id)) for name in QUEUE_SECTIONS
     }
     items = _section_items(queue, req.section, req.feed_id)
+    if req.sort == "newest" and req.section in ("suggestions", "low_confidence"):
+        newest = {vp_id: i for i, vp_id in enumerate(_review_ids())}
+        items = sorted(items, key=lambda vp_id: newest.get(vp_id, len(newest)))
     if limit is not None:
         items = items[offset : offset + limit]
     sizes = {name: len(queue.sections[name]) for name in QUEUE_SECTIONS}

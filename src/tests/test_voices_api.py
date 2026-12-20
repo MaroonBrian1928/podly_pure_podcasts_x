@@ -1696,3 +1696,18 @@ def test_queue_suggestions_come_highest_score_first(tmp_path: Path) -> None:
             c["voiceprint_ids"][0] for c in _section(client, "low_confidence")["cards"]
         ]
         assert low == [ids["tie"], ids["low_score"]]
+
+
+def test_queue_suggestions_can_sort_newest_first(tmp_path: Path) -> None:
+    app, ids, _feeds = _seed_queue_sections(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        newest = [
+            c["voiceprint_ids"][0]
+            for c in _section(client, "suggestions", "&sort=newest")["cards"]
+        ]
+        # Seeded posts get increasing ids with no release dates; newest is the
+        # highest post id, which is the last one added.
+        assert newest == [ids["no_centroid"], ids["sug_edge"], ids["sug"]]
+        bad = client.get("/api/voices/review-queue?section=suggestions&sort=loudest")
+        assert bad.status_code == 400

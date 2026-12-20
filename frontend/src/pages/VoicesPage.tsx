@@ -9,6 +9,7 @@ import {
   samePostConflicts,
   voicesApi,
   type SamePostConflict,
+  type SuggestionSort,
   type VoiceAppearance,
   type VoiceClip,
   type VoiceHeldCard,
@@ -611,7 +612,8 @@ function SuggestionGroup({
 }
 
 function groupSuggestions(cards: VoiceReviewCard[]) {
-  // Cards arrive highest score first, so each group's first card is its best.
+  // Cards arrive in the chosen sort order; each block sits where its first card does.
+  const rank = new Map(cards.map((card, i) => [card.card_id, i]));
   const groups = new Map<string, { name: string | null; cards: VoiceReviewCard[] }>();
   for (const card of cards) {
     const key = card.suggested_identity_name ?? '';
@@ -619,14 +621,13 @@ function groupSuggestions(cards: VoiceReviewCard[]) {
     group.cards.push(card);
     groups.set(key, group);
   }
-  const best = (group: { cards: VoiceReviewCard[] }) => group.cards[0]?.match_score ?? 0;
   // A one-row box per person is mostly chrome; one-episode people share a block.
   const all = [...groups.values()];
   const multi = all.filter((group) => group.cards.length > 1);
   const singles = all.filter((group) => group.cards.length === 1).flatMap((group) => group.cards);
-  const blocks =
-    singles.length > 1 ? [...multi, { name: null, cards: singles }] : all;
-  return blocks.sort((a, b) => best(b) - best(a));
+  const blocks = singles.length > 1 ? [...multi, { name: null, cards: singles }] : all;
+  const first = (group: { cards: VoiceReviewCard[] }) => rank.get(group.cards[0].card_id) ?? 0;
+  return blocks.sort((a, b) => first(a) - first(b));
 }
 
 /** A held voice or an unknown voice: one row, with naming folded away. */
@@ -896,6 +897,10 @@ function IdentityCatalogueCard({
   );
 }
 
+function isSuggestionSection(section: VoiceQueueSection): boolean {
+  return section === 'suggestions' || section === 'low_confidence';
+}
+
 // Suggestion cards carry no clips, and a person's suggestions should not split across pages.
 const SUGGESTION_PAGE_SIZE = 100;
 const PAGE_SIZE = 20;
@@ -907,6 +912,7 @@ function QueueSection({
   title,
   count,
   feedId,
+  sort,
   collapsible,
   identities,
   player,
@@ -918,6 +924,7 @@ function QueueSection({
   title: string;
   count: number;
   feedId: number | null;
+  sort: SuggestionSort;
   collapsible: boolean;
   identities: Array<{ id: number; name: string }>;
   player: ClipPlayerState;
@@ -929,12 +936,13 @@ function QueueSection({
   const [offset, setOffset] = useState(0);
   const top = useRef<HTMLElement>(null);
   const { data, isLoading, error } = useQuery({
-    queryKey: ['voices', 'review-queue', section, feedId, offset],
+    queryKey: ['voices', 'review-queue', section, feedId, offset, sort],
     queryFn: () =>
       voicesApi.getReviewQueueSection({
         section,
         limit: pageSize,
         offset,
+        ...(isSuggestionSection(section) ? { sort } : {}),
         ...(feedId !== null ? { feed_id: feedId } : {}),
       }),
     enabled: open,
@@ -948,7 +956,7 @@ function QueueSection({
     setOffset(next);
   }
 
-  const isSuggestions = section === 'suggestions' || section === 'low_confidence';
+  const isSuggestions = isSuggestionSection(section);
   const pageSize = isSuggestions ? SUGGESTION_PAGE_SIZE : PAGE_SIZE;
 
   function renderBody(cards: QueueCard[]) {
@@ -1052,6 +1060,7 @@ export default function VoicesPage() {
   const queryClient = useQueryClient();
   const player = useClipPlayer();
   const [queueFeedId, setQueueFeedId] = useState<number | null>(null);
+  const [suggestionSort, setSuggestionSort] = useState<SuggestionSort>('score');
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('review');
   const [catalogueView, setCatalogueView] = useState<CatalogueView>('identity');
@@ -1373,24 +1382,37 @@ export default function VoicesPage() {
 
       {activeTab === 'review' && (
         <div className="space-y-6">
-          <label className="flex items-center gap-2 text-sm text-gray-700">
-            Show
-            <select
-              value={queueFeedId ?? ''}
-              onChange={(e) => {
-                player.stopClip();
-                setQueueFeedId(e.target.value ? Number(e.target.value) : null);
-              }}
-              className="rounded-md border border-gray-300 bg-surface px-2 py-1 text-sm"
-            >
-              <option value="">All shows</option>
-              {(reviewQueue?.feeds ?? []).map((feed) => (
-                <option key={feed.id} value={feed.id}>
-                  {feed.title}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <label className="flex items-center gap-2 text-sm text-gray-700">
+              Show
+              <select
+                value={queueFeedId ?? ''}
+                onChange={(e) => {
+                  player.stopClip();
+                  setQueueFeedId(e.target.value ? Number(e.target.value) : null);
+                }}
+                className="rounded-md border border-gray-300 bg-surface px-2 py-1 text-sm"
+              >
+                <option value="">All shows</option>
+                {(reviewQueue?.feeds ?? []).map((feed) => (
+                  <option key={feed.id} value={feed.id}>
+                    {feed.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-2 text-sm text-gray-700">
+              Sort
+              <select
+                value={suggestionSort}
+                onChange={(e) => setSuggestionSort(e.target.value as SuggestionSort)}
+                className="rounded-md border border-gray-300 bg-surface px-2 py-1 text-sm"
+              >
+                <option value="score">Most likely</option>
+                <option value="newest">Newest</option>
+              </select>
+            </label>
+          </div>
           {queueLoading && (
             <div className="rounded-lg border border-gray-200 bg-surface p-6 text-center text-sm text-gray-500">
               Loading review queue…
@@ -1424,6 +1446,7 @@ export default function VoicesPage() {
                   title={title}
                   count={queueCounts[section]}
                   feedId={queueFeedId}
+                  sort={suggestionSort}
                   collapsible={collapsible}
                   identities={reviewQueue.identities}
                   player={player}
