@@ -611,6 +611,7 @@ function SuggestionGroup({
 }
 
 function groupSuggestions(cards: VoiceReviewCard[]) {
+  // Cards arrive highest score first, so each group's first card is its best.
   const groups = new Map<string, { name: string | null; cards: VoiceReviewCard[] }>();
   for (const card of cards) {
     const key = card.suggested_identity_name ?? '';
@@ -618,11 +619,14 @@ function groupSuggestions(cards: VoiceReviewCard[]) {
     group.cards.push(card);
     groups.set(key, group);
   }
-  const sorted = [...groups.values()].sort((a, b) => b.cards.length - a.cards.length);
+  const best = (group: { cards: VoiceReviewCard[] }) => group.cards[0]?.match_score ?? 0;
   // A one-row box per person is mostly chrome; one-episode people share a block.
-  const multi = sorted.filter((group) => group.cards.length > 1);
-  const singles = sorted.filter((group) => group.cards.length === 1).flatMap((group) => group.cards);
-  return singles.length > 1 ? [...multi, { name: null, cards: singles }] : sorted;
+  const all = [...groups.values()];
+  const multi = all.filter((group) => group.cards.length > 1);
+  const singles = all.filter((group) => group.cards.length === 1).flatMap((group) => group.cards);
+  const blocks =
+    singles.length > 1 ? [...multi, { name: null, cards: singles }] : all;
+  return blocks.sort((a, b) => best(b) - best(a));
 }
 
 /** A held voice or an unknown voice: one row, with naming folded away. */

@@ -764,9 +764,13 @@ def _compute_queue_sections(threshold: float) -> _QueueSections:
     review_order = {vp_id: i for i, vp_id in enumerate(_review_ids())}
     suggestions: list[int] = []
     low_confidence: list[int] = []
+    # Most likely matches first; newest episode breaks ties.
     for row in sorted(
         (r for r in rows if r.match_status == "review"),
-        key=lambda r: review_order.get(int(r.id), len(review_order)),
+        key=lambda r: (
+            -float(r.match_score or 0.0),
+            review_order.get(int(r.id), len(review_order)),
+        ),
     ):
         target = (
             suggestions

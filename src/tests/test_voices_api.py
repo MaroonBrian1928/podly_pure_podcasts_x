@@ -1682,3 +1682,17 @@ def test_review_queue_without_section_keeps_flat_shape(tmp_path: Path) -> None:
         assert len(body["held_cards"]) == 1
         assert len(body["unknown_groups"]) == 4
         assert "cards" not in body
+
+
+def test_queue_suggestions_come_highest_score_first(tmp_path: Path) -> None:
+    app, ids, _feeds = _seed_queue_sections(tmp_path)
+    with app.app_context():
+        client = app.test_client()
+        order = [
+            c["voiceprint_ids"][0] for c in _section(client, "suggestions")["cards"]
+        ]
+        assert order == [ids["sug"], ids["no_centroid"], ids["sug_edge"]]
+        low = [
+            c["voiceprint_ids"][0] for c in _section(client, "low_confidence")["cards"]
+        ]
+        assert low == [ids["tie"], ids["low_score"]]
