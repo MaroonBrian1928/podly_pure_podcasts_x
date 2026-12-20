@@ -152,6 +152,7 @@ function AppearanceItem({
   trailing,
   after,
   scoreInMeta = false,
+  muted = false,
 }: {
   row: AppearanceRow;
   lead?: string;
@@ -161,6 +162,8 @@ function AppearanceItem({
   /** Folds out under the row, aligned with its text. */
   after?: ReactNode;
   scoreInMeta?: boolean;
+  /** Handled rows stay in place, dimmed, so the list doesn't shift. */
+  muted?: boolean;
 }) {
   const clip = useAppearanceClips(row.voiceprint_id, check.player);
   const { clips, index, loading, current, playing, play } = clip;
@@ -174,7 +177,7 @@ function AppearanceItem({
   ) : null;
 
   return (
-    <li className="py-3">
+    <li className={`py-3 ${muted ? 'opacity-60' : ''}`}>
       <div className="flex flex-wrap items-start gap-x-3 gap-y-2 sm:flex-nowrap">
         <button
           type="button"
@@ -429,7 +432,12 @@ function SamePostConflictPanel({
   );
 }
 
-function useAssignFlow(onAssign: AssignHandler, player: ClipPlayerState, busy: boolean) {
+function useAssignFlow(
+  onAssign: AssignHandler,
+  player: ClipPlayerState,
+  busy: boolean,
+  onDone?: (ids: number[], name: string) => void
+) {
   const [pending, setPending] = useState<{
     ids: number[];
     name: string;
@@ -438,6 +446,7 @@ function useAssignFlow(onAssign: AssignHandler, player: ClipPlayerState, busy: b
 
   const run = async (ids: number[], name: string, allow?: number[]) => {
     const outcome = await onAssign(ids, name, allow);
+    if (outcome.kind === 'ok') onDone?.(ids, name);
     setPending(
       outcome.kind === 'conflict' ? { ids, name, conflicts: outcome.conflicts } : null
     );
@@ -476,6 +485,8 @@ function useAssignFlow(onAssign: AssignHandler, player: ClipPlayerState, busy: b
   return { assign: run, panel };
 }
 
+type Resolve = (cardIds: string[], label: string) => void;
+
 function SuggestionRow({
   card,
   identities,
@@ -483,6 +494,7 @@ function SuggestionRow({
   busy,
   assign,
   onReject,
+  resolved,
   showName = false,
 }: {
   card: VoiceReviewCard;
@@ -490,7 +502,8 @@ function SuggestionRow({
   player: ClipPlayerState;
   busy: boolean;
   assign: (ids: number[], name: string) => Promise<boolean>;
-  onReject: (voiceprintIds: number[]) => void;
+  onReject: (card: VoiceReviewCard) => void;
+  resolved: string | undefined;
   showName?: boolean;
 }) {
   const [naming, setNaming] = useState(false);
@@ -503,38 +516,44 @@ function SuggestionRow({
       lead={showName ? (name ?? undefined) : undefined}
       check={{ player, busy }}
       scoreInMeta
+      muted={resolved !== undefined}
       trailing={
-        <>
-          {name && (
+        resolved !== undefined ? (
+          <span className="inline-flex min-h-[30px] items-center text-sm text-gray-600">{resolved}</span>
+        ) : (
+          <>
+            {name && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void assign(card.voiceprint_ids, name)}
+                aria-label={`Confirm ${name} in ${appearance.post_title}`}
+                className="btn btn-secondary btn-sm"
+              >
+                Confirm
+              </button>
+            )}
             <button
               type="button"
               disabled={busy}
-              onClick={() => void assign(card.voiceprint_ids, name)}
-              className="btn btn-secondary btn-sm"
+              onClick={() => onReject(card)}
+              className="btn btn-ghost btn-sm"
             >
-              Confirm
+              Not them
             </button>
-          )}
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onReject(card.voiceprint_ids)}
-            className="btn btn-ghost btn-sm"
-          >
-            Not them
-          </button>
-          <button
-            type="button"
-            aria-expanded={naming}
-            onClick={() => setNaming((v) => !v)}
-            className="btn btn-ghost btn-sm"
-          >
-            Other name
-          </button>
-        </>
+            <button
+              type="button"
+              aria-expanded={naming}
+              onClick={() => setNaming((v) => !v)}
+              className="btn btn-ghost btn-sm"
+            >
+              Other name
+            </button>
+          </>
+        )
       }
       after={
-        naming ? (
+        naming && resolved === undefined ? (
           <NameAssignForm
             identities={identities}
             voiceprintIds={card.voiceprint_ids}
@@ -559,6 +578,8 @@ function SuggestionGroup({
   busy,
   onAssign,
   onReject,
+  resolved,
+  onResolve,
 }: {
   name: string | null;
   cards: VoiceReviewCard[];
@@ -566,14 +587,28 @@ function SuggestionGroup({
   player: ClipPlayerState;
   busy: boolean;
   onAssign: AssignHandler;
-  onReject: (voiceprintIds: number[]) => void;
+  onReject: (ids: number[]) => Promise<boolean>;
+  resolved: Map<string, string>;
+  onResolve: Resolve;
 }) {
-  const { assign, panel } = useAssignFlow(onAssign, player, busy);
-  const ids = cards.flatMap((card) => card.voiceprint_ids);
+  const { assign, panel } = useAssignFlow(onAssign, player, busy, (ids, assigned) => {
+    const done = new Set(ids);
+    onResolve(
+      cards.filter((card) => card.voiceprint_ids.every((id) => done.has(id))).map((card) => card.card_id),
+      `Confirmed as ${assigned}`
+    );
+  });
+  const open = cards.filter((card) => !resolved.has(card.card_id));
   const shows = showNames(cards.flatMap((card) => card.appearances));
+  const reject = async (card: VoiceReviewCard) => {
+    if (await onReject(card.voiceprint_ids)) {
+      onResolve([card.card_id], `Not ${card.suggested_identity_name ?? 'them'}`);
+    }
+  };
   return (
     <div className="rounded-lg border border-gray-200 bg-surface">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 px-4 py-3">
+      {/* Sticks while scrolling the block, so the name stays next to the rows. */}
+      <div className="sticky -top-4 z-10 flex flex-wrap items-center justify-between gap-2 rounded-t-lg border-b border-gray-200 bg-surface px-4 py-3">
         <div className="min-w-0">
           <h3 className="text-sm font-semibold text-gray-900">{name ?? 'One episode each'}</h3>
           <p className="text-xs text-gray-500">
@@ -581,14 +616,14 @@ function SuggestionGroup({
             {shows.length > 0 && <> · {shows.join(', ')}</>}
           </p>
         </div>
-        {name && cards.length > 1 && (
+        {name && open.length > 1 && (
           <button
             type="button"
             disabled={busy}
-            onClick={() => void assign(ids, name)}
+            onClick={() => void assign(open.flatMap((card) => card.voiceprint_ids), name)}
             className="btn btn-primary btn-sm"
           >
-            Confirm all ({cards.length})
+            Confirm all ({open.length})
           </button>
         )}
       </div>
@@ -601,7 +636,8 @@ function SuggestionGroup({
             player={player}
             busy={busy}
             assign={assign}
-            onReject={onReject}
+            onReject={(c) => void reject(c)}
+            resolved={resolved.get(card.card_id)}
             showName={name === null}
           />
         ))}
@@ -637,15 +673,22 @@ function NameableRow({
   player,
   busy,
   onAssign,
+  resolved,
+  onResolve,
 }: {
   card: VoiceHeldCard | VoiceUnknownGroupCard;
   identities: { id: number; name: string }[];
   player: ClipPlayerState;
   busy: boolean;
   onAssign: AssignHandler;
+  resolved: string | undefined;
+  onResolve: Resolve;
 }) {
-  const { assign, panel } = useAssignFlow(onAssign, player, busy);
   const [open, setOpen] = useState(false);
+  const { assign, panel } = useAssignFlow(onAssign, player, busy, (_ids, name) => {
+    setOpen(false);
+    onResolve([card.card_id], `Named ${name}`);
+  });
   const rows = useMemo(
     () => [...card.appearances].sort((a, b) => b.talk_seconds - a.talk_seconds),
     [card.appearances]
@@ -658,18 +701,23 @@ function NameableRow({
       row={{ ...top, match_status: null, match_score: null }}
       lead={episodes > 1 ? pluralize(episodes, 'episode') : top.feed_title}
       check={{ player, busy }}
+      muted={resolved !== undefined}
       trailing={
-        <button
-          type="button"
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
-          className="btn btn-secondary btn-sm"
-        >
-          Name
-        </button>
+        resolved !== undefined ? (
+          <span className="inline-flex min-h-[30px] items-center text-sm text-gray-600">{resolved}</span>
+        ) : (
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => setOpen((v) => !v)}
+            className="btn btn-secondary btn-sm"
+          >
+            Name
+          </button>
+        )
       }
       after={
-        open ? (
+        open && resolved === undefined ? (
           <>
             {rows.length > 1 && (
               <AppearanceList rows={rows.slice(1)} check={{ player, busy }} initial={4} />
@@ -930,12 +978,20 @@ function QueueSection({
   player: ClipPlayerState;
   busy: boolean;
   onAssign: AssignHandler;
-  onReject: (ids: number[]) => void;
+  onReject: (ids: number[]) => Promise<boolean>;
 }) {
   const [open, setOpen] = useState(!collapsible);
   const [offset, setOffset] = useState(0);
+  // Handled cards stay in place until Refresh, so the list doesn't move under you.
+  const [resolved, setResolved] = useState<Map<string, string>>(() => new Map());
+  const onResolve: Resolve = (cardIds, label) =>
+    setResolved((prev) => {
+      const next = new Map(prev);
+      for (const id of cardIds) next.set(id, label);
+      return next;
+    });
   const top = useRef<HTMLElement>(null);
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['voices', 'review-queue', section, feedId, offset, sort],
     queryFn: () =>
       voicesApi.getReviewQueueSection({
@@ -948,10 +1004,16 @@ function QueueSection({
     enabled: open,
   });
 
-  if (!collapsible && count === 0) return null;
+  if (!collapsible && count === 0 && resolved.size === 0) return null;
+
+  function refresh() {
+    setResolved(new Map());
+    void refetch();
+  }
 
   function changePage(next: number) {
     player.stopClip();
+    setResolved(new Map());
     top.current?.scrollIntoView({ block: 'start' });
     setOffset(next);
   }
@@ -974,6 +1036,8 @@ function QueueSection({
               busy={busy}
               onAssign={onAssign}
               onReject={onReject}
+              resolved={resolved}
+              onResolve={onResolve}
             />
           ))}
         </div>
@@ -992,6 +1056,8 @@ function QueueSection({
               player={player}
               busy={busy}
               onAssign={onAssign}
+              resolved={resolved.get(card.card_id)}
+              onResolve={onResolve}
             />
           )
         )}
@@ -1002,21 +1068,29 @@ function QueueSection({
   const headingClass = 'text-sm font-semibold uppercase tracking-wide text-gray-600';
   return (
     <section ref={top} className="space-y-3" aria-label={title}>
-      {collapsible ? (
-        <button
-          type="button"
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
-          className={`${headingClass} flex w-full items-center gap-2 text-left hover:text-gray-900`}
-        >
-          <span aria-hidden="true">{open ? '▾' : '▸'}</span>
-          {title} ({count})
-        </button>
-      ) : (
-        <h2 className={headingClass}>
-          {title} ({count})
-        </h2>
-      )}
+      {/* Refresh sits in the heading row so showing it never shifts the list. */}
+      <div className="flex min-h-[30px] items-center justify-between gap-2">
+        {collapsible ? (
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => setOpen((v) => !v)}
+            className={`${headingClass} flex w-full items-center gap-2 text-left hover:text-gray-900`}
+          >
+            <span aria-hidden="true">{open ? '▾' : '▸'}</span>
+            {title} ({count})
+          </button>
+        ) : (
+          <h2 className={headingClass}>
+            {title} ({count})
+          </h2>
+        )}
+        {resolved.size > 0 && (
+          <button type="button" onClick={refresh} className="btn btn-ghost btn-sm shrink-0">
+            Refresh ({resolved.size} done)
+          </button>
+        )}
+      </div>
       {open && isLoading && <div className="text-sm text-gray-500">Loading…</div>}
       {open && error && (
         <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
@@ -1106,6 +1180,16 @@ export default function VoicesPage() {
     }
   }, [queryClient]);
 
+  // Review actions refresh counts, the catalogue and People pages, but not the
+  // open review lists: those keep handled rows in place until Refresh.
+  const invalidateAfterReview = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['voices', 'catalogue'] });
+    void queryClient.invalidateQueries({ queryKey: ['voices', 'review-queue', 'meta'] });
+    for (const key of ['people', 'person', 'person-speech']) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+  }, [queryClient]);
+
   // Refresh once on completion, including runs that finish between polls.
   const backfillProgressKey = backfillStatus
     ? `${backfillStatus.running}:${backfillStatus.done}:${backfillStatus.failed}:${backfillStatus.total ?? ''}`
@@ -1129,7 +1213,7 @@ export default function VoicesPage() {
       toast.success(
         `Assigned ${res.identity_name} (${res.updated} verified${autoCount > 0 ? `, ${autoCount} auto-matched` : ''})`
       );
-      invalidateAll();
+      invalidateAfterReview();
     },
     onError: (err) => {
       if (!samePostConflicts(err)) toast.error('Failed to assign speaker identity');
@@ -1154,11 +1238,19 @@ export default function VoicesPage() {
     mutationFn: voicesApi.rejectSuggestion,
     onSuccess: () => {
       player.stopClip();
-      toast.success('Suggestion rejected');
-      invalidateAll();
+      invalidateAfterReview();
     },
     onError: () => toast.error('Failed to reject suggestion'),
   });
+
+  const reject = async (ids: number[]): Promise<boolean> => {
+    try {
+      await rejectMutation.mutateAsync({ voiceprint_ids: ids });
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   const holdMutation = useMutation({
     mutationFn: ({ row }: { row: AppearanceRow; name: string }) =>
@@ -1452,7 +1544,7 @@ export default function VoicesPage() {
                   player={player}
                   busy={anyBusy}
                   onAssign={assign}
-                  onReject={(ids) => rejectMutation.mutate({ voiceprint_ids: ids })}
+                  onReject={reject}
                 />
               ))}
             </>
