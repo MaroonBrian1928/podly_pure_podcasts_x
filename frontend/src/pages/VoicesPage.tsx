@@ -4,6 +4,7 @@ import { toast } from 'react-hot-toast';
 import { Link } from 'react-router-dom';
 import { episodeLink } from '../utils/episodeLink';
 import NameAssignForm from '../components/NameAssignForm';
+import { PauseIcon, PlayIcon } from '../components/icons';
 import { useClipPlayer, type ClipPlayerState } from '../hooks/useClipPlayer';
 import {
   samePostConflicts,
@@ -153,6 +154,7 @@ function AppearanceItem({
   after,
   scoreInMeta = false,
   muted = false,
+  compact = false,
 }: {
   row: AppearanceRow;
   lead?: string;
@@ -164,6 +166,8 @@ function AppearanceItem({
   scoreInMeta?: boolean;
   /** Handled rows stay in place, dimmed, so the list doesn't shift. */
   muted?: boolean;
+  /** Review rows: drop the date and speaker label, which don't help the decision. */
+  compact?: boolean;
 }) {
   const clip = useAppearanceClips(row.voiceprint_id, check.player);
   const { clips, index, loading, current, playing, play } = clip;
@@ -177,23 +181,29 @@ function AppearanceItem({
   ) : null;
 
   return (
-    <li className={`py-3 ${muted ? 'opacity-60' : ''}`}>
-      <div className="flex flex-wrap items-start gap-x-3 gap-y-2 sm:flex-nowrap">
+    <li className="py-3">
+      <div
+        className={`flex flex-wrap items-start gap-x-3 gap-y-2 sm:flex-nowrap ${muted ? 'opacity-60' : ''}`}
+      >
         <button
           type="button"
           onClick={() => void play()}
           disabled={loading}
           aria-busy={loading}
           aria-label={`${label} ${row.speaker_label} in ${row.post_title}`}
-          className="btn btn-secondary btn-sm w-[4.75rem] shrink-0 justify-center gap-1.5"
+          title={label}
+          className="touch-target mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gray-900 text-surface transition-colors hover:bg-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:bg-gray-200 disabled:text-gray-600"
         >
-          {loading && (
+          {loading ? (
             <span
               aria-hidden="true"
-              className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
+              className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
             />
+          ) : playing ? (
+            <PauseIcon className="h-4 w-4" />
+          ) : (
+            <PlayIcon className="h-4 w-4" />
           )}
-          {loading ? 'Load' : label}
         </button>
         <div className="min-w-0 flex-1">
           <p className="line-clamp-2 break-words text-sm font-medium text-gray-900">
@@ -207,8 +217,8 @@ function AppearanceItem({
           <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-500">
             {[
               lead ? <span className="font-medium text-gray-800">{lead}</span> : null,
-              formatDate(row.release_date),
-              <span className="font-mono">{row.speaker_label}</span>,
+              compact ? null : formatDate(row.release_date),
+              compact ? null : <span className="font-mono">{row.speaker_label}</span>,
               <span className="tabular-nums">{formatSeconds(row.talk_seconds)}</span>,
               scoreInMeta && row.match_score !== null ? (
                 <span className="tabular-nums">{row.match_score.toFixed(2)}</span>
@@ -225,14 +235,14 @@ function AppearanceItem({
         </div>
         {chip && <div className="hidden shrink-0 pt-0.5 sm:block">{chip}</div>}
         {trailing && (
-          <div className="flex basis-full flex-wrap items-center gap-1 pl-[5.5rem] sm:basis-auto sm:shrink-0 sm:flex-nowrap sm:pl-0">
+          <div className="flex basis-full flex-wrap items-center gap-1 pl-11 sm:basis-auto sm:shrink-0 sm:flex-nowrap sm:pl-0">
             {trailing}
           </div>
         )}
       </div>
 
       {(quote || canReject) && (
-        <div className="mt-2 space-y-2 sm:pl-[5.5rem]">
+        <div className="mt-2 space-y-2 sm:pl-11">
           {quote && current && (
             <div className="h-1 w-full overflow-hidden rounded-full bg-gray-200">
               <div
@@ -273,7 +283,7 @@ function AppearanceItem({
           </div>
         </div>
       )}
-      {after && <div className="mt-2 space-y-2 sm:pl-[5.5rem]">{after}</div>}
+      {after && <div className="mt-2 space-y-2 sm:pl-11">{after}</div>}
     </li>
   );
 }
@@ -506,20 +516,38 @@ function SuggestionRow({
   resolved: string | undefined;
   showName?: boolean;
 }) {
+  // Naming someone else is rare; it opens only after "Not them".
+  const [rejected, setRejected] = useState(false);
   const [naming, setNaming] = useState(false);
   const appearance = card.appearances[0];
   if (!appearance) return null;
   const name = card.suggested_identity_name;
+  const canName = rejected && resolved !== undefined && !resolved.startsWith('Named ');
   return (
     <AppearanceItem
       row={{ ...appearance, match_score: card.match_score }}
       lead={showName ? (name ?? undefined) : undefined}
       check={{ player, busy }}
       scoreInMeta
+      compact
       muted={resolved !== undefined}
       trailing={
         resolved !== undefined ? (
-          <span className="inline-flex min-h-[30px] items-center text-sm text-gray-600">{resolved}</span>
+          <>
+            <span className="inline-flex min-h-[30px] items-center text-sm text-gray-600">
+              {resolved}
+            </span>
+            {canName && (
+              <button
+                type="button"
+                aria-expanded={naming}
+                onClick={() => setNaming((v) => !v)}
+                className="btn btn-ghost btn-sm"
+              >
+                Name it
+              </button>
+            )}
+          </>
         ) : (
           <>
             {name && (
@@ -536,24 +564,19 @@ function SuggestionRow({
             <button
               type="button"
               disabled={busy}
-              onClick={() => onReject(card)}
+              onClick={() => {
+                setRejected(true);
+                onReject(card);
+              }}
               className="btn btn-ghost btn-sm"
             >
               Not them
-            </button>
-            <button
-              type="button"
-              aria-expanded={naming}
-              onClick={() => setNaming((v) => !v)}
-              className="btn btn-ghost btn-sm"
-            >
-              Other name
             </button>
           </>
         )
       }
       after={
-        naming && resolved === undefined ? (
+        naming && canName ? (
           <NameAssignForm
             identities={identities}
             voiceprintIds={card.voiceprint_ids}
@@ -561,7 +584,11 @@ function SuggestionRow({
             placeholder="Name"
             submitLabel="Assign"
             submitClassName="btn btn-secondary btn-sm"
-            onAssign={assign}
+            onAssign={async (ids, assigned) => {
+              const ok = await assign(ids, assigned);
+              if (ok) setNaming(false);
+              return ok;
+            }}
           />
         ) : null
       }
@@ -701,6 +728,7 @@ function NameableRow({
       row={{ ...top, match_status: null, match_score: null }}
       lead={episodes > 1 ? pluralize(episodes, 'episode') : top.feed_title}
       check={{ player, busy }}
+      compact
       muted={resolved !== undefined}
       trailing={
         resolved !== undefined ? (
@@ -1430,7 +1458,7 @@ export default function VoicesPage() {
             type="button"
             disabled={anyBusy || backfillStatus?.running}
             onClick={() => backfillMutation.mutate()}
-            className="btn btn-secondary btn-sm"
+            className="btn btn-ghost btn-sm"
           >
             {backfillStatus?.running ? 'Backfill running' : 'Backfill missing voices'}
           </button>
@@ -1438,7 +1466,7 @@ export default function VoicesPage() {
             type="button"
             disabled={anyBusy}
             onClick={() => matchMutation.mutate(false)}
-            className="btn btn-secondary btn-sm"
+            className="btn btn-ghost btn-sm"
           >
             Re-run matching
           </button>
