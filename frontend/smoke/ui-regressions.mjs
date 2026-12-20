@@ -267,7 +267,7 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   await page.getByRole('button', { name: 'Cancel' }).click();
   check(await nameInput.inputValue() === 'Manny', 'cancelling the conflict keeps the typed name');
   check(await page.getByRole('combobox', { name: 'Show' }).count() === 1, 'queue has a show filter');
-  check(await page.getByRole('button', { name: /^Short one-off voices \(0\)$/ }).getAttribute('aria-expanded') === 'false', 'short voices start collapsed');
+  check(await page.getByRole('button', { name: /^Short voices \(0\)$/ }).getAttribute('aria-expanded') === 'false', 'short voices start collapsed');
   check(await page.getByRole('heading', { name: 'Recurring voices (488)' }).count() === 1, 'recurring heading carries its count');
   await page.getByRole('button', { name: 'Next', exact: true }).click();
   await page.getByText(/21–40 of \d+/).first().waitFor();

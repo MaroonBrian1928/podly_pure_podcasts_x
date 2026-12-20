@@ -636,6 +636,16 @@ def suggestion_min_lead() -> float:
     return _env_float("VOICEPRINT_SUGGESTION_MIN_LEAD", DEFAULT_SUGGESTION_MIN_LEAD)
 
 
+DEFAULT_REVIEW_MIN_TALK_SECONDS = 60.0
+
+
+def review_min_talk_seconds() -> float:
+    """Voices with less total talk than this go to Short voices, not the default view."""
+    return _env_float(
+        "VOICEPRINT_REVIEW_MIN_TALK_SECONDS", DEFAULT_REVIEW_MIN_TALK_SECONDS
+    )
+
+
 class _QueueSections(NamedTuple):
     """Review-queue membership: voiceprint ids, or unknown groups for group sections."""
 
@@ -714,11 +724,8 @@ def _is_suggestion(
     return round(lead, 6) >= min_lead
 
 
-def _group_talk_seconds(
-    groups: Sequence[UnknownVoiceGroup],
-) -> dict[int, float]:
-    """Total talk seconds per group number, as the cards show it."""
-    ids = {vp_id for group in groups for vp_id in group.voiceprint_ids}
+def _voiceprint_talk_seconds(ids: set[int]) -> dict[int, float]:
+    """Talk seconds per voiceprint, as the cards show it (clean seconds as fallback)."""
     vp = SpeakerVoiceprint
     meta: dict[int, tuple[int, str, float | None]] = {}
     for batch in _chunked_ints(ids):
@@ -727,17 +734,49 @@ def _group_talk_seconds(
         ).filter(vp.id.in_(batch)):
             meta[int(vp_id)] = (int(post_id), label.strip(), clean)
     talk_map = _talk_seconds_by_post_label({post_id for post_id, _, _ in meta.values()})
-    totals: dict[int, float] = {}
-    for group in groups:
-        total = 0.0
-        for vp_id in group.voiceprint_ids:
-            post_id, label, clean = meta[vp_id]
-            seconds = talk_map.get((post_id, label))
-            if seconds is None and clean is not None:
-                seconds = float(clean)
-            total += seconds or 0.0
-        totals[group.group_number] = total
-    return totals
+    talk: dict[int, float] = {}
+    for vp_id, (post_id, label, clean) in meta.items():
+        seconds = talk_map.get((post_id, label))
+        if seconds is None and clean is not None:
+            seconds = float(clean)
+        talk[vp_id] = seconds or 0.0
+    return talk
+
+
+def _group_talk_seconds(
+    groups: Sequence[UnknownVoiceGroup],
+) -> dict[int, float]:
+    """Total talk seconds per group number, as the cards show it."""
+    talk = _voiceprint_talk_seconds(
+        {vp_id for group in groups for vp_id in group.voiceprint_ids}
+    )
+    return {
+        group.group_number: sum(talk.get(vp_id, 0.0) for vp_id in group.voiceprint_ids)
+        for group in groups
+    }
+
+
+def _held_as_groups(vp_ids: Sequence[int]) -> list[UnknownVoiceGroup]:
+    """Short held voices sit with the other short voices, one voice per entry."""
+    if not vp_ids:
+        return []
+    vp = SpeakerVoiceprint
+    rows = {
+        int(i): (int(post_id), space)
+        for i, post_id, space in db.session.query(vp.id, vp.post_id, vp.space).filter(
+            vp.id.in_(list(vp_ids))
+        )
+    }
+    return [
+        UnknownVoiceGroup(
+            group_number=i,
+            space=rows[i][1],
+            voiceprint_ids=(i,),
+            post_ids=(rows[i][0],),
+        )
+        for i in vp_ids
+        if i in rows
+    ]
 
 
 def _compute_queue_sections(threshold: float) -> _QueueSections:
@@ -761,6 +800,11 @@ def _compute_queue_sections(threshold: float) -> _QueueSections:
         .all()
     )
     centroids = _identity_centroids(rows)
+    min_talk = review_min_talk_seconds()
+    held_all = _held_ids()
+    voice_talk = _voiceprint_talk_seconds(
+        {int(r.id) for r in rows if r.match_status == "review"} | set(held_all)
+    )
     review_order = {vp_id: i for i, vp_id in enumerate(_review_ids())}
     suggestions: list[int] = []
     low_confidence: list[int] = []
@@ -774,26 +818,36 @@ def _compute_queue_sections(threshold: float) -> _QueueSections:
     ):
         target = (
             suggestions
-            if _is_suggestion(row, centroids, min_score, min_lead)
+            if voice_talk.get(int(row.id), 0.0) >= min_talk
+            and _is_suggestion(row, centroids, min_score, min_lead)
             else low_confidence
         )
         target.append(int(row.id))
-    held = _held_ids()
+    held = [i for i in held_all if voice_talk.get(i, 0.0) >= min_talk]
+    held_short = _held_as_groups([i for i in held_all if i not in set(held)])
 
     unknown_inputs = _load_unknown_inputs()
     groups = _group_unknown(unknown_inputs, threshold)
     talk = _group_talk_seconds(groups)
+    for group in held_short:
+        talk[group.group_number] = voice_talk.get(group.voiceprint_ids[0], 0.0)
+    # Under the floor in total, a voice is too little to name wherever it appears.
+    long_enough = [g for g in groups if talk[g.group_number] >= min_talk]
     recurring = sorted(
-        (g for g in groups if len(g.post_ids) >= 2),
+        (g for g in long_enough if len(g.post_ids) >= 2),
         key=lambda g: -len(g.post_ids),
     )
-    single = [g for g in groups if len(g.post_ids) < 2]
     guests = sorted(
-        (g for g in single if talk[g.group_number] >= _GUEST_MIN_TALK_SECONDS),
+        (
+            g
+            for g in long_enough
+            if len(g.post_ids) < 2 and talk[g.group_number] >= _GUEST_MIN_TALK_SECONDS
+        ),
         key=lambda g: -talk[g.group_number],
     )
+    placed = {g.group_number for g in (*recurring, *guests)}
     short = sorted(
-        (g for g in single if talk[g.group_number] < _GUEST_MIN_TALK_SECONDS),
+        [g for g in groups if g.group_number not in placed] + held_short,
         key=lambda g: -talk[g.group_number],
     )
 
@@ -827,6 +881,7 @@ def _queue_sections(threshold: float) -> _QueueSections:
         default_unknown_group_centroid_floor(),
         suggestion_min_score(),
         suggestion_min_lead(),
+        review_min_talk_seconds(),
     )
     with _queue_sections_lock:
         cached = _queue_sections_cache.get(key)
@@ -1176,7 +1231,8 @@ def api_voices_review_queue() -> flask.Response:
         or any(by_vp_id[i][0].match_status != "review" for i in review_ids)
         or any(by_vp_id[i][0].match_status != "held" for i in held_ids)
         or any(
-            by_vp_id[i][0].match_status not in (None, "unknown")
+            # Short held voices ride along in the short section.
+            by_vp_id[i][0].match_status not in (None, "unknown", "held")
             for group in unknown_groups
             for i in group.voiceprint_ids
         )

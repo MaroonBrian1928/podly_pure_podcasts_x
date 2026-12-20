@@ -1711,3 +1711,23 @@ def test_queue_suggestions_can_sort_newest_first(tmp_path: Path) -> None:
         assert newest == [ids["no_centroid"], ids["sug_edge"], ids["sug"]]
         bad = client.get("/api/voices/review-queue?section=suggestions&sort=loudest")
         assert bad.status_code == 400
+
+
+def test_queue_sends_voices_under_a_minute_to_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.routes import voices_routes
+
+    monkeypatch.setenv("VOICEPRINT_REVIEW_MIN_TALK_SECONDS", "61")
+    app, ids, _feeds = _seed_queue_sections(tmp_path)
+    voices_routes._queue_sections_cache.clear()
+    with app.app_context():
+        client = app.test_client()
+        # Seeded voices have 60 s of clean audio, now under the 61 s floor;
+        # the two recurring voiceprints total 120 s and stay recurring.
+        assert _card_ids(_section(client, "suggestions")) == set()
+        assert ids["sug"] in _card_ids(_section(client, "low_confidence"))
+        assert _card_ids(_section(client, "held")) == set()
+        assert _card_ids(_section(client, "recurring")) == {ids["rec_1"], ids["rec_2"]}
+        short = _card_ids(_section(client, "short"))
+        assert {ids["held"], ids["short"], ids["short_edge"]} <= short

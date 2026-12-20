@@ -723,9 +723,11 @@ function NameableRow({
   const top = rows[0];
   if (!top) return null;
   const episodes = card.kind === 'unknown_group' ? card.episode_count : rows.length;
+  // Total across episodes: that's what decides whether a voice is worth naming.
+  const totalTalk = rows.reduce((sum, row) => sum + row.talk_seconds, 0);
   return (
     <AppearanceItem
-      row={{ ...top, match_status: null, match_score: null }}
+      row={{ ...top, talk_seconds: totalTalk, match_status: null, match_score: null }}
       lead={episodes > 1 ? pluralize(episodes, 'episode') : top.feed_title}
       check={{ player, busy }}
       compact
@@ -1557,7 +1559,7 @@ export default function VoicesPage() {
                   ['recurring', 'Recurring voices', false],
                   ['low_confidence', 'Low-confidence suggestions', true],
                   ['guests', 'Guests, one episode', true],
-                  ['short', 'Short one-off voices', true],
+                  ['short', 'Short voices', true],
                 ] as const
               ).map(([section, title, collapsible]) => (
                 <QueueSection
