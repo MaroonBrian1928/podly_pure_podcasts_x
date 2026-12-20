@@ -1782,7 +1782,44 @@ def api_voices_backfill_status() -> flask.Response:
         return auth_error
     from podcast_processor.voiceprint_backfill import read_status
 
-    return flask.jsonify(read_status(flask.current_app))
+    status = read_status(flask.current_app)
+    status["unmatched"] = _unmatched_episodes(status.get("skipped_posts") or [])
+    return flask.jsonify(status)
+
+
+def _unmatched_episodes(skipped: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Episodes the last backfill skipped that still have no voiceprints."""
+    reasons = {
+        int(item["post_id"]): str(item.get("reason") or "")
+        for item in skipped
+        if isinstance(item, dict) and isinstance(item.get("post_id"), int)
+    }
+    if not reasons:
+        return []
+    with_voices = {
+        int(post_id)
+        for (post_id,) in db.session.query(SpeakerVoiceprint.post_id)
+        .filter(SpeakerVoiceprint.post_id.in_(list(reasons)))
+        .distinct()
+    }
+    rows = (
+        db.session.query(Post.id, Post.guid, Post.title, Feed.id, Feed.title)
+        .join(Feed, Post.feed_id == Feed.id)
+        .filter(Post.id.in_([i for i in reasons if i not in with_voices]))
+        .order_by(Post.release_date.desc(), Post.id.desc())
+        .all()
+    )
+    return [
+        {
+            "post_id": int(post_id),
+            "post_guid": guid,
+            "title": title,
+            "feed_id": int(feed_id),
+            "feed_title": feed_title,
+            "reason": reasons[int(post_id)],
+        }
+        for post_id, guid, title, feed_id, feed_title in rows
+    ]
 
 
 @voices_bp.route("/api/voices/identities/<int:identity_id>", methods=["PATCH"])

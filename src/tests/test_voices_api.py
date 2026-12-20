@@ -1731,3 +1731,64 @@ def test_queue_sends_voices_under_a_minute_to_short(
         assert _card_ids(_section(client, "recurring")) == {ids["rec_1"], ids["rec_2"]}
         short = _card_ids(_section(client, "short"))
         assert {ids["held"], ids["short"], ids["short_edge"]} <= short
+
+
+def test_backfill_status_lists_unmatched_episodes_until_they_have_voices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import podcast_processor.voiceprint_backfill as backfill
+
+    app = _make_voices_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="Skip Feed", rss_url="https://example.com/skip.xml")
+        db.session.add(feed)
+        db.session.flush()
+        posts = []
+        for n in (1, 2):
+            post = Post(
+                feed_id=feed.id,
+                guid=f"skip-{n}",
+                download_url=f"https://example.com/skip{n}.mp3",
+                title=f"Skip {n}",
+                whitelisted=True,
+            )
+            db.session.add(post)
+            db.session.flush()
+            posts.append(post)
+        blob, dim = pack_embedding([1.0, 0.0, 0.0, 0.0])
+        db.session.add(
+            SpeakerVoiceprint(
+                post_id=posts[1].id,
+                speaker_label="SPEAKER_00",
+                model="m",
+                space=CANONICAL_WESPEAKER_SPACE,
+                dim=dim,
+                embedding=blob,
+                source="server",
+                match_status="unknown",
+            )
+        )
+        db.session.commit()
+        skipped = [
+            {"post_id": posts[0].id, "reason": "ambiguous_labels"},
+            {"post_id": posts[1].id, "reason": "ambiguous_labels"},
+        ]
+        monkeypatch.setattr(
+            backfill,
+            "read_status",
+            lambda _app: {"running": False, "done": 0, "skipped_posts": skipped},
+        )
+        first_id, feed_id = posts[0].id, feed.id
+        body = app.test_client().get("/api/voices/backfill").get_json()
+
+    assert body["unmatched"] == [
+        {
+            "post_id": first_id,
+            "post_guid": "skip-1",
+            "title": "Skip 1",
+            "feed_id": feed_id,
+            "feed_title": "Skip Feed",
+            "reason": "ambiguous_labels",
+        }
+    ]

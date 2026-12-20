@@ -91,6 +91,7 @@ def test_backfill_status_counts_done_skip_and_failure(tmp_path, monkeypatch):
         "running": False,
         "done": 1,
         "skipped": {"missing_audio": 1},
+        "skipped_posts": [],
         "failed": 1,
         "current_post": None,
         "total": 3,
@@ -99,6 +100,24 @@ def test_backfill_status_counts_done_skip_and_failure(tmp_path, monkeypatch):
     next_lock = acquire_lock(app)
     assert next_lock is not None
     next_lock.close()
+
+
+def test_backfill_records_episodes_a_reprocess_would_fix(tmp_path, monkeypatch):
+    import podcast_processor.voiceprint_backfill as backfill
+
+    app = Flask(__name__, instance_path=str(tmp_path))
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{tmp_path / 'skips.db'}"
+    db.init_app(app)
+    monkeypatch.setattr(backfill, "eligible_posts", lambda **_kwargs: [1, 2, 3])
+    outcomes = {1: "ambiguous_labels", 2: "voiceprints_off", 3: "no_embeddings"}
+    monkeypatch.setattr(backfill, "backfill_post", lambda pid: outcomes[pid])
+    lock = acquire_lock(app)
+    assert lock is not None
+    result = run_backfill(app, lock)
+    assert result["skipped_posts"] == [
+        {"post_id": 1, "reason": "ambiguous_labels"},
+        {"post_id": 3, "reason": "no_embeddings"},
+    ]
 
 
 # ---------------------------------------------------------------------------

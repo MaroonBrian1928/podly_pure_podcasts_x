@@ -1141,6 +1141,15 @@ export interface VoicesQueueSectionResponse {
   threshold: number;
 }
 
+export interface UnmatchedEpisode {
+  post_id: number;
+  post_guid: string;
+  title: string;
+  feed_id: number;
+  feed_title: string;
+  reason: string;
+}
+
 export const voicesApi = {
   getBackfillStatus: async (): Promise<{
     running: boolean;
@@ -1149,6 +1158,7 @@ export const voicesApi = {
     skipped: Record<string, number>;
     failed: number;
     current_post?: number | null;
+    unmatched?: UnmatchedEpisode[];
   }> => {
     const response = await api.get('/api/voices/backfill');
     return response.data;

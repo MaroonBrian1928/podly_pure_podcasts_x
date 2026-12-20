@@ -7,8 +7,10 @@ import NameAssignForm from '../components/NameAssignForm';
 import { PauseIcon, PlayIcon } from '../components/icons';
 import { useClipPlayer, type ClipPlayerState } from '../hooks/useClipPlayer';
 import {
+  feedsApi,
   samePostConflicts,
   voicesApi,
+  type UnmatchedEpisode,
   type SamePostConflict,
   type SuggestionSort,
   type VoiceAppearance,
@@ -979,6 +981,63 @@ function isSuggestionSection(section: VoiceQueueSection): boolean {
   return section === 'suggestions' || section === 'low_confidence';
 }
 
+/** Episodes the backfill couldn't match; a full reprocess records their voices. */
+function UnmatchedEpisodes({ episodes }: { episodes: UnmatchedEpisode[] }) {
+  const [open, setOpen] = useState(false);
+  const [queued, setQueued] = useState<Set<string>>(() => new Set());
+  if (episodes.length === 0) return null;
+  const reprocess = async (guid: string) => {
+    try {
+      await feedsApi.reprocessPost(guid);
+      setQueued((prev) => new Set(prev).add(guid));
+    } catch {
+      toast.error('Reprocess failed to start');
+    }
+  };
+  return (
+    <div className="text-sm">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="text-gray-600 underline-offset-2 hover:text-gray-900 hover:underline"
+      >
+        {pluralize(episodes.length, 'episode')} couldn't be matched
+      </button>
+      {open && (
+        <ul className="mt-2 divide-y divide-gray-200 rounded-lg border border-gray-200 bg-surface px-4">
+          {episodes.map((episode) => (
+            <li key={episode.post_id} className="flex items-center justify-between gap-3 py-2">
+              <div className="min-w-0">
+                <p className="truncate text-gray-900">
+                  <Link
+                    to={episodeLink(episode.feed_id, episode.post_guid)}
+                    className="hover:text-blue-600 hover:underline"
+                  >
+                    {episode.title}
+                  </Link>
+                </p>
+                <p className="text-xs text-gray-500">{episode.feed_title}</p>
+              </div>
+              {queued.has(episode.post_guid) ? (
+                <span className="shrink-0 text-sm text-gray-600">Queued</span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void reprocess(episode.post_guid)}
+                  className="btn btn-secondary btn-sm shrink-0"
+                >
+                  Reprocess
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 // Suggestion cards carry no clips, and a person's suggestions should not split across pages.
 const SUGGESTION_PAGE_SIZE = 100;
 const PAGE_SIZE = 20;
@@ -1475,6 +1534,7 @@ export default function VoicesPage() {
         </div>
       </div>
 
+      <UnmatchedEpisodes episodes={backfillStatus?.unmatched ?? []} />
 
       <div className="flex items-center gap-2 border-b border-gray-200">
         <button

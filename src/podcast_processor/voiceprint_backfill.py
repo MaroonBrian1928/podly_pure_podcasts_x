@@ -348,6 +348,11 @@ def backfill_post(post_id: int) -> str:
     return "done"
 
 
+# Skips that a full reprocess resolves, since it records voiceprints during
+# transcription instead of matching them to stored labels afterwards.
+REPROCESS_FIXES = frozenset({"ambiguous_labels", "no_embeddings", "no_speakers"})
+
+
 def run_backfill(
     app: Any,
     lock: Any,
@@ -360,6 +365,7 @@ def run_backfill(
         "running": True,
         "done": 0,
         "skipped": {},
+        "skipped_posts": [],
         "failed": 0,
         "current_post": None,
     }
@@ -378,6 +384,10 @@ def run_backfill(
                     else:
                         skipped = status["skipped"]
                         skipped[outcome] = skipped.get(outcome, 0) + 1
+                        if outcome in REPROCESS_FIXES:
+                            status["skipped_posts"].append(
+                                {"post_id": pid, "reason": outcome}
+                            )
                 except Exception:
                     logger.exception("Voiceprint backfill failed for post %s", pid)
                     status["failed"] += 1
