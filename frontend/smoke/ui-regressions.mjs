@@ -240,9 +240,9 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   const listen = page.getByRole('button', { name: /^Play Host in / });
   await listen.first().waitFor();
   check(await listen.count() === 20 && !clipCalls && !catalogueCalls, 'only the first page loads');
-  await page.getByText(/Backfill: 2\/3 done/).waitFor();
+  await page.getByText(/backfill 2\/3/).waitFor();
   const refreshed = page.waitForResponse((r) => r.url().includes('/api/voices/review-queue'));
-  await page.getByText(/Backfill: 3\/3 done/).waitFor();
+  await page.getByText(/backfill \d+\/3/).waitFor({ state: 'detached' });
   await refreshed;
   check(queueCalls === 2 && !catalogueCalls, 'backfill refreshes only the queue on completion');
   await listen.first().click();
@@ -258,9 +258,10 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
       }],
     },
   }));
+  await page.getByRole('button', { name: 'Name', exact: true }).first().click();
   const nameInput = page.getByRole('combobox', { name: 'Speaker name' }).first();
   await nameInput.fill('Manny');
-  await page.getByRole('button', { name: 'Assign & Match' }).first().click();
+  await page.getByRole('button', { name: 'Assign', exact: true }).first().click();
   await page.getByText('Manny would have more than one voice in these episodes.').waitFor();
   check(await page.getByLabel('Same person').count() === 1, 'conflict panel offers a per-episode confirmation');
   await page.getByRole('button', { name: 'Cancel' }).click();
@@ -269,7 +270,7 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   check(await page.getByRole('button', { name: /^Short one-off voices \(0\)$/ }).getAttribute('aria-expanded') === 'false', 'short voices start collapsed');
   check(await page.getByRole('heading', { name: 'Recurring voices (488)' }).count() === 1, 'recurring heading carries its count');
   await page.getByRole('button', { name: 'Next', exact: true }).click();
-  await page.getByText('Unknown voice #21', { exact: true }).waitFor();
+  await page.getByText(/21–40 of \d+/).first().waitFor();
   await page.getByRole('button', { name: 'Catalogue (1)' }).click();
   await page.getByText('Show all 30 appearances').waitFor();
   check(await listen.count() === 10, 'catalogue starts collapsed');

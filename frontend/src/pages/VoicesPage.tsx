@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import { Link } from 'react-router-dom';
@@ -69,17 +69,6 @@ function statusBadgeClass(status: string | null): string {
 
 function showNames(items: { feed_title: string }[]): string[] {
   return [...new Set(items.map((item) => item.feed_title).filter(Boolean))];
-}
-
-// Which show a voice belongs to is the first thing to scan for, so it sits
-// directly under each card heading rather than in clip metadata.
-function ShowLine({ shows, episodes }: { shows: string[]; episodes: number }) {
-  return (
-    <p className="mt-1 text-sm text-gray-800">
-      <span className="font-medium">{shows.length ? shows.join(', ') : 'Unknown show'}</span>
-      <span className="text-gray-500"> · {pluralize(episodes, 'episode')}</span>
-    </p>
-  );
 }
 
 function MatchChip({ status, score }: { status: string | null; score: number | null }) {
@@ -159,10 +148,18 @@ function AppearanceItem({
   row,
   lead,
   check,
+  trailing,
+  after,
+  scoreInMeta = false,
 }: {
   row: AppearanceRow;
   lead?: string;
   check: RowCheck;
+  /** Row actions; replaces the match chip. */
+  trailing?: ReactNode;
+  /** Folds out under the row, aligned with its text. */
+  after?: ReactNode;
+  scoreInMeta?: boolean;
 }) {
   const clip = useAppearanceClips(row.voiceprint_id, check.player);
   const { clips, index, loading, current, playing, play } = clip;
@@ -171,13 +168,13 @@ function AppearanceItem({
     check.onRemove !== undefined &&
     (row.match_status === 'auto' || row.match_status === 'verified');
   const label = playing ? 'Pause' : 'Play';
-  const chip = row.match_status && row.match_status !== 'unknown' ? (
+  const chip = !trailing && row.match_status && row.match_status !== 'unknown' ? (
     <MatchChip status={row.match_status} score={row.match_score} />
   ) : null;
 
   return (
     <li className="py-3">
-      <div className="flex items-start gap-3">
+      <div className="flex flex-wrap items-start gap-x-3 gap-y-2 sm:flex-nowrap">
         <button
           type="button"
           onClick={() => void play()}
@@ -209,6 +206,9 @@ function AppearanceItem({
               formatDate(row.release_date),
               <span className="font-mono">{row.speaker_label}</span>,
               <span className="tabular-nums">{formatSeconds(row.talk_seconds)}</span>,
+              scoreInMeta && row.match_score !== null ? (
+                <span className="tabular-nums">{row.match_score.toFixed(2)}</span>
+              ) : null,
             ]
               .filter(Boolean)
               .map((part, i) => (
@@ -220,6 +220,11 @@ function AppearanceItem({
           </p>
         </div>
         {chip && <div className="hidden shrink-0 pt-0.5 sm:block">{chip}</div>}
+        {trailing && (
+          <div className="flex basis-full flex-wrap items-center gap-1 pl-[5.5rem] sm:basis-auto sm:shrink-0 sm:flex-nowrap sm:pl-0">
+            {trailing}
+          </div>
+        )}
       </div>
 
       {(quote || canReject) && (
@@ -264,6 +269,7 @@ function AppearanceItem({
           </div>
         </div>
       )}
+      {after && <div className="mt-2 space-y-2 sm:pl-[5.5rem]">{after}</div>}
     </li>
   );
 }
@@ -469,179 +475,214 @@ function useAssignFlow(onAssign: AssignHandler, player: ClipPlayerState, busy: b
   return { assign: run, panel };
 }
 
-function ReviewVoiceCard({
+function SuggestionRow({
   card,
   identities,
   player,
   busy,
-  onAssign,
+  assign,
   onReject,
+  showName = false,
 }: {
   card: VoiceReviewCard;
   identities: { id: number; name: string }[];
   player: ClipPlayerState;
   busy: boolean;
-  onAssign: AssignHandler;
+  assign: (ids: number[], name: string) => Promise<boolean>;
   onReject: (voiceprintIds: number[]) => void;
+  showName?: boolean;
 }) {
+  const [naming, setNaming] = useState(false);
   const appearance = card.appearances[0];
-  const { assign, panel } = useAssignFlow(onAssign, player, busy);
-
+  if (!appearance) return null;
+  const name = card.suggested_identity_name;
   return (
-    <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm font-semibold text-gray-900">
-              {card.suggested_identity_name
-                ? `Suggested: ${card.suggested_identity_name}`
-                : 'Needs review'}
-            </h3>
-            <span
-              className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass('review')}`}
-            >
-              review
-              {card.match_score !== null ? ` · ${card.match_score.toFixed(2)}` : ''}
-            </span>
-          </div>
-          {appearance && (
-            <>
-              <ShowLine shows={showNames(card.appearances)} episodes={card.appearances.length} />
-            </>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {card.suggested_identity_name && (
+    <AppearanceItem
+      row={{ ...appearance, match_score: card.match_score }}
+      lead={showName ? (name ?? undefined) : undefined}
+      check={{ player, busy }}
+      scoreInMeta
+      trailing={
+        <>
+          {name && (
             <button
               type="button"
               disabled={busy}
-              onClick={() => void assign(card.voiceprint_ids, card.suggested_identity_name!)}
-              className="btn btn-primary btn-sm min-h-11 sm:min-h-0"
+              onClick={() => void assign(card.voiceprint_ids, name)}
+              className="btn btn-secondary btn-sm"
             >
-              Confirm {card.suggested_identity_name}
+              Confirm
             </button>
           )}
           <button
             type="button"
             disabled={busy}
             onClick={() => onReject(card.voiceprint_ids)}
-            className="btn btn-secondary btn-sm min-h-11 sm:min-h-0"
+            className="btn btn-ghost btn-sm"
           >
-            Not this person
+            Not them
           </button>
-        </div>
-      </div>
-
-      <AppearanceList rows={card.appearances} check={{ player, busy }} initial={1} />
-      {panel}
-      <NameAssignForm
-        identities={identities}
-        voiceprintIds={card.voiceprint_ids}
-        busy={busy}
-        placeholder="Or assign a different name…"
-        submitLabel="Assign"
-        submitClassName="btn btn-secondary btn-sm"
-        onAssign={assign}
-      />
-    </div>
-  );
-}
-
-function HeldVoiceCard({
-  card,
-  identities,
-  player,
-  busy,
-  onAssign,
-}: {
-  card: VoiceHeldCard;
-  identities: { id: number; name: string }[];
-  player: ClipPlayerState;
-  busy: boolean;
-  onAssign: AssignHandler;
-}) {
-  const { assign, panel } = useAssignFlow(onAssign, player, busy);
-
-  return (
-    <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
-      <div>
-        <div className="flex flex-wrap items-center gap-2">
-          <h3 className="text-sm font-semibold text-gray-900">Needs a name</h3>
-          <span
-            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass('held')}`}
+          <button
+            type="button"
+            aria-expanded={naming}
+            onClick={() => setNaming((v) => !v)}
+            className="btn btn-ghost btn-sm"
           >
-            held
-          </span>
-        </div>
-        <ShowLine shows={showNames(card.appearances)} episodes={card.appearances.length} />
-      </div>
+            Other name
+          </button>
+        </>
+      }
+      after={
+        naming ? (
+          <NameAssignForm
+            identities={identities}
+            voiceprintIds={card.voiceprint_ids}
+            busy={busy}
+            placeholder="Name"
+            submitLabel="Assign"
+            submitClassName="btn btn-secondary btn-sm"
+            onAssign={assign}
+          />
+        ) : null
+      }
+    />
+  );
+}
 
-      <AppearanceList rows={card.appearances} check={{ player, busy }} initial={1} />
-      {panel}
-      <NameAssignForm
-        identities={identities}
-        voiceprintIds={card.voiceprint_ids}
-        busy={busy}
-        placeholder="Type a name or pick an existing person…"
-        submitLabel="Assign & Match"
-        submitClassName="btn btn-primary btn-sm"
-        onAssign={assign}
-      />
+/** Every suggestion for one person, so they can be confirmed together. */
+function SuggestionGroup({
+  name,
+  cards,
+  identities,
+  player,
+  busy,
+  onAssign,
+  onReject,
+}: {
+  name: string | null;
+  cards: VoiceReviewCard[];
+  identities: { id: number; name: string }[];
+  player: ClipPlayerState;
+  busy: boolean;
+  onAssign: AssignHandler;
+  onReject: (voiceprintIds: number[]) => void;
+}) {
+  const { assign, panel } = useAssignFlow(onAssign, player, busy);
+  const ids = cards.flatMap((card) => card.voiceprint_ids);
+  const shows = showNames(cards.flatMap((card) => card.appearances));
+  return (
+    <div className="rounded-lg border border-gray-200 bg-surface">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 px-4 py-3">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold text-gray-900">{name ?? 'One episode each'}</h3>
+          <p className="text-xs text-gray-500">
+            {pluralize(cards.length, 'episode')}
+            {shows.length > 0 && <> · {shows.join(', ')}</>}
+          </p>
+        </div>
+        {name && cards.length > 1 && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void assign(ids, name)}
+            className="btn btn-primary btn-sm"
+          >
+            Confirm all ({cards.length})
+          </button>
+        )}
+      </div>
+      <ul className="divide-y divide-gray-200 px-4">
+        {cards.map((card) => (
+          <SuggestionRow
+            key={card.card_id}
+            card={card}
+            identities={identities}
+            player={player}
+            busy={busy}
+            assign={assign}
+            onReject={onReject}
+            showName={name === null}
+          />
+        ))}
+      </ul>
+      {panel && <div className="px-4 pb-4">{panel}</div>}
     </div>
   );
 }
 
-function UnknownGroupCard({
+function groupSuggestions(cards: VoiceReviewCard[]) {
+  const groups = new Map<string, { name: string | null; cards: VoiceReviewCard[] }>();
+  for (const card of cards) {
+    const key = card.suggested_identity_name ?? '';
+    const group = groups.get(key) ?? { name: card.suggested_identity_name, cards: [] };
+    group.cards.push(card);
+    groups.set(key, group);
+  }
+  const sorted = [...groups.values()].sort((a, b) => b.cards.length - a.cards.length);
+  // A one-row box per person is mostly chrome; one-episode people share a block.
+  const multi = sorted.filter((group) => group.cards.length > 1);
+  const singles = sorted.filter((group) => group.cards.length === 1).flatMap((group) => group.cards);
+  return singles.length > 1 ? [...multi, { name: null, cards: singles }] : sorted;
+}
+
+/** A held voice or an unknown voice: one row, with naming folded away. */
+function NameableRow({
   card,
   identities,
   player,
   busy,
   onAssign,
 }: {
-  card: VoiceUnknownGroupCard;
+  card: VoiceHeldCard | VoiceUnknownGroupCard;
   identities: { id: number; name: string }[];
   player: ClipPlayerState;
   busy: boolean;
   onAssign: AssignHandler;
 }) {
   const { assign, panel } = useAssignFlow(onAssign, player, busy);
+  const [open, setOpen] = useState(false);
   const rows = useMemo(
     () => [...card.appearances].sort((a, b) => b.talk_seconds - a.talk_seconds),
     [card.appearances]
   );
-
+  const top = rows[0];
+  if (!top) return null;
+  const episodes = card.kind === 'unknown_group' ? card.episode_count : rows.length;
   return (
-    <div className="rounded-lg border border-gray-200 bg-surface p-4 space-y-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm font-semibold text-gray-900">
-              Unknown voice #{card.group_number}
-            </h3>
-            <span className="inline-flex items-center rounded-full border border-gray-200 bg-gray-100 px-2 py-0.5 text-[11px] font-medium text-gray-600">
-              {pluralize(card.voiceprint_ids.length, 'voiceprint')}
-            </span>
-          </div>
-          <ShowLine shows={showNames(card.appearances)} episodes={card.episode_count} />
-        </div>
-      </div>
-
-      <AppearanceList
-        rows={rows}
-        check={{ player, busy }}
-        initial={3}
-      />
-      {panel}
-      <NameAssignForm
-        identities={identities}
-        voiceprintIds={card.voiceprint_ids}
-        busy={busy}
-        placeholder="Type a name or pick an existing person…"
-        submitLabel="Assign & Match"
-        submitClassName="btn btn-primary btn-sm"
-        onAssign={assign}
-      />
-    </div>
+    <AppearanceItem
+      row={{ ...top, match_status: null, match_score: null }}
+      lead={episodes > 1 ? pluralize(episodes, 'episode') : top.feed_title}
+      check={{ player, busy }}
+      trailing={
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className="btn btn-secondary btn-sm"
+        >
+          Name
+        </button>
+      }
+      after={
+        open ? (
+          <>
+            {rows.length > 1 && (
+              <AppearanceList rows={rows.slice(1)} check={{ player, busy }} initial={4} />
+            )}
+            {panel}
+            <NameAssignForm
+              identities={identities}
+              voiceprintIds={card.voiceprint_ids}
+              busy={busy}
+              placeholder="Name"
+              submitLabel="Assign"
+              submitClassName="btn btn-primary btn-sm"
+              onAssign={assign}
+            />
+          </>
+        ) : null
+      }
+    />
   );
 }
 
@@ -851,6 +892,8 @@ function IdentityCatalogueCard({
   );
 }
 
+// Suggestion cards carry no clips, and a person's suggestions should not split across pages.
+const SUGGESTION_PAGE_SIZE = 100;
 const PAGE_SIZE = 20;
 
 type QueueCard = VoicesQueueSectionResponse['cards'][number];
@@ -886,7 +929,7 @@ function QueueSection({
     queryFn: () =>
       voicesApi.getReviewQueueSection({
         section,
-        limit: PAGE_SIZE,
+        limit: pageSize,
         offset,
         ...(feedId !== null ? { feed_id: feedId } : {}),
       }),
@@ -901,45 +944,47 @@ function QueueSection({
     setOffset(next);
   }
 
-  function renderCard(card: QueueCard) {
-    switch (card.kind) {
-      case 'review':
-        return (
-          <ReviewVoiceCard
-            key={card.card_id}
-            card={card}
-            identities={identities}
-            player={player}
-            busy={busy}
-            onAssign={onAssign}
-            onReject={onReject}
-          />
-        );
-      case 'held':
-        return (
-          <HeldVoiceCard
-            key={card.card_id}
-            card={card}
-            identities={identities}
-            player={player}
-            busy={busy}
-            onAssign={onAssign}
-          />
-        );
-      default:
-        return (
-          <UnknownGroupCard
-            // Membership in the key: a group that gains voices during
-            // review becomes a fresh card instead of keeping the typed name.
-            key={card.voiceprint_ids.join('-')}
-            card={card}
-            identities={identities}
-            player={player}
-            busy={busy}
-            onAssign={onAssign}
-          />
-        );
+  const isSuggestions = section === 'suggestions' || section === 'low_confidence';
+  const pageSize = isSuggestions ? SUGGESTION_PAGE_SIZE : PAGE_SIZE;
+
+  function renderBody(cards: QueueCard[]) {
+    if (isSuggestions) {
+      const reviewCards = cards.filter((card): card is VoiceReviewCard => card.kind === 'review');
+      return (
+        <div className="space-y-3">
+          {groupSuggestions(reviewCards).map((group) => (
+            <SuggestionGroup
+              key={group.name ?? '__singles'}
+              name={group.name}
+              cards={group.cards}
+              identities={identities}
+              player={player}
+              busy={busy}
+              onAssign={onAssign}
+              onReject={onReject}
+            />
+          ))}
+        </div>
+      );
     }
+    return (
+      <ul className="divide-y divide-gray-200 rounded-lg border border-gray-200 bg-surface px-4">
+        {cards.map((card) =>
+          card.kind === 'review' ? null : (
+            <NameableRow
+              // Membership in the key: a group that gains voices during
+              // review becomes a fresh row instead of keeping the typed name.
+              key={card.voiceprint_ids.join('-')}
+              card={card}
+              identities={identities}
+              player={player}
+              busy={busy}
+              onAssign={onAssign}
+            />
+          )
+        )}
+      </ul>
+    );
   }
 
   const headingClass = 'text-sm font-semibold uppercase tracking-wide text-gray-600';
@@ -970,26 +1015,26 @@ function QueueSection({
         <div className="text-sm text-gray-500">None.</div>
       )}
       {open && data && data.cards.length > 0 && (
-        <div className="space-y-3">{data.cards.map(renderCard)}</div>
+        renderBody(data.cards)
       )}
-      {open && (offset > 0 || count > PAGE_SIZE) && (
+      {open && (offset > 0 || count > pageSize) && (
         <nav aria-label={`${title} pages`} className="flex items-center justify-between text-sm">
           <button
             type="button"
             className="text-blue-600 disabled:text-gray-400"
             disabled={!offset}
-            onClick={() => changePage(Math.max(0, offset - PAGE_SIZE))}
+            onClick={() => changePage(Math.max(0, offset - pageSize))}
           >
             Previous
           </button>
           {offset >= count
             ? 'No more voices on this page'
-            : `${offset + 1}–${Math.min(offset + PAGE_SIZE, count)} of ${count}`}
+            : `${offset + 1}–${Math.min(offset + pageSize, count)} of ${count}`}
           <button
             type="button"
             className="text-blue-600 disabled:text-gray-400"
-            disabled={offset + PAGE_SIZE >= count}
-            onClick={() => changePage(offset + PAGE_SIZE)}
+            disabled={offset + pageSize >= count}
+            onClick={() => changePage(offset + pageSize)}
           >
             Next
           </button>
@@ -1262,9 +1307,18 @@ export default function VoicesPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold text-gray-900">Voices</h1>
-          <p className="text-sm text-gray-600">
-            Catalogue speaker identities across shows and resolve review/unknown voiceprints.
-          </p>
+          {summary && (
+            <p className="text-sm text-gray-600 tabular-nums">
+              {pluralize(summary.identity_count, 'person', 'people')} ·{' '}
+              {pluralize(summary.review_count, 'suggestion')} ·{' '}
+              {pluralize(summary.unknown_group_count, 'unknown voice')}
+              {backfillStatus?.running && (
+                <span role="status">
+                  {' '}· backfill {backfillStatus.done}/{backfillStatus.total ?? 0}
+                </span>
+              )}
+            </p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -1286,43 +1340,6 @@ export default function VoicesPage() {
         </div>
       </div>
 
-      {backfillStatus && (backfillStatus.running || backfillStatus.total !== undefined) && (
-        <p className="text-sm text-gray-600" role="status">
-          Backfill: {backfillStatus.done}/{backfillStatus.total ?? 0} done,{' '}
-          {Object.entries(backfillStatus.skipped).map(([reason, count]) => `${reason}: ${count}`).join(', ') || '0 skipped'}, {' '}
-          {backfillStatus.failed} failed
-          {backfillStatus.current_post ? ` · post ${backfillStatus.current_post}` : ''}
-        </p>
-      )}
-
-      {summary && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div className="rounded-lg border border-gray-200 bg-surface px-4 py-3">
-            <div className="text-xs text-gray-500">Known voices</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums text-gray-900">
-              {summary.identity_count}
-            </div>
-          </div>
-          <div className="rounded-lg border border-gray-200 bg-surface px-4 py-3">
-            <div className="text-xs text-gray-500">Review suggestions</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums text-gray-900">
-              {summary.review_count}
-            </div>
-          </div>
-          <div className="rounded-lg border border-gray-200 bg-surface px-4 py-3">
-            <div className="text-xs text-gray-500">Unknown voice groups</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums text-gray-900">
-              {summary.unknown_group_count}
-            </div>
-          </div>
-          <div className="rounded-lg border border-gray-200 bg-surface px-4 py-3">
-            <div className="text-xs text-gray-500">Unmatched voiceprints</div>
-            <div className="mt-1 text-lg font-semibold tabular-nums text-gray-900">
-              {summary.unknown_voiceprint_count}
-            </div>
-          </div>
-        </div>
-      )}
 
       <div className="flex items-center gap-2 border-b border-gray-200">
         <button
