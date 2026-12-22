@@ -3591,7 +3591,7 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
 
     let speaker_cut_anomalies =
         speaker_history::run("anomalies", &conn, &json!({ "post_id": post.id }))
-            .unwrap_or_else(|_| json!([]));
+            .context("compute speaker cut anomalies")?;
 
     let mut stats = json!({
         "speaker_cut_anomalies": speaker_cut_anomalies,
@@ -8927,7 +8927,7 @@ mod tests {
         }
         drop(conn);
 
-        let render = |guid: &str| {
+        let try_render = |guid: &str| {
             render_stats(StatsRenderArgs {
                 db: db_path.clone(),
                 post_guid: guid.to_string(),
@@ -8940,8 +8940,8 @@ mod tests {
                 in_root: dir.path().join("in"),
                 srv_root: dir.path().join("srv"),
             })
-            .unwrap()
         };
+        let render = |guid: &str| try_render(guid).unwrap();
 
         let anomalies = &render("guid-7")["stats"]["speaker_cut_anomalies"];
         assert_eq!(anomalies.as_array().unwrap().len(), 1);
@@ -8954,6 +8954,13 @@ mod tests {
             render("guid-3")["stats"]["speaker_cut_anomalies"],
             serde_json::json!([])
         );
+
+        // An anomaly failure fails the render, so the caller falls back to Python.
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("UPDATE post SET release_date = x'00' WHERE id = 1")
+            .unwrap();
+        assert!(try_render("guid-7").is_err());
     }
 
     #[test]

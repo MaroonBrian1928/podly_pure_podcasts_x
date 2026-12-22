@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import sqlite3
 import struct
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -40,6 +41,14 @@ WRITER_DIFFERENTIAL_CASES = (
     },
     {
         "case_id": "voiceprints_update_matches",
+        "operation": "action",
+        "action": "update_voiceprint_matches",
+        "owner_group": "voiceprints",
+        "owner": "update_voiceprint_matches",
+        "source": "src/app/writer/actions/voiceprints.py:update_voiceprint_matches_action",
+    },
+    {
+        "case_id": "voiceprints_update_matches_reassign",
         "operation": "action",
         "action": "update_voiceprint_matches",
         "owner_group": "voiceprints",
@@ -190,6 +199,7 @@ def _seed_preconditions(pair: WriterParityPair, case_id: str) -> None:
     elif case_id in (
         "voiceprints_name_speaker",
         "voiceprints_update_matches",
+        "voiceprints_update_matches_reassign",
         "voiceprints_assign_identity",
         "voiceprints_assign_conflict",
         "voiceprints_hold",
@@ -268,6 +278,50 @@ def _seed_update_matches_rejection(pair: WriterParityPair) -> None:
     )
 
 
+def _seed_update_matches_reassign(pair: WriterParityPair) -> None:
+    now = "2026-01-01 00:00:00.000000"
+    for identity_id in range(803, 807):
+        _seed_both(
+            pair,
+            "INSERT INTO speaker_identity(id, name, created_at) VALUES (?, ?, ?)",
+            (identity_id, f"Person {identity_id}", now),
+        )
+    for vp_id, identity_id, status in (
+        (921, 803, "auto"),
+        (922, None, "unknown"),
+        (923, 804, "auto"),
+        (924, None, "unknown"),
+        (925, 805, "auto"),
+        (926, 806, "auto"),
+        (927, None, "unknown"),
+        (928, None, "held"),
+    ):
+        _seed_both(
+            pair,
+            """
+            INSERT INTO speaker_voiceprint(
+                id, post_id, speaker_label, model, space, dim, embedding,
+                clean_seconds, source, identity_id, match_score, match_status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                vp_id,
+                pair.manifest.post_ids[1],
+                f"SPEAKER_{vp_id}",
+                "pyannote/speaker-diarization-3.1:speaker-embeddings",
+                "wespeaker-resnet34-lm",
+                4,
+                _sample_embedding_bytes((1.0, 0.0, 0.0, 0.0)),
+                None,
+                "server",
+                identity_id,
+                None,
+                status,
+                now,
+            ),
+        )
+
+
 def _seed_other_feed_voiceprint(pair: WriterParityPair) -> None:
     # A rejection on the deleted show's voiceprint, and a voiceprint on the
     # other show that must survive.
@@ -302,7 +356,37 @@ def _seed_other_feed_voiceprint(pair: WriterParityPair) -> None:
     )
 
 
+_EXTRA_SEEDS: dict[str, Callable[[WriterParityPair], None]] = {
+    "voiceprints_update_matches": _seed_update_matches_rejection,
+    "voiceprints_update_matches_reassign": _seed_update_matches_reassign,
+    "voiceprints_delete_feed": _seed_other_feed_voiceprint,
+}
+
 _GUARD_CASE_PARAMS: dict[str, dict[str, Any]] = {
+    "voiceprints_update_matches_reassign": {
+        "updates": [
+            {
+                "id": vp_id,
+                "identity_id": identity_id,
+                "match_score": 0.9,
+                "match_status": status,
+            }
+            for vp_id, identity_id, status in (
+                # Promotion before the demotion that frees 803.
+                (922, 803, "auto"),
+                (921, 803, "review"),
+                # Demotion first.
+                (923, None, "unknown"),
+                (924, 804, "auto"),
+                # Two labels swap identities.
+                (925, 806, "auto"),
+                (926, 805, "auto"),
+                # 801 is verified on another label; 928 is held.
+                (927, 801, "auto"),
+                (928, 803, "auto"),
+            )
+        ],
+    },
     "voiceprints_assign_conflict": {
         "voiceprint_ids": [911, 912],
         "identity_name": "Host Assigned",
@@ -342,10 +426,8 @@ def build_writer_voiceprints_case(
         item for item in WRITER_DIFFERENTIAL_CASES if item["case_id"] == case_id
     )
     _seed_preconditions(pair, case_id)
-    if case_id == "voiceprints_update_matches":
-        _seed_update_matches_rejection(pair)
-    if case_id == "voiceprints_delete_feed":
-        _seed_other_feed_voiceprint(pair)
+    if extra_seed := _EXTRA_SEEDS.get(case_id):
+        extra_seed(pair)
     post_id = pair.manifest.post_ids[1]
 
     if case_id == "voiceprints_replace_server_voiceprints":

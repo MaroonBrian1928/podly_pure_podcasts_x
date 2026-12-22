@@ -259,6 +259,68 @@ def test_update_matches_downgrades_and_leaves_held_rows(app: Any) -> None:
     assert _state(held) == (None, "held")
 
 
+def _match(vp_id: int, identity_id: int | None, status: str) -> dict[str, Any]:
+    return {
+        "id": vp_id,
+        "identity_id": identity_id,
+        "match_score": 0.9,
+        "match_status": status,
+    }
+
+
+@pytest.mark.parametrize("promotion_first", [True, False])
+@pytest.mark.parametrize("released_to", ["review", "unknown", "other"])
+def test_update_matches_moves_identity_between_labels_in_any_order(
+    app: Any, promotion_first: bool, released_to: str
+) -> None:
+    post_id = _post("a")
+    manny = _identity("Manny")
+    noah = _identity("Noah")
+    old = _vp(post_id, "SPEAKER_00", manny, "auto")
+    new = _vp(post_id, "SPEAKER_01", None, "unknown")
+    release = {
+        "review": _match(old, manny, "review"),
+        "unknown": _match(old, None, "unknown"),
+        "other": _match(old, noah, "auto"),
+    }[released_to]
+    updates = [_match(new, manny, "auto"), release]
+    if not promotion_first:
+        updates.reverse()
+    assert update_voiceprint_matches_action({"updates": updates}) == {"updated": 2}
+    assert _state(new) == (manny, "auto")
+    assert _state(old) == (release["identity_id"], release["match_status"])
+
+
+def test_update_matches_swaps_identities_between_labels(app: Any) -> None:
+    post_id = _post("a")
+    manny = _identity("Manny")
+    noah = _identity("Noah")
+    a = _vp(post_id, "SPEAKER_00", manny, "auto")
+    b = _vp(post_id, "SPEAKER_01", noah, "auto")
+    result = update_voiceprint_matches_action(
+        {"updates": [_match(a, noah, "auto"), _match(b, manny, "auto")]}
+    )
+    assert result == {"updated": 2}
+    assert _state(a) == (noah, "auto")
+    assert _state(b) == (manny, "auto")
+
+
+def test_update_matches_rejected_update_keeps_its_identity(app: Any) -> None:
+    post_id = _post("a")
+    manny = _identity("Manny")
+    noah = _identity("Noah")
+    old = _vp(post_id, "SPEAKER_00", manny, "auto")
+    new = _vp(post_id, "SPEAKER_01", None, "unknown")
+    db.session.add(SpeakerVoiceprintRejection(voiceprint_id=old, identity_id=noah))
+    db.session.flush()
+    result = update_voiceprint_matches_action(
+        {"updates": [_match(new, manny, "auto"), _match(old, noah, "auto")]}
+    )
+    assert result == {"updated": 1, "downgraded_conflicts": 1}
+    assert _state(old) == (manny, "auto")
+    assert _state(new) == (manny, "review")
+
+
 def test_backfill_keeps_held_identity_and_status(app: Any) -> None:
     post_id = _post("a")
     held = _vp(post_id, "SPEAKER_00", None, "held", model=MODEL_B)

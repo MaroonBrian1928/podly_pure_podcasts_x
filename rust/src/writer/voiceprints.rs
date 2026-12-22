@@ -795,6 +795,17 @@ fn name_speaker_voiceprint(
     }))
 }
 
+struct MatchUpdate<'a> {
+    vp_id: i64,
+    post_id: i64,
+    label: String,
+    identity_id: Option<i64>,
+    match_score: Option<f64>,
+    match_status: Option<&'a str>,
+    /// The row holds an identity that this update takes away.
+    releases: bool,
+}
+
 fn update_voiceprint_matches(
     transaction: &Transaction<'_>,
     params: &Map<String, Value>,
@@ -804,8 +815,7 @@ fn update_voiceprint_matches(
         .and_then(Value::as_array)
         .ok_or_else(|| error("invalid_params", "updates must be a list"))?;
 
-    let mut updated: usize = 0;
-    let mut downgraded: usize = 0;
+    let mut accepted: Vec<MatchUpdate> = Vec::with_capacity(updates.len());
     for item in updates {
         let obj = item
             .as_object()
@@ -828,15 +838,16 @@ fn update_voiceprint_matches(
             _ => return Err(error("invalid_params", "invalid match_status")),
         };
 
-        let row: Option<(i64, String, Option<String>)> = transaction
+        let row: Option<(i64, String, Option<String>, Option<i64>)> = transaction
             .query_row(
-                "SELECT post_id, speaker_label, match_status FROM speaker_voiceprint WHERE id=?1",
+                "SELECT post_id, speaker_label, match_status, identity_id
+                 FROM speaker_voiceprint WHERE id=?1",
                 [vp_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(database_error)?;
-        let Some((post_id, label, current_status)) = row else {
+        let Some((post_id, label, current_status, current_identity)) = row else {
             continue;
         };
         if matches!(
@@ -860,20 +871,60 @@ fn update_voiceprint_matches(
                 continue;
             }
         }
-        let mut match_status = match_status;
-        if let (Some(identity), Some("verified" | "auto")) = (identity_id, match_status) {
-            if would_conflict(transaction, post_id, identity, &label)? {
-                match_status = Some("review");
-                downgraded += 1;
-            }
-        }
-        updated += transaction
+        let releases = current_status.as_deref() == Some("auto")
+            && (current_identity != identity_id
+                || !matches!(match_status, Some("verified" | "auto")));
+        accepted.push(MatchUpdate {
+            vp_id,
+            post_id,
+            label,
+            identity_id,
+            match_score,
+            match_status,
+            releases,
+        });
+    }
+
+    // Labels giving up an identity release it first, so the conflict check below
+    // doesn't depend on the order of the updates.
+    for update in accepted.iter().filter(|update| update.releases) {
+        transaction
             .execute(
-                "UPDATE speaker_voiceprint
-                 SET identity_id=?1, match_score=?2, match_status=?3 WHERE id=?4",
-                rusqlite::params![identity_id, match_score, match_status, vp_id],
+                "UPDATE speaker_voiceprint SET match_status=NULL WHERE id=?1",
+                [update.vp_id],
             )
             .map_err(database_error)?;
+    }
+
+    let mut updated: usize = 0;
+    let mut downgraded: usize = 0;
+    for update in &accepted {
+        let mut match_status = update.match_status;
+        let mut conflict = false;
+        if let (Some(identity), Some("verified" | "auto")) = (update.identity_id, match_status) {
+            conflict = would_conflict(transaction, update.post_id, identity, &update.label)?;
+            if conflict {
+                match_status = Some("review");
+            }
+        }
+        // An earlier update in this batch may have verified the row.
+        let changed = transaction
+            .execute(
+                "UPDATE speaker_voiceprint
+                 SET identity_id=?1, match_score=?2, match_status=?3
+                 WHERE id=?4 AND COALESCE(match_status, '') != 'verified'",
+                rusqlite::params![
+                    update.identity_id,
+                    update.match_score,
+                    match_status,
+                    update.vp_id
+                ],
+            )
+            .map_err(database_error)?;
+        updated += changed;
+        if conflict {
+            downgraded += changed;
+        }
     }
 
     let mut result = json!({"updated": updated});

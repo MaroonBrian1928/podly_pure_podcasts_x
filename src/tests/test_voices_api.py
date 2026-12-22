@@ -1347,6 +1347,24 @@ def test_hold_endpoint_holds_verified_row_and_lists_it_in_the_queue(
         assert len(next_page["unknown_groups"]) == 1
 
 
+def test_hold_endpoint_holds_auto_row_and_matching_skips_it(tmp_path: Path) -> None:
+    app, _post_id, manny_id, ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        row = db.session.get(SpeakerVoiceprint, ids[1])
+        assert row is not None
+        row.identity_id = manny_id
+        row.match_status = "auto"
+        db.session.commit()
+        client = app.test_client()
+        res = client.post("/api/voices/hold", json={"voiceprint_ids": [ids[1]]})
+        assert res.status_code == 200
+        assert client.post("/api/voices/match", json={"all": True}).status_code == 200
+        db.session.expire_all()
+        row = db.session.get(SpeakerVoiceprint, ids[1])
+        assert row is not None
+        assert (row.identity_id, row.match_status) == (None, "held")
+
+
 def test_hold_endpoint_maps_mismatch_to_409_and_validates_input(
     tmp_path: Path, monkeypatch
 ) -> None:

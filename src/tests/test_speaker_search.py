@@ -10,7 +10,14 @@ from werkzeug.test import TestResponse
 from app import speaker_search
 from app.auth.service import AuthenticatedUser
 from app.extensions import db
-from app.models import Post, TranscriptSegment, User, UserFeed
+from app.models import (
+    Identification,
+    ModelCall,
+    Post,
+    TranscriptSegment,
+    User,
+    UserFeed,
+)
 from app.routes.speaker_search_routes import speaker_search_bp
 from tests.test_speaker_history import make_app, seed
 
@@ -144,6 +151,63 @@ def test_line_inside_rebuilt_cut_is_cut(
     )
     assert first["cut"] is True and first["approximate"] is False
     assert first["processed_start"] is None and first["audio_url"] is None
+
+
+def test_late_ad_is_rebuilt_from_the_transcript_end(ids: dict[str, int]) -> None:
+    post = db.session.get(Post, ids["post_b"])
+    assert post is not None
+    post.processed_audio_path = "/srv/b.mp3"
+    # The processed file's length: the late ad starts beyond it.
+    post.duration = 960.0
+    call = ModelCall(
+        post_id=post.id,
+        first_segment_sequence_num=0,
+        last_segment_sequence_num=99,
+        model_name="m",
+        prompt="p",
+        status="success",
+    )
+    db.session.add(call)
+    lines = [
+        (100, 200, "ad", True),
+        (200, 300, "ad", True),
+        (300, 400, "ad", True),
+        (1100, 1120, "ad", True),
+        (1120, 1140, "a zebra inside the late ad", True),
+        (1140, 1160, "ad", True),
+        (1300, 1310, "a zebra after the ads", False),
+    ]
+    for number, (start, end, text, is_ad) in enumerate(lines, start=50):
+        segment = TranscriptSegment(
+            post_id=post.id,
+            sequence_num=number,
+            start_time=start,
+            end_time=end,
+            text=text,
+            speaker_label="SPEAKER_00",
+        )
+        db.session.add(segment)
+        db.session.flush()
+        if is_ad:
+            db.session.add(
+                Identification(
+                    transcript_segment_id=segment.id,
+                    model_call_id=call.id,
+                    confidence=0.95,
+                    label="ad",
+                )
+            )
+    db.session.commit()
+
+    rows = speaker_search.search_speaker_speech(ids["alice"], [1], "zebra")
+    by_start = {r["original_start"]: r for r in rows}
+    after = by_start[1300.0]
+    # 300s and 60s of ads, less the 3s fade kept at each edge.
+    assert (after["processed_start"], after["processed_end"]) == (952.0, 962.0)
+    assert after["approximate"] is True and after["cut"] is False
+    inside = by_start[1120.0]
+    assert inside["cut"] is True and inside["approximate"] is False
+    assert inside["processed_start"] is None and inside["audio_url"] is None
 
 
 def test_verified_and_unprocessed_posts_are_not_approximate(

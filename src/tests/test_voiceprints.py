@@ -792,6 +792,21 @@ def test_matching_same_post_duplicate_rule() -> None:
         (10, "review"),
     ]
 
+    # Every auto row of the winning label stays auto, whatever its own score.
+    decs = match_post_voiceprints(
+        [
+            cand(12, "SPEAKER_00", 0.95),
+            cand(13, "SPEAKER_00", 0.90),
+            cand(14, "SPEAKER_01", 0.92),
+        ],
+        gallery,
+    )
+    assert [(d.identity_id, d.match_status) for d in decs] == [
+        (10, "auto"),
+        (10, "auto"),
+        (10, "review"),
+    ]
+
     # Equal scores: the lower voiceprint id keeps the identity.
     decs = match_post_voiceprints(
         [cand(21, "SPEAKER_01", 0.9), cand(20, "SPEAKER_00", 0.9)], gallery

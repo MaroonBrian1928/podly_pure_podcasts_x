@@ -288,8 +288,9 @@ pub fn run(args: MatchArgs) -> Result<Value> {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             // A verified or stored auto label of another speaker keeps the
-            // identity; otherwise the best-scoring candidate (lower id on ties) does.
-            let winner = candidates
+            // identity; otherwise the label of the best-scoring candidate (lower id
+            // on ties) does, on every auto row it has.
+            let winning_label = candidates
                 .iter()
                 .zip(&local)
                 .filter(|(c, d)| {
@@ -303,11 +304,11 @@ pub fn run(args: MatchArgs) -> Result<Value> {
                         .total_cmp(&a.1.match_score.unwrap_or(0.0))
                         .then(a.0.id.cmp(&b.0.id))
                 })
-                .map(|(c, _)| c.id);
+                .map(|(c, _)| c.label.as_str());
             for (candidate, decision) in candidates.iter().zip(&mut local) {
                 if decision.match_status == "auto"
                     && decision.identity_id == Some(identity)
-                    && Some(candidate.id) != winner
+                    && Some(candidate.label.as_str()) != winning_label
                 {
                     decision.match_status = "review";
                 }
@@ -585,6 +586,65 @@ fn group_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_auto_row_of_the_winning_label_stays_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("podly.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE speaker_voiceprint (
+                id INTEGER PRIMARY KEY, post_id INTEGER, speaker_label TEXT, space TEXT,
+                dim INTEGER, embedding BLOB, identity_id INTEGER, match_score REAL,
+                match_status TEXT
+             );
+             CREATE TABLE speaker_voiceprint_rejection (
+                voiceprint_id INTEGER, identity_id INTEGER
+             );",
+        )
+        .unwrap();
+        // Row 1 is the verified gallery; label A has two model rows in post 2.
+        for (id, post, label, cos, identity, status) in [
+            (1, 1, "H", 1.0_f32, Some(10), Some("verified")),
+            (2, 2, "A", 0.95, None, None),
+            (3, 2, "A", 0.90, None, None),
+            (4, 2, "B", 0.92, None, None),
+        ] {
+            let blob: Vec<u8> = [cos, (1.0 - cos * cos).sqrt()]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            conn.execute(
+                "INSERT INTO speaker_voiceprint VALUES (?1, ?2, ?3, 's', 2, ?4, ?5, NULL, ?6)",
+                rusqlite::params![id, post, label, blob, identity, status],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let result = run(MatchArgs {
+            db,
+            post_id: None,
+            rematch_all: false,
+            only_unassigned: false,
+            auto_threshold: 0.80,
+            review_threshold: 0.60,
+            min_margin: 0.10,
+        })
+        .unwrap();
+        let statuses: Vec<(i64, &str)> = result["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                (
+                    d["id"].as_i64().unwrap(),
+                    d["match_status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(statuses, vec![(2, "auto"), (3, "auto"), (4, "review")]);
+    }
 
     #[test]
     fn group_nodes_links_similar_voices_within_one_space() {

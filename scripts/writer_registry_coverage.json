@@ -62,7 +62,7 @@
     "update_job_status": {"parity_case": "action_update_job_status_cancelled_late_update"},
     "update_user_last_active": {"parity_case": "user_update_last_active_timestamp"},
     "update_user_password": {"parity_case": "user_update_password_hash"},
-    "update_voiceprint_matches": {"parity_case": "voiceprints_update_matches"},
+    "update_voiceprint_matches": {"parity_cases": ["voiceprints_update_matches", "voiceprints_update_matches_reassign"]},
     "upsert_discord_user": {"parity_case": "user_upsert_discord_create"},
     "upsert_model_call": {"parity_case": "processor_upsert_model_call_new_precision"},
     "upsert_voiceprints_backfill": {"parity_case": "voiceprints_upsert_backfill"},

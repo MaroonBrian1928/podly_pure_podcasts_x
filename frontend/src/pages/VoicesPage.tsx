@@ -454,16 +454,29 @@ function useAssignFlow(
     ids: number[];
     name: string;
     conflicts: SamePostConflict[];
+    approved: number[];
   } | null>(null);
 
-  const run = async (ids: number[], name: string, allow?: number[]) => {
-    const outcome = await onAssign(ids, name, allow);
+  const isPending = (action: typeof pending, ids: number[], name: string) =>
+    action !== null && action.name === name && action.ids.join() === ids.join();
+
+  // Each request must carry every approval so far: the server checks all
+  // episodes again and knows nothing of earlier attempts.
+  const run = async (ids: number[], name: string, approved: number[]) => {
+    const outcome = await onAssign(ids, name, approved);
+    if (outcome.kind === 'error') {
+      setPending((prev) => (prev && isPending(prev, ids, name) ? { ...prev, approved } : prev));
+      return false;
+    }
     if (outcome.kind === 'ok') onDone?.(ids, name);
     setPending(
-      outcome.kind === 'conflict' ? { ids, name, conflicts: outcome.conflicts } : null
+      outcome.kind === 'conflict' ? { ids, name, conflicts: outcome.conflicts, approved } : null
     );
     return outcome.kind === 'ok';
   };
+
+  const assign = (ids: number[], name: string) =>
+    run(ids, name, pending && isPending(pending, ids, name) ? pending.approved : []);
 
   const leaveOut = () => {
     if (!pending) return;
@@ -478,7 +491,7 @@ function useAssignFlow(
       toast('Nothing left to assign');
       return;
     }
-    void run(remaining, pending.name);
+    void run(remaining, pending.name, pending.approved);
   };
 
   const panel = pending ? (
@@ -488,13 +501,15 @@ function useAssignFlow(
       conflicts={pending.conflicts}
       player={player}
       busy={busy}
-      onRetry={(allow) => void run(pending.ids, pending.name, allow)}
+      onRetry={(allow) =>
+        void run(pending.ids, pending.name, [...new Set([...pending.approved, ...allow])])
+      }
       onLeaveOut={leaveOut}
       onCancel={() => setPending(null)}
     />
   ) : null;
 
-  return { assign: run, panel };
+  return { assign, panel };
 }
 
 type Resolve = (cardIds: string[], label: string) => void;
@@ -797,6 +812,7 @@ function IdentityCatalogueCard({
   const [merging, setMerging] = useState(false);
   const [mergeTargetId, setMergeTargetId] = useState('');
   const [mergeConflicts, setMergeConflicts] = useState<SamePostConflict[] | null>(null);
+  const [mergeApproved, setMergeApproved] = useState<number[]>([]);
 
   const otherIdentities = allIdentities.filter((other) => other.id !== identity.id);
 
@@ -811,16 +827,23 @@ function IdentityCatalogueCard({
     setRenaming(false);
   };
 
-  const runMerge = async (allow?: number[]) => {
+  const resetMergeConflicts = () => {
+    setMergeConflicts(null);
+    setMergeApproved([]);
+  };
+
+  const runMerge = async (allow: number[] = []) => {
     const targetId = Number(mergeTargetId);
     if (!Number.isFinite(targetId) || targetId <= 0) return;
-    const outcome = await onMerge(identity.id, targetId, allow);
+    const approved = [...new Set([...mergeApproved, ...allow])];
+    setMergeApproved(approved);
+    const outcome = await onMerge(identity.id, targetId, approved);
     if (outcome.kind === 'conflict') {
       setMergeConflicts(outcome.conflicts);
       return;
     }
-    setMergeConflicts(null);
     if (outcome.kind === 'ok') {
+      resetMergeConflicts();
       setMerging(false);
       setMergeTargetId('');
     }
@@ -914,7 +937,7 @@ function IdentityCatalogueCard({
             value={mergeTargetId}
             onChange={(e) => {
               setMergeTargetId(e.target.value);
-              setMergeConflicts(null);
+              resetMergeConflicts();
             }}
             className="input text-sm"
           >
@@ -936,7 +959,7 @@ function IdentityCatalogueCard({
             type="button"
             onClick={() => {
               setMerging(false);
-              setMergeConflicts(null);
+              resetMergeConflicts();
             }}
             className="btn btn-secondary btn-sm"
           >
@@ -954,7 +977,7 @@ function IdentityCatalogueCard({
             player={player}
             busy={busy}
             onRetry={(allow) => void runMerge(allow)}
-            onCancel={() => setMergeConflicts(null)}
+            onCancel={resetMergeConflicts}
           />
         </div>
       )}
@@ -1080,18 +1103,36 @@ function QueueSection({
       return next;
     });
   const top = useRef<HTMLElement>(null);
+  const queryClient = useQueryClient();
+  const [advancing, setAdvancing] = useState(false);
+  const isSuggestions = isSuggestionSection(section);
+  const pageSize = isSuggestions ? SUGGESTION_PAGE_SIZE : PAGE_SIZE;
+  const pageKey = ['voices', 'review-queue', section, feedId, offset, sort];
+  const fetchPage = (at: number) =>
+    voicesApi.getReviewQueueSection({
+      section,
+      limit: pageSize,
+      offset: at,
+      ...(isSuggestions ? { sort } : {}),
+      ...(feedId !== null ? { feed_id: feedId } : {}),
+    });
   const { data, isLoading, error, refetch } = useQuery({
-    queryKey: ['voices', 'review-queue', section, feedId, offset, sort],
-    queryFn: () =>
-      voicesApi.getReviewQueueSection({
-        section,
-        limit: pageSize,
-        offset,
-        ...(isSuggestionSection(section) ? { sort } : {}),
-        ...(feedId !== null ? { feed_id: feedId } : {}),
-      }),
+    queryKey: pageKey,
+    queryFn: () => fetchPage(offset),
     enabled: open,
+    // A background refetch would drop handled cards from under the reader.
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
+
+  // Every voice shown so far in this sort order, across pages.
+  const seen = useRef<{ sort: SuggestionSort; ids: Set<number> }>({ sort, ids: new Set() });
+  useEffect(() => {
+    if (seen.current.sort !== sort) seen.current = { sort, ids: new Set() };
+    for (const card of data?.cards ?? []) {
+      for (const id of card.voiceprint_ids) seen.current.ids.add(id);
+    }
+  }, [data, sort]);
 
   if (!collapsible && count === 0 && resolved.size === 0) return null;
 
@@ -1107,8 +1148,40 @@ function QueueSection({
     setOffset(next);
   }
 
-  const isSuggestions = isSuggestionSection(section);
-  const pageSize = isSuggestions ? SUGGESTION_PAGE_SIZE : PAGE_SIZE;
+  // Handled cards may or may not have left the section, and a rematch can take
+  // others with them, so the next offset comes from the server's current list.
+  async function nextPage() {
+    const onPage = new Set(data?.cards.flatMap((card) => card.voiceprint_ids));
+    const allIn = (ids: Set<number>) => (card: QueueCard) =>
+      card.voiceprint_ids.every((id) => ids.has(id));
+    const wasSeen = allIn(seen.current.ids);
+    setAdvancing(true);
+    try {
+      const current = await fetchPage(offset);
+      let at = offset;
+      let page = current;
+      let isPast = allIn(onPage);
+      // An unseen first card means unseen ones may have moved before this offset.
+      while (at > 0 && !(page.cards.length > 0 && wasSeen(page.cards[0]))) {
+        at = Math.max(0, at - pageSize);
+        page = await fetchPage(at);
+        isPast = wasSeen;
+      }
+      const first = page.cards.findIndex((card) => !isPast(card));
+      const next = at + (first === -1 ? page.cards.length : first);
+      const atEnd = next >= page.counts[section];
+      if (atEnd || next === offset) queryClient.setQueryData(pageKey, current);
+      changePage(atEnd ? offset : next);
+    } catch {
+      toast.error('Could not load the next page');
+    } finally {
+      setAdvancing(false);
+    }
+  }
+
+  // The count when this page loaded: handling cards lowers the live count
+  // while the cards after this page are still unseen.
+  const total = Math.max(data?.counts[section] ?? 0, count);
 
   function renderBody(cards: QueueCard[]) {
     if (isSuggestions) {
@@ -1122,7 +1195,7 @@ function QueueSection({
               cards={group.cards}
               identities={identities}
               player={player}
-              busy={busy}
+              busy={busy || advancing}
               onAssign={onAssign}
               onReject={onReject}
               resolved={resolved}
@@ -1143,7 +1216,7 @@ function QueueSection({
               card={card}
               identities={identities}
               player={player}
-              busy={busy}
+              busy={busy || advancing}
               onAssign={onAssign}
               resolved={resolved.get(card.card_id)}
               onResolve={onResolve}
@@ -1192,24 +1265,24 @@ function QueueSection({
       {open && data && data.cards.length > 0 && (
         renderBody(data.cards)
       )}
-      {open && (offset > 0 || count > pageSize) && (
+      {open && (offset > 0 || total > pageSize) && (
         <nav aria-label={`${title} pages`} className="flex items-center justify-between text-sm">
           <button
             type="button"
             className="text-blue-600 disabled:text-gray-400"
-            disabled={!offset}
+            disabled={!offset || advancing}
             onClick={() => changePage(Math.max(0, offset - pageSize))}
           >
             Previous
           </button>
-          {offset >= count
+          {offset >= total
             ? 'No more voices on this page'
-            : `${offset + 1}–${Math.min(offset + pageSize, count)} of ${count}`}
+            : `${offset + 1}–${Math.min(offset + pageSize, total)} of ${total}`}
           <button
             type="button"
             className="text-blue-600 disabled:text-gray-400"
-            disabled={offset + pageSize >= count}
-            onClick={() => changePage(offset + pageSize)}
+            disabled={offset + pageSize >= total || busy || advancing}
+            onClick={() => void nextPage()}
           >
             Next
           </button>
@@ -1354,14 +1427,8 @@ export default function VoicesPage() {
     onError: () => toast.error('Could not remove the name; reload and try again'),
   });
 
-  // Verified names are held for a fresh decision; auto matches are rejected.
-  const removeName = (row: AppearanceRow, name: string) => {
-    if (row.match_status === 'verified') {
-      holdMutation.mutate({ row, name });
-    } else {
-      rejectMutation.mutate({ voiceprint_ids: [row.voiceprint_id] });
-    }
-  };
+  // Held voices wait for an admin; a rejected one could be matched again.
+  const removeName = (row: AppearanceRow, name: string) => holdMutation.mutate({ row, name });
 
   const matchMutation = useMutation({
     mutationFn: (all: boolean) => voicesApi.runMatch(all),

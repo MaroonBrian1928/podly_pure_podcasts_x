@@ -458,13 +458,12 @@ def name_speaker_voiceprint_action(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
-    updates = params.get("updates")
-    if not isinstance(updates, list):
-        raise ValueError("updates must be a list")
+_MatchUpdate = tuple[SpeakerVoiceprint, int | None, float | None, str | None]
 
-    updated = 0
-    downgraded = 0
+
+def _accepted_match_updates(updates: list[Any]) -> list[_MatchUpdate]:
+    """Validate match updates; drop those a verified, held or rejected row refuses."""
+    accepted: list[_MatchUpdate] = []
     for item in updates:
         if not isinstance(item, dict):
             raise ValueError("each match update must be an object")
@@ -497,18 +496,44 @@ def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
             is not None
         ):
             continue
+        accepted.append((row, identity_id, match_score, match_status))
+    return accepted
 
+
+def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
+    updates = params.get("updates")
+    if not isinstance(updates, list):
+        raise ValueError("updates must be a list")
+
+    accepted = _accepted_match_updates(updates)
+
+    # Labels giving up an identity release it first, so the conflict check below
+    # doesn't depend on the order of the updates.
+    for row, identity_id, _, match_status in accepted:
+        if row.match_status in _CONFLICT_STATUSES and (
+            row.identity_id != identity_id or match_status not in _CONFLICT_STATUSES
+        ):
+            row.match_status = None
+    db.session.flush()
+
+    updated = 0
+    downgraded = 0
+    for row, identity_id, match_score, match_status in accepted:
+        # An earlier update in this batch may have verified the row.
+        if row.match_status == "verified":
+            continue
         if (
             identity_id is not None
             and match_status in _CONFLICT_STATUSES
             and _would_conflict(int(row.post_id), identity_id, str(row.speaker_label))
         ):
-            match_status = "review"
+            row.match_status = "review"
             downgraded += 1
+        else:
+            row.match_status = match_status
 
         row.identity_id = identity_id
         row.match_score = match_score
-        row.match_status = match_status
         updated += 1
         db.session.flush()
 

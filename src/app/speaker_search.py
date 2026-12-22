@@ -149,7 +149,10 @@ def _search_python(
 
 def _approximate_unverified(results: list[dict]) -> list[dict]:
     """Play lines in posts whose stored cuts are unverified, using rebuilt cut points."""
-    from app.routes.voices_routes import _removed_windows_for_post
+    from app.routes.voices_routes import (
+        _removed_windows_for_post,
+        _transcript_end_by_post,
+    )
     from podcast_processor.voiceprints import map_original_range_to_processed
 
     pending = [
@@ -168,6 +171,9 @@ def _approximate_unverified(results: list[dict]) -> list[dict]:
         for chunk in _chunks(sorted({int(r["post_id"]) for r in pending}))
         for p in db.session.query(Post).filter(Post.id.in_(chunk)).all()
     }
+    transcript_ends = _transcript_end_by_post(
+        {post_id for post_id, post in posts.items() if post.processed_audio_path}
+    )
     windows_by_post: dict[int, list[tuple[float, float]]] = {}
     for r in pending:
         post_id = int(r["post_id"])
@@ -175,7 +181,9 @@ def _approximate_unverified(results: list[dict]) -> list[dict]:
         if post is None or not post.processed_audio_path:
             continue
         if post_id not in windows_by_post:
-            windows_by_post[post_id] = _removed_windows_for_post(post)
+            windows_by_post[post_id] = _removed_windows_for_post(
+                post, transcript_end_override=transcript_ends.get(post_id)
+            )
         mapped = map_original_range_to_processed(
             float(r["original_start"]),
             float(r["original_end"]),

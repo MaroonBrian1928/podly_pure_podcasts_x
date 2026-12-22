@@ -588,8 +588,9 @@ def match_post_voiceprints(
 
     Within a post at most one label holds an identity as verified or auto. A
     verified or already-stored auto label keeps it; among new claims the highest
-    score wins (ties: lower voiceprint id). Every other claim becomes ``review``
-    with the identity kept as the suggestion.
+    score wins (ties: lower voiceprint id) and every auto row of that label keeps
+    it. Every other claim becomes ``review`` with the identity kept as the
+    suggestion.
     """
     cfg = config or VoiceprintMatchConfig()
     decisions = [
@@ -614,22 +615,23 @@ def match_post_voiceprints(
         held_labels = set(verified_map.get(identity_id, ())) | {
             label for label, _ in auto_map.get(identity_id, ())
         }
-        winner: int | None = None
+        winning_label: str | None = None
         eligible = [
             idx
             for idx in cand_indices
             if not (held_labels - {candidates[idx].speaker_label})
         ]
         if eligible:
-            winner = min(
+            best = min(
                 eligible,
                 key=lambda i: (
                     -(decisions[i].match_score or 0.0),
                     candidates[i].voiceprint_id,
                 ),
             )
+            winning_label = candidates[best].speaker_label
         for idx in cand_indices:
-            if idx == winner:
+            if candidates[idx].speaker_label == winning_label:
                 continue
             decisions[idx] = MatchDecision(
                 voiceprint_id=decisions[idx].voiceprint_id,

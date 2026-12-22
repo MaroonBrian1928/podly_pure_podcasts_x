@@ -280,6 +280,229 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   check(await page.getByText('Episode 30', { exact: true }).count() === 1, 'phone mounts one list');
 });
 
+// A stateful review queue: `left` holds the voices the server no longer lists.
+async function mockVoices(page, { total = 45, onAssign = () => null, identities = [] } = {}) {
+  const left = new Set();
+  const state = { left, queueCalls: 0, assigns: [], holds: [], rejects: [], merges: [] };
+  const voice = (id) => ({
+    voiceprint_id: id, post_title: `Voice ${String(id).padStart(2, '0')}`, post_id: id, post_guid: `voice-${id}`,
+    feed_title: 'Mock Feed', feed_id: 1, speaker_label: 'Host', talk_seconds: 30,
+    match_status: null, match_score: null, release_date: null,
+  });
+  const summary = { identity_count: identities.length, review_count: 0, held_count: 0, unknown_group_count: total, unknown_voiceprint_count: total };
+  await page.route('**/api/voices/backfill', (route) =>
+    route.fulfill({ json: { running: false, done: 0, total: 0, failed: 0, skipped: {} } })
+  );
+  await page.route('**/api/voices', (route) => route.fulfill({ json: { identities, feeds: [], summary } }));
+  await page.route('**/api/voices/review-queue*', (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const section = params.get('section');
+    const offset = Number(params.get('offset'));
+    const open = Array.from({ length: total }, (_, i) => i + 1).filter((id) => !left.has(id));
+    const counts = { suggestions: 0, low_confidence: 0, held: 0, recurring: open.length, guests: 0, short: 0 };
+    let cards = [];
+    if (section === 'recurring') {
+      state.queueCalls++;
+      cards = open.slice(offset, offset + Number(params.get('limit'))).map((id) => ({
+        card_id: `unknown-${id}`, kind: 'unknown_group', group_number: id, voiceprint_ids: [id, id + 1000],
+        appearances: [voice(id)], episode_count: 2, clips: null,
+      }));
+    }
+    return route.fulfill({ json: { section, cards, counts, summary, feeds: [], identities, threshold: 0.8 } });
+  });
+  // One conflicting episode per id; the requested voice is the card's second one.
+  const conflict = (postIds, requested) => ({
+    status: 409,
+    json: {
+      error: 'same_post_conflict',
+      conflicts: postIds.map((id) => ({
+        post_id: id, post_title: `Conflict ${id}`, feed_title: 'Mock Feed', release_date: null,
+        voiceprints: [{ ...voice(requested), identity_name: null, requested: true }],
+      })),
+    },
+  });
+  await page.route('**/api/voices/assign', (route) => {
+    const body = route.request().postDataJSON();
+    state.assigns.push(body);
+    const conflicts = onAssign(body, left);
+    if (conflicts?.length) return route.fulfill(conflict(conflicts, body.voiceprint_ids.at(-1)));
+    return route.fulfill({
+      json: { identity_id: 1, identity_name: body.name, updated: 1, match_summary: { matched: 0, auto: 0, review: 0, unknown: 0 } },
+    });
+  });
+  await page.route('**/api/voices/identities/merge', (route) => {
+    const body = route.request().postDataJSON();
+    state.merges.push(body);
+    const open = [901, 902].filter((id) => !(body.allow_same_post_ids ?? []).includes(id));
+    return route.fulfill(open.length ? conflict(open, 1) : { json: { reassigned: 1 } });
+  });
+  await page.route('**/api/voices/hold', (route) => {
+    state.holds.push(route.request().postDataJSON());
+    return route.fulfill({ json: { held: 1 } });
+  });
+  await page.route('**/api/voices/reject', (route) => {
+    state.rejects.push(route.request().postDataJSON());
+    return route.fulfill({ json: { updated: 1 } });
+  });
+  return state;
+}
+
+const voiceRow = (page, id) => page.locator('li').filter({ has: page.getByRole('link', { name: `Voice ${String(id).padStart(2, '0')}`, exact: true }) }).first();
+const voiceTitles = (page) => page.getByRole('link', { name: /^Voice \d+$/ }).allTextContents();
+
+async function openNameForm(page, id, name) {
+  const row = voiceRow(page, id);
+  await row.getByRole('button', { name: 'Name', exact: true }).click();
+  await row.getByRole('combobox', { name: 'Speaker name' }).fill(name);
+  return row;
+}
+
+async function nameVoice(page, id, name) {
+  const row = await openNameForm(page, id, name);
+  await row.getByRole('button', { name: 'Assign', exact: true }).click();
+  await row.getByText(`Named ${name}`).waitFor({ timeout: 5000 });
+}
+
+async function nextVoicesPage(page, expectedFirst) {
+  await page.getByRole('button', { name: 'Next', exact: true }).click({ timeout: 5000 });
+  await voiceRow(page, expectedFirst).waitFor({ timeout: 5000 }).catch(() => {});
+  await page.waitForTimeout(300);
+  return voiceTitles(page);
+}
+
+await scenario('voices paging after handling cards', { width: 1280, height: 800 }, async (page) => {
+  // "Stays" leaves the card listed; "Rematch" also takes other voices with it.
+  await mockVoices(page, {
+    onAssign: ({ voiceprint_ids: [id], name }, left) => {
+      if (name !== 'Stays') left.add(id);
+      if (name === 'Rematch') for (const other of [4, 5, 6, 7, 8, ...Array.from({ length: 20 }, (_, i) => i + 21)]) left.add(other);
+    },
+  });
+  await page.goto(`${base}/voices`);
+  await voiceRow(page, 1).waitFor();
+  await nameVoice(page, 1, 'Manny');
+  await nameVoice(page, 2, 'Stays');
+  await nameVoice(page, 3, 'Manny');
+  check((await voiceTitles(page)).length === 20, 'handled cards stay in place');
+  let titles = await nextVoicesPage(page, 21);
+  check(titles[0] === 'Voice 21' && titles.length === 20, `Next starts at the first unseen voice (${titles[0]})`);
+  await nameVoice(page, 21, 'Rematch');
+  titles = await nextVoicesPage(page, 41);
+  check(titles.join() === 'Voice 41,Voice 42,Voice 43,Voice 44,Voice 45', `Next finds voices that moved to an earlier page (${titles.join()})`);
+  check(await page.getByRole('button', { name: 'Next', exact: true }).isDisabled(), 'Next stops at the last voice');
+});
+
+await scenario('voices paging when handling shrinks the list to one page', { width: 1280, height: 800 }, async (page) => {
+  await mockVoices(page, { total: 22, onAssign: ({ voiceprint_ids: [id] }, left) => { left.add(id); } });
+  await page.goto(`${base}/voices`);
+  await voiceRow(page, 1).waitFor();
+  await nameVoice(page, 1, 'Manny');
+  await nameVoice(page, 2, 'Manny');
+  await page.getByRole('heading', { name: 'Recurring voices (20)' }).waitFor();
+  const titles = await nextVoicesPage(page, 21);
+  check(titles.join() === 'Voice 21,Voice 22', `Next still reaches the last voices (${titles.join()})`);
+});
+
+await scenario('voices queue keeps handled rows on focus and reconnect', { width: 1280, height: 800 }, async (page) => {
+  const state = await mockVoices(page, { onAssign: ({ voiceprint_ids: [id] }, left) => { left.add(id); } });
+  await page.goto(`${base}/voices`);
+  await voiceRow(page, 1).waitFor();
+  await nameVoice(page, 1, 'Manny');
+  const calls = state.queueCalls;
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('offline'));
+    window.dispatchEvent(new Event('online'));
+  });
+  await page.waitForTimeout(700);
+  check(state.queueCalls === calls && await voiceRow(page, 1).count() === 1, 'focus and reconnect leave the open list alone');
+  await page.getByRole('button', { name: 'Refresh (1 done)' }).click();
+  await voiceRow(page, 1).waitFor({ state: 'detached', timeout: 5000 });
+  check(state.queueCalls === calls + 1, 'Refresh reloads the list');
+});
+
+await scenario('voices same-person approvals add up', { width: 1280, height: 800 }, async (page) => {
+  const state = await mockVoices(page, {
+    onAssign: ({ voiceprint_ids, allow_same_post_ids: allowed = [] }) =>
+      voiceprint_ids.length > 1 ? [901, 902].filter((id) => !allowed.includes(id)) : null,
+  });
+  const allowed = () => (state.assigns.at(-1).allow_same_post_ids ?? []).join();
+  const approveFirst = async (row) => {
+    await row.getByLabel('Same person').first().check({ timeout: 5000 });
+    await row.getByRole('button', { name: 'Assign anyway (1)' }).click();
+    await row.getByRole('link', { name: 'Conflict 901' }).waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(300);
+  };
+  await page.goto(`${base}/voices`);
+  await voiceRow(page, 1).waitFor();
+  let row = await openNameForm(page, 1, 'Manny');
+  const submit = () => row.getByRole('button', { name: 'Assign', exact: true }).click();
+  await submit();
+  await approveFirst(row);
+  check(allowed() === '901', 'the first approval is sent');
+  await approveFirst(row);
+  check(allowed() === '901,902', `a second approval keeps the first (${allowed()})`);
+  row = await openNameForm(page, 2, 'Manny');
+  await submit();
+  await approveFirst(row);
+  await row.getByRole('button', { name: 'Skip these episodes' }).click();
+  await row.getByText('Named Manny').waitFor({ timeout: 5000 });
+  check(allowed() === '901' && state.assigns.at(-1).voiceprint_ids.join() === '2', `skipping keeps earlier approvals (${allowed()})`);
+  row = await openNameForm(page, 3, 'Manny');
+  await submit();
+  await approveFirst(row);
+  await row.getByRole('button', { name: 'Cancel' }).click();
+  await submit();
+  await row.getByLabel('Same person').first().waitFor({ timeout: 5000 });
+  check(allowed() === '', 'cancelling clears the approvals');
+  await approveFirst(row);
+  await row.getByRole('combobox', { name: 'Speaker name' }).fill('Noah');
+  await submit();
+  await row.getByText('Noah would have more than one voice in these episodes.').waitFor({ timeout: 5000 });
+  check(allowed() === '', 'another name clears the approvals');
+});
+
+await scenario('voices catalogue merge and removal', { width: 1280, height: 800 }, async (page) => {
+  const appearance = (id, status) => ({
+    voiceprint_id: id, post_title: `Voice ${id}`, post_id: id, post_guid: `voice-${id}`, feed_title: 'Mock Feed',
+    feed_id: 1, speaker_label: 'Host', talk_seconds: 30, match_status: status, match_score: null, release_date: null,
+  });
+  const person = (id, name, appearances) => ({ id, name, appearance_count: appearances.length, feed_count: 1, total_talk_seconds: 60, appearances });
+  const state = await mockVoices(page, {
+    identities: [person(1, 'Manny', [appearance(11, 'auto'), appearance(12, 'verified')]), person(2, 'Noah', []), person(3, 'Rhea', [])],
+  });
+  await page.goto(`${base}/voices`);
+  await page.getByRole('button', { name: 'Catalogue (3)' }).click();
+  const remove = page.getByRole('button', { name: 'Not this person' });
+  await remove.first().click();
+  await page.waitForTimeout(500);
+  await remove.nth(1).click();
+  await page.waitForTimeout(500);
+  check(
+    state.holds.map((body) => body.voiceprint_ids.join()).join() === '11,12' && state.rejects.length === 0,
+    'removing a name holds auto and verified matches'
+  );
+
+  const allowed = () => (state.merges.at(-1).allow_same_post_ids ?? []).join();
+  const approveFirst = async () => {
+    await page.getByLabel('Same person').first().check({ timeout: 5000 });
+    await page.getByRole('button', { name: 'Assign anyway (1)' }).click();
+    await page.waitForTimeout(500);
+  };
+  const target = page.getByRole('combobox').filter({ hasText: 'Select target identity' });
+  await page.getByRole('button', { name: 'Merge', exact: true }).first().click();
+  await target.selectOption('2');
+  await page.getByRole('button', { name: 'Merge identities' }).click();
+  await approveFirst();
+  await target.selectOption('3');
+  await page.getByRole('button', { name: 'Merge identities' }).click();
+  await page.getByLabel('Same person').first().waitFor({ timeout: 5000 });
+  check(allowed() === '', 'another merge target clears the approvals');
+  await approveFirst();
+  await approveFirst();
+  check(allowed() === '901,902', `merge approvals add up (${allowed()})`);
+});
+
 const openFeed = async (page, title = 'Mock Feed') => {
   await page.goto(`${base}/`);
   await page.getByRole('button', { name: new RegExp(`^${title}`) }).first().click().catch(() => page.getByText(title, { exact: true }).first().click());
