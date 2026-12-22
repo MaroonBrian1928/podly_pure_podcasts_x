@@ -254,6 +254,97 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
   check(await page.getByText('Episode 30', { exact: true }).count() === 1, 'phone mounts one list');
 });
 
+await scenario('voices clip cancelled while loading', { width: 1280, height: 800 }, async (page) => {
+  // A silent 60 s WAV: 8-bit mono at 8 kHz.
+  const samples = 60 * 8000;
+  const wav = Buffer.alloc(44 + samples, 128);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + samples, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(8000, 28);
+  wav.writeUInt16LE(1, 32);
+  wav.writeUInt16LE(8, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(samples, 40);
+
+  await page.addInitScript(() => {
+    window.plays = [];
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      window.plays.push(`${new URL(this.src).pathname}@${this.currentTime}`);
+      return play.call(this);
+    };
+  });
+  const summary = { identity_count: 0, review_count: 0, unknown_group_count: 40, unknown_voiceprint_count: 40 };
+  await page.route('**/api/voices/review-queue*', (route) => {
+    const offset = Number(new URL(route.request().url()).searchParams.get('offset'));
+    const clips = [1, 2].map((n) => ({
+      post_id: n, post_guid: `guid-${n}`, post_title: `Episode ${n}`, feed_title: 'Mock Feed',
+      speaker_label: 'Host', original_start: 30, original_end: 40, processed_start: 30, processed_end: 40,
+      duration_seconds: 10, text: `Clip ${n}`, audio_url: `/api/mock-audio/${n}.wav`, audio_available: true,
+    }));
+    return route.fulfill({ json: { summary, identities: [], review_cards: [], unknown_groups: [{
+      card_id: `unknown-${offset + 1}`, group_number: offset + 1, voiceprint_ids: [offset + 1],
+      appearances: [], episode_count: 1, clips,
+    }] } });
+  });
+  let held = [];
+  let holding = true;
+  await page.route('**/api/mock-audio/*', async (route) => {
+    if (holding) await new Promise((resolve) => held.push(resolve));
+    // The browser drops the request itself when the clip is cancelled.
+    const from = Number(/bytes=(\d+)/.exec(route.request().headers().range ?? '')?.[1] ?? 0);
+    await route.fulfill({
+      status: 206,
+      contentType: 'audio/wav',
+      headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${from}-${wav.length - 1}/${wav.length}` },
+      body: wav.subarray(from),
+    }).catch(() => {});
+  });
+  const release = async () => {
+    holding = false;
+    held.forEach((resolve) => resolve());
+    held = [];
+    await page.waitForTimeout(1000);
+  };
+  const plays = () => page.evaluate(() => window.plays.splice(0));
+  const toasts = () => page.getByText(/Could not play|Browser blocked/).count();
+  const button = (n) => page.getByRole('listitem').filter({ hasText: `Clip ${n}` }).getByRole('button');
+  const clickAndHold = async (n) => {
+    holding = true;
+    const requested = page.waitForRequest(`**/api/mock-audio/${n}.wav`);
+    await button(n).click();
+    await requested;
+  };
+
+  await page.goto(`${base}/voices`);
+  await clickAndHold(1);
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await page.getByText('Unknown voice #21', { exact: true }).waitFor();
+  await release();
+  check((await plays()).length === 0 && await toasts() === 0, 'a clip stopped while loading stays silent');
+
+  await button(1).click();
+  await button(1).filter({ hasText: 'Pause' }).waitFor();
+  check((await plays()).join() === '/api/mock-audio/1.wav@30', 'the stopped clip plays again from its start');
+  await button(1).click();
+
+  await clickAndHold(2);
+  await button(1).click();
+  await release();
+  check((await plays()).join() === '/api/mock-audio/1.wav@30' && await toasts() === 0, 'only the last clip clicked plays');
+
+  await clickAndHold(2);
+  await page.getByRole('link', { name: 'Jobs' }).first().click();
+  await page.waitForURL('**/jobs');
+  await release();
+  check((await plays()).length === 0 && await toasts() === 0, 'leaving the page cancels a loading clip');
+});
+
 const openFeed = async (page, title = 'Mock Feed') => {
   await page.goto(`${base}/`);
   await page.getByRole('button', { name: new RegExp(`^${title}`) }).first().click().catch(() => page.getByText(title, { exact: true }).first().click());

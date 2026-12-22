@@ -298,6 +298,95 @@ def test_openai_transcriber_reconciles_chunk_local_speaker_labels(
     )
 
 
+@pytest.mark.parametrize(
+    ("chunk_embeddings", "expected_labels", "expected_embeddings"),
+    [
+        (
+            [None, None, None],
+            ["SPEAKER_00", "SPEAKER_01"] * 3,
+            None,
+        ),
+        (
+            [
+                {"SPEAKER_00": [1.0, 0.0], "SPEAKER_01": [0.0, 1.0]},
+                {"SPEAKER_00": [0.0, 1.0], "SPEAKER_01": [1.0, 0.0]},
+                {"SPEAKER_00": [1.0, 0.0], "SPEAKER_01": [0.0, 1.0]},
+            ],
+            [
+                "SPEAKER_00",
+                "SPEAKER_01",
+                "SPEAKER_01",
+                "SPEAKER_00",
+                "SPEAKER_00",
+                "SPEAKER_01",
+            ],
+            {"SPEAKER_00": [1.0, 0.0], "SPEAKER_01": [0.0, 1.0]},
+        ),
+        (
+            # The first chunk cannot be linked to the later ones, so its
+            # speakers must not share a label with theirs.
+            [
+                None,
+                {"SPEAKER_00": [1.0, 0.0], "SPEAKER_01": [0.0, 1.0]},
+                {"SPEAKER_00": [0.0, 1.0], "SPEAKER_01": [1.0, 0.0]},
+            ],
+            [
+                "SPEAKER_00",
+                "SPEAKER_01",
+                "SPEAKER_02",
+                "SPEAKER_03",
+                "SPEAKER_03",
+                "SPEAKER_02",
+            ],
+            {"SPEAKER_02": [1.0, 0.0], "SPEAKER_03": [0.0, 1.0]},
+        ),
+    ],
+    ids=["no-embeddings", "all-chunks", "later-chunk-only"],
+)
+def test_transcribe_renumbers_speakers_only_when_embeddings_link_chunks(
+    tmp_path: Path,
+    chunk_embeddings: list[dict[str, list[float]] | None],
+    expected_labels: list[str],
+    expected_embeddings: dict[str, list[float]] | None,
+) -> None:
+    audio_file = tmp_path / "ep.mp3"
+    audio_file.write_bytes(b"audio")
+    chunk_dir = tmp_path / "ep.mp3_parts"
+    chunk_dir.mkdir()
+    chunks = [chunk_dir / f"chunk{i}.mp3" for i in range(len(chunk_embeddings))]
+    for chunk in chunks:
+        chunk.write_bytes(b"chunk")
+    responses: list[dict[str, Any]] = []
+    for embeddings in chunk_embeddings:
+        response: dict[str, Any] = {
+            "segments": [
+                {"start": 0.0, "end": 5.0, "text": "a", "speaker": "SPEAKER_00"},
+                {"start": 5.0, "end": 10.0, "text": "b", "speaker": "SPEAKER_01"},
+            ]
+        }
+        if embeddings is not None:
+            response["speaker_embeddings"] = embeddings
+            response["speaker_embedding_model"] = "model"
+        responses.append(response)
+    transcriber = OpenAIWhisperTranscriber(
+        logging.getLogger("test_voiceprints"),
+        RemoteWhisperConfig(api_key="test-key", diarize=True, speaker_embeddings=True),
+    )
+    transcriber.openai_client = MagicMock()
+    transcriber.openai_client.audio.transcriptions.create.side_effect = responses
+
+    with patch(
+        "podcast_processor.transcribe.split_audio",
+        return_value=[(chunk, i * 10_000) for i, chunk in enumerate(chunks)],
+    ):
+        segments = transcriber.transcribe(str(audio_file))
+
+    assert [seg.speaker_label for seg in segments] == expected_labels
+    assert [seg.start for seg in segments] == [0.0, 5.0, 10.0, 15.0, 20.0, 25.0]
+    payload = transcriber.last_speaker_embeddings
+    assert (payload.embeddings if payload else None) == expected_embeddings
+
+
 def test_reconcile_chunk_speakers_assigns_best_cosine_first() -> None:
     vec_a = [0.82, math.sqrt(1.0 - 0.82**2), 0.0]
     vec_b = [0.99, math.sqrt(1.0 - 0.99**2), 0.0]
@@ -704,6 +793,26 @@ def test_rust_matcher_decisions_match_python_on_same_database(tmp_path: Path) ->
                     assert actual["identity_id"] == decision.identity_id
                     assert actual["match_status"] == decision.match_status
                     assert actual["match_score"] == pytest.approx(decision.match_score)
+                    row = next(r for r in rows if r.id == decision.voiceprint_id)
+                    name = {
+                        alice.id: "Alice",
+                        bob.id: "Bob",
+                        charlie.id: "X",
+                        None: None,
+                    }[decision.identity_id]
+                    assert (
+                        (
+                            actual["post_id"],
+                            actual["speaker_label"],
+                            actual["identity_name"],
+                        )
+                        == (
+                            decision.post_id,
+                            decision.speaker_label,
+                            decision.identity_name,
+                        )
+                        == (row.post_id, row.speaker_label, name)
+                    )
 
 
 def test_matching_thresholds_and_margin() -> None:
@@ -1430,6 +1539,88 @@ def test_writer_rejects_stale_backfill_and_rejected_match(tmp_path: Path) -> Non
 
         assert update(identity.id) == {"updated": 0}
         assert update(other.id) == {"updated": 1}
+
+
+@pytest.mark.parametrize("rust", [False, True], ids=["python", "rust"])
+def test_matcher_result_is_dropped_when_its_rows_changed(
+    tmp_path: Path, rust: bool
+) -> None:
+    from app.writer.actions.voiceprints import update_voiceprint_matches_action
+    from app.writer.client import writer_client
+
+    binary = _rust_tools_bin()
+    if rust and binary is None:
+        pytest.skip("podly_tools binary not built; skipping Rust matcher check")
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        named, first, second = _seed_feed_and_posts(3)
+        alice = SpeakerIdentity(name="Alice")
+        db.session.add(alice)
+        db.session.flush()
+        alice_id = alice.id
+        blob, dim = pack_embedding((1.0, 0.0))
+        for post, identity_id, status in (
+            (named, alice_id, "verified"),
+            (first, None, None),
+            (second, None, None),
+        ):
+            db.session.add(
+                SpeakerVoiceprint(
+                    post_id=post.id,
+                    speaker_label="SPEAKER_00",
+                    model="m",
+                    space="s",
+                    dim=dim,
+                    embedding=blob,
+                    source="server",
+                    identity_id=identity_id,
+                    match_status=status,
+                )
+            )
+        db.session.commit()
+        first_id, second_id = first.id, second.id
+        sent: list[dict[str, Any]] = []
+
+        def relabel_then_write(
+            _name: str, params: dict[str, Any], wait: bool = True
+        ) -> SimpleNamespace:
+            sent.extend(params["updates"])
+            row = SpeakerVoiceprint.query.filter_by(post_id=first_id).one()
+            row.speaker_label = "SPEAKER_07"
+            db.session.commit()
+            data = update_voiceprint_matches_action(params)
+            db.session.commit()
+            return SimpleNamespace(success=True, data=data)
+
+        env = {"PODLY_RUST_VOICEPRINT_MATCH_ENABLED": "true" if rust else "false"}
+        if binary is not None:
+            env["PODLY_RUST_TOOLS_BIN"] = str(binary)
+        with (
+            patch.dict("os.environ", env),
+            patch.object(writer_client, "action", relabel_then_write),
+        ):
+            counts = voiceprints_module.run_matching_all()
+
+        assert counts["auto"] == 2
+        assert counts["updated"] == 1
+        assert [
+            (
+                update["expected_post_id"],
+                update["expected_speaker_label"],
+                update["expected_identity_name"],
+            )
+            for update in sent
+        ] == [(first_id, "SPEAKER_00", "Alice"), (second_id, "SPEAKER_00", "Alice")]
+        assert (
+            SpeakerVoiceprint.query.filter_by(post_id=first_id).one().identity_id
+            is None
+        )
+        assert (
+            SpeakerVoiceprint.query.filter_by(post_id=second_id).one().identity_id
+            == alice_id
+        )
 
 
 def test_rust_grouping_matches_python_on_same_database(tmp_path: Path) -> None:

@@ -228,9 +228,10 @@ def _upsert_single_backfill_item(item: Any, now: datetime) -> None:
         existing.embedding = blob
         existing.clean_seconds = clean_seconds
         existing.source = "backfill"
-        existing.identity_id = identity_id
-        existing.match_score = None
-        existing.match_status = resolved_status
+        if identity_id is not None:
+            existing.identity_id = identity_id
+            existing.match_score = None
+            existing.match_status = resolved_status
         existing.created_at = now
     else:
         db.session.add(
@@ -276,6 +277,44 @@ def _labeled_segments_now(post_id: int) -> list[list[Any]]:
     )
 
 
+def _same_json(left: Any, right: Any) -> bool:
+    """JSON equality with 1 == 1.0; mirrors `same_json` in the Rust writer."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return float(left) == float(right)
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            map(_same_json, left, right, strict=True)
+        )
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _same_json(value, right[key]) for key, value in left.items()
+        )
+    return bool(left == right)
+
+
+def _cut_state_unchanged(post_id: int, guard: dict[str, Any]) -> bool:
+    """True when the post still has the cuts backfill mapped times with."""
+    expected_duration = _optional_finite_float(
+        guard.get("duration"), "require_unchanged.duration"
+    )
+    if "removed_ad_windows" not in guard and "duration" not in guard:
+        return True
+    current = (
+        db.session.query(Post.removed_ad_windows, Post.duration)
+        .filter(Post.id == post_id)
+        .first()
+    )
+    if current is None:
+        return False
+    if "removed_ad_windows" in guard and not _same_json(
+        current[0], guard["removed_ad_windows"]
+    ):
+        return False
+    return "duration" not in guard or _same_json(current[1], expected_duration)
+
+
 def _backfill_guard_holds(guard: Any) -> bool:
     """True when the post still has no voiceprints and the same labelled lines.
 
@@ -317,7 +356,7 @@ def _backfill_guard_holds(guard: Any) -> bool:
         )
         if current_setting != expected_setting:
             return False
-    return True
+    return _cut_state_unchanged(post_id, guard)
 
 
 def upsert_voiceprints_backfill_action(params: dict[str, Any]) -> dict[str, Any]:
@@ -382,6 +421,36 @@ def name_speaker_voiceprint_action(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _match_target_unchanged(
+    item: dict[str, Any], row: SpeakerVoiceprint | None, identity_id: int | None
+) -> bool:
+    """True when the ids still name the rows the decision was computed from.
+
+    SQLite reuses the ids of deleted rows, so an id alone does not prove that.
+    """
+    raw_post_id = item.get("expected_post_id")
+    if isinstance(raw_post_id, bool):
+        raise ValueError("expected_post_id must be an integer or null")
+    expected_post_id = int(raw_post_id) if raw_post_id is not None else None
+    expected_label = item.get("expected_speaker_label")
+    if expected_label is not None and not isinstance(expected_label, str):
+        raise ValueError("expected_speaker_label must be a string or null")
+    expected_name = item.get("expected_identity_name")
+    if expected_name is not None and not isinstance(expected_name, str):
+        raise ValueError("expected_identity_name must be a string or null")
+
+    if row is None:
+        return False
+    if expected_post_id is not None and row.post_id != expected_post_id:
+        return False
+    if expected_label is not None and row.speaker_label != expected_label:
+        return False
+    if identity_id is None:
+        return True
+    identity = db.session.get(SpeakerIdentity, identity_id)
+    return identity is not None and expected_name in (None, identity.name)
+
+
 def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
     updates = params.get("updates")
     if not isinstance(updates, list):
@@ -410,7 +479,8 @@ def update_voiceprint_matches_action(params: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("invalid match_status")
 
         row = db.session.get(SpeakerVoiceprint, vp_id)
-        if row is None or row.match_status == "verified":
+        target_unchanged = _match_target_unchanged(item, row, identity_id)
+        if row is None or not target_unchanged or row.match_status == "verified":
             continue
         # Decisions are computed before this transaction; a rejection made
         # meanwhile must win.

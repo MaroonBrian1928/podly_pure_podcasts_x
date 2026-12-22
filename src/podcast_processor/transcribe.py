@@ -289,6 +289,7 @@ class OpenAIWhisperTranscriber(Transcriber):
         merged_speaker_durations: dict[str, float] = {}
         embedding_model: str | None = None
         next_speaker_number = 0
+        chunk_results: list[tuple[list[Segment], int, dict[str, list[float]]]] = []
 
         for idx, chunk in enumerate(chunks):
             chunk_path, offset = chunk
@@ -311,20 +312,13 @@ class OpenAIWhisperTranscriber(Transcriber):
                 if chunk_payload is not None and chunk_payload.model == embedding_model
                 else {}
             )
-            next_speaker_number = self._reconcile_chunk_speakers(
-                segments,
-                chunk_embeddings,
-                merged_embeddings,
-                merged_speaker_durations,
-                next_speaker_number,
-            )
+            chunk_results.append((segments, offset, chunk_embeddings))
             self.logger.info(
                 "[WHISPER_REMOTE] Chunk %d/%d complete: %d segments",
                 idx + 1,
                 total_chunks,
                 len(segments),
             )
-            all_segments.extend(self.add_offset_to_segments(segments, offset))
             if progress_callback is not None:
                 # Best-effort: never let a UI-only progress hook fail the
                 # actual transcription.
@@ -336,6 +330,19 @@ class OpenAIWhisperTranscriber(Transcriber):
                     )
 
         shutil.rmtree(audio_chunk_path)
+        # Without any embeddings no two chunks can be linked, so renumbering
+        # would only split a speaker the server labelled consistently.
+        has_embeddings = any(embeddings for _, _, embeddings in chunk_results)
+        for segments, offset, chunk_embeddings in chunk_results:
+            if has_embeddings:
+                next_speaker_number = self._reconcile_chunk_speakers(
+                    segments,
+                    chunk_embeddings,
+                    merged_embeddings,
+                    merged_speaker_durations,
+                    next_speaker_number,
+                )
+            all_segments.extend(self.add_offset_to_segments(segments, offset))
         if embedding_model is not None and merged_embeddings:
             self.last_speaker_embeddings = SpeakerEmbeddingPayload(
                 model=embedding_model,

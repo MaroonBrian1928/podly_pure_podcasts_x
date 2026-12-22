@@ -320,6 +320,57 @@ fn parse_labeled_line(value: &Value) -> Option<LabeledLine> {
     ))
 }
 
+/// JSON equality with 1 == 1.0; mirrors `_same_json` in the Python writer.
+fn same_json(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_json(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, x)| b.get(key).is_some_and(|y| same_json(x, y)))
+        }
+        _ => left == right,
+    }
+}
+
+/// True when the post still has the cuts backfill mapped times with.
+fn cut_state_unchanged(
+    transaction: &Transaction<'_>,
+    post_id: i64,
+    guard: &Map<String, Value>,
+) -> Result<bool, RpcError> {
+    let expected_windows = guard.get("removed_ad_windows");
+    let expected_duration = optional_finite_f64(guard, "duration", "require_unchanged.duration")?;
+    if expected_windows.is_none() && !guard.contains_key("duration") {
+        return Ok(true);
+    }
+    let current: Option<(Option<String>, Option<f64>)> = transaction
+        .query_row(
+            "SELECT removed_ad_windows, duration FROM post WHERE id=?1",
+            [post_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(database_error)?;
+    let Some((windows, duration)) = current else {
+        return Ok(false);
+    };
+    if let Some(expected) = expected_windows {
+        let current = match windows {
+            None => Value::Null,
+            Some(raw) => serde_json::from_str(&raw)
+                .map_err(|exc| error("database_error", &exc.to_string()))?,
+        };
+        if !same_json(&current, expected) {
+            return Ok(false);
+        }
+    }
+    Ok(!guard.contains_key("duration") || duration == expected_duration)
+}
+
 /// True when the post still has no voiceprints and the same labelled lines.
 /// Mirrors `_backfill_guard_holds` in the Python writer.
 fn backfill_guard_holds(
@@ -390,7 +441,7 @@ fn backfill_guard_holds(
             return Ok(false);
         }
     }
-    Ok(true)
+    cut_state_unchanged(transaction, post_id, guard)
 }
 
 fn upsert_voiceprints_backfill(
@@ -484,9 +535,11 @@ fn upsert_voiceprints_backfill(
                     embedding=excluded.embedding,
                     clean_seconds=excluded.clean_seconds,
                     source='backfill',
-                    identity_id=excluded.identity_id,
-                    match_score=NULL,
-                    match_status=excluded.match_status,
+                    identity_id=COALESCE(excluded.identity_id, speaker_voiceprint.identity_id),
+                    match_score=CASE WHEN excluded.identity_id IS NULL
+                        THEN speaker_voiceprint.match_score END,
+                    match_status=CASE WHEN excluded.identity_id IS NULL
+                        THEN speaker_voiceprint.match_status ELSE excluded.match_status END,
                     created_at=excluded.created_at",
                 rusqlite::params![
                     post_id,
@@ -586,6 +639,17 @@ fn name_speaker_voiceprint(
     }))
 }
 
+fn optional_str<'a>(map: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, RpcError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        _ => Err(error(
+            "invalid_params",
+            &format!("{key} must be a string or null"),
+        )),
+    }
+}
+
 fn update_voiceprint_matches(
     transaction: &Transaction<'_>,
     params: &Map<String, Value>,
@@ -617,9 +681,21 @@ fn update_voiceprint_matches(
             }
             _ => return Err(error("invalid_params", "invalid match_status")),
         };
+        let expected_post_id = match obj.get("expected_post_id") {
+            None | Some(Value::Null) => None,
+            Some(val) => Some(parse_i64(val).ok_or_else(|| {
+                error(
+                    "invalid_params",
+                    "expected_post_id must be an integer or null",
+                )
+            })?),
+        };
+        let expected_label = optional_str(obj, "expected_speaker_label")?;
+        let expected_name = optional_str(obj, "expected_identity_name")?;
 
         // Decisions are computed before this transaction; a rejection made
-        // meanwhile must win.
+        // meanwhile must win. SQLite reuses the ids of deleted rows, so the
+        // expected values prove the ids still name the same rows.
         let changed = transaction
             .execute(
                 "UPDATE speaker_voiceprint
@@ -627,8 +703,21 @@ fn update_voiceprint_matches(
                  WHERE id=?4 AND COALESCE(match_status, '') != 'verified'
                    AND NOT EXISTS (
                      SELECT 1 FROM speaker_voiceprint_rejection
-                     WHERE voiceprint_id=?4 AND identity_id=?1)",
-                rusqlite::params![identity_id, match_score, match_status, vp_id],
+                     WHERE voiceprint_id=?4 AND identity_id=?1)
+                   AND (?5 IS NULL OR post_id=?5)
+                   AND (?6 IS NULL OR speaker_label=?6)
+                   AND (?1 IS NULL OR EXISTS (
+                     SELECT 1 FROM speaker_identity
+                     WHERE id=?1 AND (?7 IS NULL OR name=?7)))",
+                rusqlite::params![
+                    identity_id,
+                    match_score,
+                    match_status,
+                    vp_id,
+                    expected_post_id,
+                    expected_label,
+                    expected_name
+                ],
             )
             .map_err(database_error)?;
         updated += changed;
@@ -1003,8 +1092,11 @@ mod tests {
         let again = upsert_voiceprints_backfill(&tx, call(1250).as_object().unwrap()).unwrap();
         assert_eq!(again["skipped"], "changed");
 
-        tx.execute("INSERT INTO speaker_voiceprint_rejection VALUES (1, 7)", [])
-            .unwrap();
+        tx.execute_batch(
+            "INSERT INTO speaker_identity VALUES (7, 'Rejected', 'now'), (8, 'Other', 'now');
+             INSERT INTO speaker_voiceprint_rejection VALUES (1, 7);",
+        )
+        .unwrap();
         let update = |identity: i64| {
             json!({"updates": [{"id": 1, "identity_id": identity,
                                 "match_score": 0.9, "match_status": "auto"}]})
@@ -1013,6 +1105,33 @@ mod tests {
         assert_eq!(rejected["updated"], 0);
         let accepted = update_voiceprint_matches(&tx, update(8).as_object().unwrap()).unwrap();
         assert_eq!(accepted["updated"], 1);
+    }
+
+    #[test]
+    fn cut_state_compares_numbers_by_value_and_both_nulls_alike() {
+        let mut conn = test_db();
+        conn.execute_batch(
+            "ALTER TABLE post ADD COLUMN removed_ad_windows JSON;
+             ALTER TABLE post ADD COLUMN duration INTEGER;
+             UPDATE post SET removed_ad_windows='[[10, 20.5]]', duration=90;",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let holds = |guard: Value| cut_state_unchanged(&tx, 1, guard.as_object().unwrap()).unwrap();
+        assert!(holds(json!({})));
+        assert!(holds(
+            json!({"removed_ad_windows": [[10.0, 20.5]], "duration": 90.0})
+        ));
+        assert!(!holds(json!({"removed_ad_windows": [[10.0, 21.0]]})));
+        assert!(!holds(json!({"removed_ad_windows": null})));
+        assert!(!holds(json!({"duration": 90.5})));
+        assert!(!holds(json!({"duration": null})));
+        for stored in ["NULL", "'null'"] {
+            tx.execute_batch(&format!("UPDATE post SET removed_ad_windows={stored}"))
+                .unwrap();
+            assert!(holds(json!({"removed_ad_windows": null})));
+            assert!(!holds(json!({"removed_ad_windows": []})));
+        }
     }
 
     #[test]

@@ -186,7 +186,16 @@ def try_match_voiceprints(
             raise RustSidecarError("voiceprint matcher returned an invalid payload")
         if any(
             not isinstance(item, dict)
-            or not {"id", "identity_id", "match_score", "match_status"} <= item.keys()
+            or not {
+                "id",
+                "post_id",
+                "speaker_label",
+                "identity_id",
+                "identity_name",
+                "match_score",
+                "match_status",
+            }
+            <= item.keys()
             for item in decisions
         ):
             raise RustSidecarError("voiceprint matcher returned invalid decisions")

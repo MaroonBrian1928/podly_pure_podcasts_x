@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 from flask import Flask
 
 from app.extensions import db
@@ -488,6 +489,8 @@ def test_backfill_post_skips_write_when_episode_changed(tmp_path, monkeypatch):
         "post_id": post.id,
         "segments": expected,
         "feed_voiceprints_enabled": None,
+        "removed_ad_windows": [[18.2, 19.8]],
+        "duration": 100,
     }
     assert matched == []
 
@@ -675,3 +678,118 @@ def test_eligible_posts_are_newest_release_first(tmp_path, monkeypatch):
         db.session.commit()
 
         assert backfill.eligible_posts() == [new.id, middle.id, old.id, undated.id]
+
+
+def _reprocess(post_id: int, *, windows: list[list[float]], label: str) -> None:
+    """Replace the transcript and cuts as a finished reprocess leaves them."""
+    TranscriptSegment.query.filter_by(post_id=post_id).delete()
+    db.session.add(
+        TranscriptSegment(
+            post_id=post_id,
+            sequence_num=0,
+            start_time=20.0,
+            end_time=38.0,
+            text="x",
+            speaker_label=label,
+        )
+    )
+    Post.query.filter_by(id=post_id).update(
+        {"removed_ad_windows": windows, "duration": 90}
+    )
+    db.session.commit()
+
+
+def _run_backfill_with_real_writer(
+    tmp_path: Path, monkeypatch, *, remote, during_wait=None, during_remote=None
+) -> tuple[str, list[str]]:
+    from app.writer.actions.voiceprints import upsert_voiceprints_backfill_action
+
+    app = _make_app(tmp_path)
+    audio = tmp_path / "processed.mp3"
+    audio.write_bytes(b"x")
+
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = _seed_post(
+            feed, 1, audio=audio, removed_ad_windows=[[18.2, 19.8]], duration=100
+        )
+        db.session.commit()
+        post_id = post.id
+
+        class FakeTranscriber:
+            def __init__(self, _logger, _config):
+                self.last_speaker_embeddings = None
+
+            def diarize_with_embeddings(self, path):
+                if during_remote is not None:
+                    during_remote(post_id)
+                return remote, SimpleNamespace(
+                    model="m", embeddings={"SPEAKER_00": [3.0, 4.0]}
+                )
+
+        def write(_name, params, wait=True):
+            data = upsert_voiceprints_backfill_action(params)
+            db.session.commit()
+            return SimpleNamespace(success=True, data=data)
+
+        monkeypatch.setattr(backfill, "OpenAIWhisperTranscriber", FakeTranscriber)
+        monkeypatch.setattr(backfill.writer_client, "action", write)
+        monkeypatch.setattr(
+            backfill, "run_matching_for_post", lambda post_id, logger: None
+        )
+        monkeypatch.setattr(
+            backfill,
+            "_wait_for_idle",
+            lambda: during_wait(post_id) if during_wait is not None else None,
+        )
+        monkeypatch.setattr(
+            backfill.runtime_config,
+            "whisper",
+            RemoteWhisperConfig(
+                api_key="k",
+                base_url="http://remote.invalid",
+                diarize=True,
+                speaker_embeddings=True,
+            ),
+            raising=False,
+        )
+        outcome = backfill.backfill_post(post_id)
+        labels = [vp.speaker_label for vp in SpeakerVoiceprint.query.all()]
+    return outcome, labels
+
+
+def test_backfill_post_maps_the_episode_as_it_is_after_the_wait(tmp_path, monkeypatch):
+    # The 20-38s turn sits at 10-28s in the audio once 10s are cut before it.
+    outcome, labels = _run_backfill_with_real_writer(
+        tmp_path,
+        monkeypatch,
+        remote=[_remote(10, 28, "SPEAKER_00")],
+        during_wait=lambda post_id: _reprocess(
+            post_id, windows=[[5.0, 15.0]], label="NEW"
+        ),
+    )
+    assert (outcome, labels) == ("done", ["NEW"])
+
+
+@pytest.mark.parametrize(
+    "change", [{"removed_ad_windows": [[5.0, 15.0]]}, {"duration": 90}, {}]
+)
+def test_backfill_post_skips_write_when_cuts_changed_during_the_upload(
+    tmp_path, monkeypatch, change
+):
+    def recut(post_id: int) -> None:
+        if change:
+            Post.query.filter_by(id=post_id).update(change)
+            db.session.commit()
+
+    outcome, labels = _run_backfill_with_real_writer(
+        tmp_path,
+        monkeypatch,
+        remote=[_remote(0, 18, "SPEAKER_00")],
+        during_remote=recut,
+    )
+    expected = ("changed_during_backfill", []) if change else ("done", ["HOST"])
+    assert (outcome, labels) == expected

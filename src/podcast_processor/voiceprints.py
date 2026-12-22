@@ -9,8 +9,11 @@ import os
 import struct
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+
+from sqlalchemy import inspect
+from sqlalchemy.orm import joinedload
 
 CANONICAL_WESPEAKER_SPACE = "wespeaker-resnet34-lm"
 
@@ -84,6 +87,11 @@ class MatchDecision:
     identity_id: int | None
     match_score: float | None
     match_status: str
+    # What the ids referred to when read; the writer skips the update if that
+    # changed.
+    post_id: int | None = None
+    speaker_label: str | None = None
+    identity_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -657,6 +665,11 @@ def _voiceprint_row_to_vector(row: Any) -> tuple[float, ...] | None:
         return None
 
 
+def _with_identity(model: Any) -> Any:
+    """Loader option reading each row and its identity's name in one snapshot."""
+    return joinedload(inspect(model).relationships["identity"].class_attribute)
+
+
 def _load_rejections(session: Any, model: Any) -> dict[int, set[int]]:
     rejected: dict[int, set[int]] = defaultdict(set)
     for row in session.query(model).all():
@@ -683,6 +696,11 @@ def _run_matching_for_rows(
         lambda: defaultdict(list)
     )
     candidates_by_post: dict[int, list[MatchCandidate]] = defaultdict(list)
+    identity_names = {
+        int(row.identity_id): str(row.identity.name)
+        for row in all_rows
+        if row.identity_id is not None and row.identity is not None
+    }
 
     for row in all_rows:
         vec = _voiceprint_row_to_vector(row)
@@ -750,7 +768,18 @@ def _run_matching_for_rows(
             rejected_by_voiceprint=rejected_by_voiceprint,
         )
         for cand, decision in zip(post_candidates, post_decisions, strict=True):
-            all_decisions.append(decision)
+            all_decisions.append(
+                replace(
+                    decision,
+                    post_id=cand.post_id,
+                    speaker_label=cand.speaker_label,
+                    identity_name=(
+                        identity_names.get(decision.identity_id)
+                        if decision.identity_id is not None
+                        else None
+                    ),
+                )
+            )
             counts["matched"] += 1
             if decision.match_status in counts:
                 counts[decision.match_status] += 1
@@ -783,6 +812,9 @@ def _persist_match_decisions(decisions: Sequence[MatchDecision]) -> int:
                 "identity_id": d.identity_id,
                 "match_score": d.match_score,
                 "match_status": d.match_status,
+                "expected_post_id": d.post_id,
+                "expected_speaker_label": d.speaker_label,
+                "expected_identity_name": d.identity_name,
             }
             for d in batch
         ]
@@ -833,6 +865,9 @@ def _try_rust_match(
             identity_id=row["identity_id"],
             match_score=row["match_score"],
             match_status=row["match_status"],
+            post_id=int(row["post_id"]),
+            speaker_label=row["speaker_label"],
+            identity_name=row["identity_name"],
         )
         for row in payload["decisions"]
     ]
@@ -866,6 +901,7 @@ def run_matching_for_post(
 
     all_rows = (
         db.session.query(SpeakerVoiceprint)
+        .options(_with_identity(SpeakerVoiceprint))
         .order_by(SpeakerVoiceprint.post_id, SpeakerVoiceprint.id)
         .all()
     )
@@ -931,6 +967,7 @@ def run_matching_all(
 
     all_rows = (
         db.session.query(SpeakerVoiceprint)
+        .options(_with_identity(SpeakerVoiceprint))
         .order_by(SpeakerVoiceprint.post_id, SpeakerVoiceprint.id)
         .all()
     )

@@ -250,6 +250,18 @@ fn start_transcription_replace_inner(
     transaction
         .execute("DELETE FROM transcript_segment WHERE post_id=?1", [post_id])
         .map_err(database_error)?;
+    // Voiceprints are keyed by speaker labels, which the new transcript reuses
+    // for other people.
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN
+             (SELECT id FROM speaker_voiceprint WHERE post_id=?1)",
+            [post_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute("DELETE FROM speaker_voiceprint WHERE post_id=?1", [post_id])
+        .map_err(database_error)?;
     transaction
         .execute(
             "UPDATE post SET transcript_word_timestamps='null' WHERE id=?1",
@@ -1016,6 +1028,10 @@ mod tests {
                     id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL,
                     model_call_id INTEGER,label TEXT NOT NULL,start_time REAL NOT NULL,
                     end_time REAL NOT NULL
+                 );
+                 CREATE TABLE speaker_voiceprint(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL);
+                 CREATE TABLE speaker_voiceprint_rejection(
+                    voiceprint_id INTEGER NOT NULL,identity_id INTEGER NOT NULL
                  );
                  INSERT INTO post VALUES (1,NULL);",
             )
