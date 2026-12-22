@@ -100,6 +100,15 @@ WRITER_DIFFERENTIAL_CASES = (
         "source": "src/app/writer/actions/processor.py",
     },
     {
+        "case_id": "processor_start_transcription_replace_clears_voiceprints",
+        "operation": "action",
+        "action": "start_transcription_replace",
+        "owner": "start_transcription_replace",
+        "owner_group": "processor",
+        "source": "src/app/writer/actions/processor.py",
+        "semantics": "voiceprints_cleared",
+    },
+    {
         "case_id": "processor_insert_transcript_segments_large_precision",
         "operation": "action",
         "action": "insert_transcript_segments",
@@ -421,6 +430,10 @@ def _params_for_case(case_id: str, pair: WriterParityPair) -> dict[str, Any]:
             "post_id": manifest.post_ids[0],
             "model_call_id": 601,
         },
+        "processor_start_transcription_replace_clears_voiceprints": lambda: {
+            "post_id": manifest.post_ids[0],
+            "model_call_id": 601,
+        },
         "processor_insert_transcript_segments_large_precision": lambda: {
             "post_id": manifest.post_ids[1],
             "segments": _bulk_segments(),
@@ -600,6 +613,31 @@ def _seed_delete_target(pair: WriterParityPair) -> None:
             connection.executemany(sql, rows)
 
 
+def _seed_voiceprints(pair: WriterParityPair) -> None:
+    """One voiceprint with a rejection on each post."""
+    for backend in (pair.python, pair.rust):
+        with sqlite3.connect(backend.db_path) as connection:
+            connection.execute(
+                "INSERT INTO speaker_identity(id,name,created_at) VALUES (?,?,?)",
+                (801, "Host Alice", "2026-01-01 00:00:00"),
+            )
+            for voiceprint_id, post_id in zip(
+                (911, 912), pair.manifest.post_ids, strict=True
+            ):
+                connection.execute(
+                    """INSERT INTO speaker_voiceprint(
+                        id,post_id,speaker_label,model,space,dim,embedding,source,
+                        created_at
+                    ) VALUES (?,?,'SPEAKER_00','m','s',1,x'0000803f','server',?)""",
+                    (voiceprint_id, post_id, "2026-01-01 00:00:00"),
+                )
+                connection.execute(
+                    "INSERT INTO speaker_voiceprint_rejection(voiceprint_id,identity_id) "
+                    "VALUES (?,801)",
+                    (voiceprint_id,),
+                )
+
+
 def _seed_retry_model_call(pair: WriterParityPair) -> None:
     for backend in (pair.python, pair.rust):
         with sqlite3.connect(backend.db_path) as connection:
@@ -667,6 +705,8 @@ def build_writer_processor_case(
         _seed_raw_word_timestamps(pair)
     if case_id == "processor_upsert_model_call_retry_reuses_failed_row":
         _seed_retry_model_call(pair)
+    if case_id == "processor_start_transcription_replace_clears_voiceprints":
+        _seed_voiceprints(pair)
     params = _params_for_case(case_id, pair)
     rust_params = dict(params)
     python_params = dict(params)
@@ -1045,6 +1085,16 @@ def assert_writer_processor_parity(  # noqa: PLR0912 - action-specific parity br
                 assert connection.execute(
                     "SELECT status,last_segment_sequence_num,response FROM model_call WHERE id=601"
                 ).fetchone() == ("success", -1, "0 segments transcribed.")
+    elif semantics == "voiceprints_cleared":
+        assert python_data == rust_result
+        for backend in (pair.python, pair.rust):
+            with sqlite3.connect(backend.db_path) as connection:
+                assert connection.execute(
+                    "SELECT id FROM speaker_voiceprint"
+                ).fetchall() == [(912,)]
+                assert connection.execute(
+                    "SELECT voiceprint_id FROM speaker_voiceprint_rejection"
+                ).fetchall() == [(912,)]
     elif semantics == "identification_batch":
         assert (
             observation["python_results"]

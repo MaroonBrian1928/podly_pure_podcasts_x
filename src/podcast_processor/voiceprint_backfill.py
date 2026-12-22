@@ -272,6 +272,10 @@ def _remote_speakers(transcriber: Any, audio_path: Path) -> tuple[Sequence[Any],
 
 
 def backfill_post(post_id: int) -> str:
+    # The wait can be long, and the episode can be reprocessed or its show
+    # switched off meanwhile, so nothing is read before it ends.
+    _wait_for_idle()
+    db.session.expire_all()
     post = db.session.get(Post, post_id)
     if (
         post is None
@@ -291,7 +295,15 @@ def backfill_post(post_id: int) -> str:
     )
     if not segments:
         return "no_speakers"
-    transcript_fingerprint = labeled_transcript_fingerprint(segments)
+    require_unchanged = {
+        "post_id": post_id,
+        "segments": labeled_transcript_fingerprint(segments),
+        "feed_voiceprints_enabled": (
+            post.feed.voiceprints_enabled if post.feed is not None else None
+        ),
+        "removed_ad_windows": post.removed_ad_windows,
+        "duration": post.duration,
+    }
     audio_path, mapped, skip_reason = _prepare_audio(post, segments)
     if skip_reason:
         return skip_reason
@@ -301,13 +313,6 @@ def backfill_post(post_id: int) -> str:
         return "remote_not_configured"
     config = whisper.model_copy(update={"diarize": True, "speaker_embeddings": True})
     transcriber = OpenAIWhisperTranscriber(logger, config)
-    _wait_for_idle()
-    # The wait can be long; a show switched off meanwhile must not be uploaded.
-    db.session.expire_all()
-    post = db.session.get(Post, post_id)
-    if post is None or not feed_voiceprints_enabled(post.feed, _voiceprints_default()):
-        return "voiceprints_off"
-    feed_override = post.feed.voiceprints_enabled if post.feed is not None else None
     remote_segments, payload = _remote_speakers(transcriber, audio_path)
     if payload is None:
         return "no_embeddings"
@@ -330,14 +335,7 @@ def backfill_post(post_id: int) -> str:
         )
     result = writer_client.action(
         "upsert_voiceprints_backfill",
-        {
-            "items": items,
-            "require_unchanged": {
-                "post_id": post_id,
-                "segments": transcript_fingerprint,
-                "feed_voiceprints_enabled": feed_override,
-            },
-        },
+        {"items": items, "require_unchanged": require_unchanged},
         wait=True,
     )
     if not result or not result.success:

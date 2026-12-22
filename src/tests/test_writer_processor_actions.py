@@ -9,6 +9,8 @@ from app.models import (
     Identification,
     ModelCall,
     Post,
+    SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
     TranscriptSegment,
 )
 from app.writer.actions.processor import (
@@ -154,6 +156,49 @@ def test_retry_start_clears_partial_transcript_rows(app) -> None:
     db.session.commit()
 
     assert TranscriptSegment.query.filter_by(post_id=post.id).count() == 0
+
+
+def test_start_transcription_replace_clears_only_that_posts_voiceprints(app) -> None:
+    post = _create_post()
+    other = Post(
+        feed_id=post.feed_id,
+        guid="other-guid",
+        download_url="https://example.com/other.mp3",
+        title="Other",
+    )
+    db.session.add(other)
+    db.session.flush()
+    rows = [
+        SpeakerVoiceprint(
+            post_id=post_id,
+            speaker_label="SPEAKER_00",
+            model=source,
+            space="s",
+            dim=1,
+            embedding=b"\x00\x00\x80\x3f",
+            source=source,
+        )
+        for post_id, source in (
+            (post.id, "server"),
+            (post.id, "backfill"),
+            (other.id, "server"),
+        )
+    ]
+    db.session.add_all(rows)
+    db.session.flush()
+    db.session.add_all(
+        SpeakerVoiceprintRejection(voiceprint_id=row.id, identity_id=7) for row in rows
+    )
+    db.session.commit()
+    kept_id = rows[2].id
+
+    start_transcription_replace_action({"post_id": post.id})
+    db.session.commit()
+
+    assert [vp.id for vp in SpeakerVoiceprint.query.all()] == [kept_id]
+    assert [r.voiceprint_id for r in SpeakerVoiceprintRejection.query.all()] == [
+        kept_id
+    ]
 
 
 def test_finish_transcription_replace_from_artifact_normalizes_and_finishes(

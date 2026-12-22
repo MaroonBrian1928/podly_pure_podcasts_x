@@ -9,12 +9,23 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from app.writer.actions.voiceprints import time_ms
 from app.writer.protocol import WriteCommand, WriteCommandType
 from tests.writer_parity_fixtures import WriterParityPair
 
 _VARIABLE_TIME = "<nondeterministic:timestamp>"
 
-WRITER_DIFFERENTIAL_CASES = (
+# case_id -> (stored windows JSON text, stored duration, guard windows, guard duration)
+_CUT_GUARD_CASES: dict[str, tuple[str | None, float | None, Any, Any]] = {
+    "voiceprints_backfill_same_cuts": ("[[10, 20.5]]", 90, [[10.0, 20.5]], 90.0),
+    "voiceprints_backfill_sql_null_cuts": (None, None, None, None),
+    "voiceprints_backfill_json_null_cuts": ("null", 90.5, None, 90.5),
+    "voiceprints_backfill_changed_cuts": ("[[10, 20.5]]", 90, [[10.0, 21.0]], 90),
+    "voiceprints_backfill_cuts_appeared": ("[]", 90, None, 90),
+    "voiceprints_backfill_changed_duration": (None, 90, None, 90.5),
+}
+
+WRITER_DIFFERENTIAL_CASES: tuple[dict[str, Any], ...] = (
     {
         "case_id": "voiceprints_replace_server_voiceprints",
         "operation": "action",
@@ -123,6 +134,81 @@ WRITER_DIFFERENTIAL_CASES = (
         "owner": "delete_feed_voiceprints",
         "source": "src/app/writer/actions/voiceprints.py:delete_feed_voiceprints_action",
     },
+    {
+        "case_id": "voiceprints_update_matches_stale",
+        "operation": "action",
+        "action": "update_voiceprint_matches",
+        "owner_group": "voiceprints",
+        "owner": "update_voiceprint_matches",
+        "source": "src/app/writer/actions/voiceprints.py:update_voiceprint_matches_action",
+        # 801 is verified on 912's label, so the one accepted update is downgraded.
+        "expected_result": {"updated": 1, "downgraded_conflicts": 1},
+        "expected_matches": {911: (801, 0.91, "review"), 912: (801, None, "verified")},
+    },
+    {
+        "case_id": "voiceprints_backfill_keeps_identity",
+        "operation": "action",
+        "action": "upsert_voiceprints_backfill",
+        "owner_group": "voiceprints",
+        "owner": "upsert_voiceprints_backfill",
+        "source": "src/app/writer/actions/voiceprints.py:upsert_voiceprints_backfill_action",
+        "expected_result": {"upserted": 2},
+        "expected_matches": {911: (802, 0.58, "review"), 912: (802, None, "auto")},
+    },
+    {
+        "case_id": "voiceprints_backfill_same_cuts",
+        "operation": "action",
+        "action": "upsert_voiceprints_backfill",
+        "owner_group": "voiceprints",
+        "owner": "upsert_voiceprints_backfill",
+        "source": "src/app/writer/actions/voiceprints.py:upsert_voiceprints_backfill_action",
+        "expected_result": {"upserted": 1},
+    },
+    {
+        "case_id": "voiceprints_backfill_sql_null_cuts",
+        "operation": "action",
+        "action": "upsert_voiceprints_backfill",
+        "owner_group": "voiceprints",
+        "owner": "upsert_voiceprints_backfill",
+        "source": "src/app/writer/actions/voiceprints.py:upsert_voiceprints_backfill_action",
+        "expected_result": {"upserted": 1},
+    },
+    {
+        "case_id": "voiceprints_backfill_json_null_cuts",
+        "operation": "action",
+        "action": "upsert_voiceprints_backfill",
+        "owner_group": "voiceprints",
+        "owner": "upsert_voiceprints_backfill",
+        "source": "src/app/writer/actions/voiceprints.py:upsert_voiceprints_backfill_action",
+        "expected_result": {"upserted": 1},
+    },
+    {
+        "case_id": "voiceprints_backfill_changed_cuts",
+        "operation": "action",
+        "action": "upsert_voiceprints_backfill",
+        "owner_group": "voiceprints",
+        "owner": "upsert_voiceprints_backfill",
+        "source": "src/app/writer/actions/voiceprints.py:upsert_voiceprints_backfill_action",
+        "expected_result": {"upserted": 0, "skipped": "changed"},
+    },
+    {
+        "case_id": "voiceprints_backfill_cuts_appeared",
+        "operation": "action",
+        "action": "upsert_voiceprints_backfill",
+        "owner_group": "voiceprints",
+        "owner": "upsert_voiceprints_backfill",
+        "source": "src/app/writer/actions/voiceprints.py:upsert_voiceprints_backfill_action",
+        "expected_result": {"upserted": 0, "skipped": "changed"},
+    },
+    {
+        "case_id": "voiceprints_backfill_changed_duration",
+        "operation": "action",
+        "action": "upsert_voiceprints_backfill",
+        "owner_group": "voiceprints",
+        "owner": "upsert_voiceprints_backfill",
+        "source": "src/app/writer/actions/voiceprints.py:upsert_voiceprints_backfill_action",
+        "expected_result": {"upserted": 0, "skipped": "changed"},
+    },
 )
 
 
@@ -208,6 +294,8 @@ def _seed_preconditions(pair: WriterParityPair, case_id: str) -> None:
         "voiceprints_rename_identity",
         "voiceprints_merge_identities",
         "voiceprints_delete_feed",
+        "voiceprints_update_matches_stale",
+        "voiceprints_backfill_keeps_identity",
     ):
         _seed_both(
             pair,
@@ -322,6 +410,45 @@ def _seed_update_matches_reassign(pair: WriterParityPair) -> None:
         )
 
 
+def _seed_cut_guard(pair: WriterParityPair, case_id: str) -> list[list[Any]]:
+    """Store the case's cuts and return the post's labelled lines for the guard."""
+    windows, duration, _, _ = _CUT_GUARD_CASES[case_id]
+    post_id = pair.manifest.post_ids[1]
+    _seed_both(
+        pair,
+        "UPDATE post SET removed_ad_windows=?, duration=? WHERE id=?",
+        (windows, duration, post_id),
+    )
+    _seed_both(
+        pair,
+        """
+        INSERT INTO transcript_segment(
+            id, post_id, sequence_num, start_time, end_time, text, speaker_label
+        ) VALUES (9901, ?, 9901, 1.5, 9.25, 'guard line', 'SPEAKER_00')
+        """,
+        (post_id,),
+    )
+    with sqlite3.connect(pair.python.db_path) as connection:
+        rows = connection.execute(
+            "SELECT id, sequence_num, speaker_label, start_time, end_time "
+            "FROM transcript_segment WHERE post_id=? AND speaker_label IS NOT NULL",
+            (post_id,),
+        ).fetchall()
+    return sorted([r[0], r[1], r[2], time_ms(r[3]), time_ms(r[4])] for r in rows)
+
+
+def _backfill_item(post_id: int, label: str, model: str) -> dict[str, Any]:
+    return {
+        "post_id": post_id,
+        "speaker_label": label,
+        "model": model,
+        "space": "wespeaker-resnet34-lm",
+        "dim": 4,
+        "embedding_b64": _sample_embedding_b64((0.0, 1.0, 0.0, 0.0)),
+        "clean_seconds": 30.5,
+    }
+
+
 def _seed_other_feed_voiceprint(pair: WriterParityPair) -> None:
     # A rejection on the deleted show's voiceprint, and a voiceprint on the
     # other show that must survive.
@@ -417,6 +544,71 @@ def _guard_case_params(case_id: str, post_id: int) -> dict[str, Any]:
             "allow_same_post_ids": [post_id],
         }
     return _GUARD_CASE_PARAMS[case_id]
+
+
+def _stale_write_params(case_id: str, pair: WriterParityPair) -> dict[str, Any]:
+    post_id = pair.manifest.post_ids[1]
+    if case_id == "voiceprints_update_matches_stale":
+        applied = {
+            "id": 911,
+            "identity_id": 801,
+            "match_score": 0.91,
+            "match_status": "auto",
+            "expected_post_id": post_id,
+            "expected_speaker_label": "SPEAKER_00",
+            "expected_identity_name": "Host Alice",
+        }
+        return {
+            "updates": [
+                applied,
+                # Each of these would overwrite the row above if applied.
+                {
+                    "id": 911,
+                    "identity_id": 899,
+                    "match_score": 0.95,
+                    "match_status": "auto",
+                },
+                {**applied, "match_score": 0.95, "expected_post_id": post_id + 1},
+                {
+                    **applied,
+                    "match_score": 0.95,
+                    "expected_speaker_label": "SPEAKER_07",
+                },
+                {**applied, "match_score": 0.95, "expected_identity_name": "Bob"},
+                {
+                    "id": 911,
+                    "identity_id": None,
+                    "match_score": 0.1,
+                    "match_status": "unknown",
+                    "expected_speaker_label": "SPEAKER_07",
+                },
+            ]
+        }
+    if case_id == "voiceprints_backfill_keeps_identity":
+        model = "pyannote/speaker-diarization-3.1:speaker-embeddings"
+        return {
+            "items": [
+                _backfill_item(post_id, "SPEAKER_00", model),
+                {
+                    **_backfill_item(post_id, "SPEAKER_01", model),
+                    "identity_name": "Host Alice Dup",
+                    "match_status": "auto",
+                },
+            ]
+        }
+    if case_id in _CUT_GUARD_CASES:
+        lines = _seed_cut_guard(pair, case_id)
+        _, _, guard_windows, guard_duration = _CUT_GUARD_CASES[case_id]
+        return {
+            "items": [_backfill_item(post_id, "SPEAKER_00", "m")],
+            "require_unchanged": {
+                "post_id": post_id,
+                "segments": lines,
+                "removed_ad_windows": guard_windows,
+                "duration": guard_duration,
+            },
+        }
+    raise AssertionError(f"Unknown voiceprint parity case {case_id}")
 
 
 def build_writer_voiceprints_case(
@@ -533,7 +725,7 @@ def build_writer_voiceprints_case(
             "target_identity_id": 801,
         }
     else:
-        raise AssertionError(f"Unknown voiceprint parity case {case_id}")
+        params = _stale_write_params(case_id, pair)
 
     action = case["action"]
     operation = {"operation": "action", "action": action, "params": params}
@@ -588,3 +780,15 @@ def assert_writer_voiceprints_parity(observation: dict[str, Any]) -> None:
     assert _normalize_projection(observation["rust_rows"]) == _normalize_projection(
         observation["python_rows"]
     ), f"database effects differ for {case['case_id']}"
+    if "expected_result" in case:
+        assert observation["python_data"] == case["expected_result"], case["case_id"]
+    if "expected_matches" in case:
+        with sqlite3.connect(observation["pair"].python.db_path) as connection:
+            stored = {
+                row[0]: row[1:]
+                for row in connection.execute(
+                    "SELECT id, identity_id, match_score, match_status "
+                    "FROM speaker_voiceprint"
+                )
+            }
+        assert stored == case["expected_matches"], case["case_id"]

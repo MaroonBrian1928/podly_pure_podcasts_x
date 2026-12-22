@@ -52,6 +52,7 @@ struct Voiceprint {
     dim: usize,
     vec: Vec<f64>,
     identity_id: Option<i64>,
+    identity_name: Option<String>,
     score: Option<f64>,
     status: Option<String>,
 }
@@ -76,8 +77,10 @@ fn integer_like(value: ValueRef<'_>) -> Option<i64> {
 
 fn read_rows(conn: &Connection) -> Result<Vec<Voiceprint>> {
     let mut stmt = conn.prepare(
-        "SELECT id, post_id, speaker_label, space, dim, embedding, identity_id,
-                match_score, match_status FROM speaker_voiceprint ORDER BY post_id, id",
+        "SELECT v.id, v.post_id, v.speaker_label, v.space, v.dim, v.embedding, v.identity_id,
+                v.match_score, v.match_status, i.name
+         FROM speaker_voiceprint v LEFT JOIN speaker_identity i ON i.id = v.identity_id
+         ORDER BY v.post_id, v.id",
     )?;
     let rows = stmt.query_map([], |r| {
         let dim = integer_like(r.get_ref(4)?).unwrap_or(0);
@@ -107,6 +110,7 @@ fn read_rows(conn: &Connection) -> Result<Vec<Voiceprint>> {
                 ValueRef::Null => None,
                 value => integer_like(value),
             },
+            identity_name: r.get(9)?,
             score,
             status: r.get(8)?,
         })
@@ -330,6 +334,23 @@ pub fn run(args: MatchArgs) -> Result<Value> {
     for decision in &decisions {
         counts[decision.match_status] = json!(counts[decision.match_status].as_u64().unwrap() + 1);
     }
+    // The writer skips a decision whose ids no longer name these rows.
+    let by_id: HashMap<i64, &Voiceprint> = rows.iter().map(|row| (row.id, row)).collect();
+    let names: HashMap<i64, &str> = rows
+        .iter()
+        .filter_map(|row| Some((row.identity_id?, row.identity_name.as_deref()?)))
+        .collect();
+    let decisions: Vec<Value> = decisions
+        .iter()
+        .map(|decision| {
+            let row = by_id[&decision.id];
+            let mut value = json!(decision);
+            value["post_id"] = json!(row.post_id);
+            value["speaker_label"] = json!(row.label);
+            value["identity_name"] = json!(decision.identity_id.and_then(|id| names.get(&id)));
+            value
+        })
+        .collect();
     Ok(json!({"decisions": decisions, "counts": counts, "engine": "rust"}))
 }
 
@@ -598,6 +619,7 @@ mod tests {
                 dim INTEGER, embedding BLOB, identity_id INTEGER, match_score REAL,
                 match_status TEXT
              );
+             CREATE TABLE speaker_identity (id INTEGER PRIMARY KEY, name TEXT);
              CREATE TABLE speaker_voiceprint_rejection (
                 voiceprint_id INTEGER, identity_id INTEGER
              );",

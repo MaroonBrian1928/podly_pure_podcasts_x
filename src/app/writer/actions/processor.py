@@ -18,6 +18,8 @@ from app.models import (
     Identification,
     ModelCall,
     Post,
+    SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
     TranscriptSegment,
     compress_json_text,
 )
@@ -335,6 +337,19 @@ def start_transcription_replace_action(params: dict[str, Any]) -> dict[str, Any]
 
     db.session.query(TranscriptSegment).filter(
         TranscriptSegment.post_id == post_id_i
+    ).delete(synchronize_session=False)
+
+    # Voiceprints are keyed by speaker labels, which the new transcript reuses
+    # for other people.
+    db.session.query(SpeakerVoiceprintRejection).filter(
+        SpeakerVoiceprintRejection.voiceprint_id.in_(
+            db.session.query(SpeakerVoiceprint.id).filter(
+                SpeakerVoiceprint.post_id == post_id_i
+            )
+        )
+    ).delete(synchronize_session=False)
+    db.session.query(SpeakerVoiceprint).filter(
+        SpeakerVoiceprint.post_id == post_id_i
     ).delete(synchronize_session=False)
 
     post.transcript_word_timestamps = None

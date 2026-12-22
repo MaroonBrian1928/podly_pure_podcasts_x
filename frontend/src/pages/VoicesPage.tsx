@@ -70,7 +70,6 @@ function statusBadgeClass(status: string | null): string {
   }
 }
 
-
 function showNames(items: { feed_title: string }[]): string[] {
   return [...new Set(items.map((item) => item.feed_title).filter(Boolean))];
 }
@@ -121,16 +120,18 @@ function useAppearanceClips(voiceprintId: number, player: ClipPlayerState) {
   const play = async (step = 0) => {
     let list = clips;
     if (list === null) {
+      const wanted = player.claim();
       setLoading(true);
       try {
         list = (await voicesApi.getVoiceprintClips(voiceprintId)).clips;
         setClips(list);
       } catch {
-        toast.error('Could not load clips for this appearance');
+        if (wanted()) toast.error('Could not load clips for this appearance');
         return;
       } finally {
         setLoading(false);
       }
+      if (!wanted()) return;
     }
     if (list.length === 0) {
       toast.error('No playable clip for this speaker');

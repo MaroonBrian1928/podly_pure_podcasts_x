@@ -503,6 +503,122 @@ await scenario('voices catalogue merge and removal', { width: 1280, height: 800 
   check(allowed() === '901,902', `merge approvals add up (${allowed()})`);
 });
 
+await scenario('voices clip cancelled while loading', { width: 1280, height: 800 }, async (page) => {
+  // A silent 60 s WAV: 8-bit mono at 8 kHz.
+  const samples = 60 * 8000;
+  const wav = Buffer.alloc(44 + samples, 128);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + samples, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(8000, 28);
+  wav.writeUInt16LE(1, 32);
+  wav.writeUInt16LE(8, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(samples, 40);
+
+  await page.addInitScript(() => {
+    window.plays = [];
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      window.plays.push(`${new URL(this.src).pathname}@${this.currentTime}`);
+      return play.call(this);
+    };
+  });
+  await mockVoices(page);
+  const heldClips = [];
+  await page.route('**/api/voices/voiceprints/*/clips', async (route) => {
+    const id = Number(route.request().url().match(/voiceprints\/(\d+)/)[1]);
+    if (id === 3 || id === 4) await new Promise((resolve) => heldClips.push(resolve));
+    return route.fulfill({ json: { voiceprint_id: id, clips: [{
+      post_id: id, post_guid: `voice-${id}`, post_title: `Voice ${id}`, feed_title: 'Mock Feed',
+      speaker_label: 'Host', original_start: 30, original_end: 40, processed_start: 30, processed_end: 40,
+      duration_seconds: 10, text: `Clip ${id}`, audio_url: `/api/mock-audio/${id}.wav`, audio_available: true,
+    }] } }).catch(() => {});
+  });
+  let held = [];
+  let holding = true;
+  await page.route('**/api/mock-audio/*', async (route) => {
+    if (holding) await new Promise((resolve) => held.push(resolve));
+    // The browser drops the request itself when the clip is cancelled.
+    const from = Number(/bytes=(\d+)/.exec(route.request().headers().range ?? '')?.[1] ?? 0);
+    await route.fulfill({
+      status: 206,
+      contentType: 'audio/wav',
+      headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${from}-${wav.length - 1}/${wav.length}` },
+      body: wav.subarray(from),
+    }).catch(() => {});
+  });
+  const release = async () => {
+    holding = false;
+    held.forEach((resolve) => resolve());
+    held = [];
+    await page.waitForTimeout(1000);
+  };
+  const plays = () => page.evaluate(() => window.plays.splice(0));
+  const toasts = () => page.getByText(/Could not play|Browser blocked/).count();
+  const button = (n) => voiceRow(page, n).getByRole('button', { name: /^(Play|Pause) / });
+  const pausing = (n) => voiceRow(page, n).getByRole('button', { name: /^Pause / }).waitFor({ timeout: 5000 });
+  const clickAndHold = async (n) => {
+    holding = true;
+    const requested = page.waitForRequest(`**/api/mock-audio/${n}.wav`);
+    await button(n).click();
+    await requested;
+  };
+  const requestClips = async (n) => {
+    const requested = page.waitForRequest(`**/api/voices/voiceprints/${n}/clips`);
+    await button(n).click();
+    await requested;
+  };
+  const releaseClips = async () => {
+    heldClips.splice(0).forEach((resolve) => resolve());
+    await page.waitForTimeout(1000);
+  };
+  const turnPage = async (name, first) => {
+    await page.getByRole('button', { name, exact: true }).click();
+    await voiceRow(page, first).waitFor();
+  };
+
+  await page.goto(`${base}/voices`);
+  await voiceRow(page, 1).waitFor();
+  await clickAndHold(1);
+  await turnPage('Next', 21);
+  await release();
+  check((await plays()).length === 0 && await toasts() === 0, 'a clip stopped while loading stays silent');
+
+  await turnPage('Previous', 1);
+  await button(1).click();
+  await pausing(1);
+  check((await plays()).join() === '/api/mock-audio/1.wav@30', 'the stopped clip plays again from its start');
+  await button(1).click();
+
+  await clickAndHold(2);
+  await button(1).click();
+  await release();
+  check((await plays()).join() === '/api/mock-audio/1.wav@30' && await toasts() === 0, 'only the last clip clicked plays');
+
+  await requestClips(4);
+  await button(2).click();
+  await pausing(2);
+  await releaseClips();
+  check((await plays()).join() === '/api/mock-audio/2.wav@30', 'a slow clip lookup does not replace a newer clip');
+
+  await requestClips(3);
+  await turnPage('Next', 21);
+  await releaseClips();
+  check((await plays()).length === 0 && await toasts() === 0, 'a clip looked up after turning the page stays silent');
+
+  await turnPage('Previous', 1);
+  await clickAndHold(5);
+  await page.getByRole('link', { name: 'Jobs' }).first().click();
+  await page.waitForURL('**/jobs');
+  await release();
+  check((await plays()).length === 0 && await toasts() === 0, 'leaving the page cancels a loading clip');
+});
+
 const openFeed = async (page, title = 'Mock Feed') => {
   await page.goto(`${base}/`);
   await page.getByRole('button', { name: new RegExp(`^${title}`) }).first().click().catch(() => page.getByText(title, { exact: true }).first().click());
