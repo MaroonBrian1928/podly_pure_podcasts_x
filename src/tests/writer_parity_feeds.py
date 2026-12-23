@@ -37,6 +37,16 @@ WRITER_DIFFERENTIAL_CASES = (
         "expect_success": True,
     },
     {
+        "case_id": "feed_refresh_repaired_guid_relinks_jobs",
+        "operation": "action",
+        "action": "refresh_feed",
+        "owner": "refresh_feed",
+        "owner_group": "feed",
+        "source": "src/app/writer/actions/feeds.py",
+        "semantics": "feed_refresh",
+        "expect_success": True,
+    },
+    {
         "case_id": "feed_refresh_empty_payload_noop",
         "operation": "action",
         "action": "refresh_feed",
@@ -381,6 +391,14 @@ def _params(case_id: str, pair: WriterParityPair) -> dict[str, Any]:
                     "title": "Refreshed parity episode",
                     "duration": 3600.25,
                 }
+            ],
+        },
+        "feed_refresh_repaired_guid_relinks_jobs": lambda: {
+            "feed_id": feed_id,
+            "updates": {},
+            "new_posts": [],
+            "existing_post_updates": [
+                {"post_id": post_id, "guid": "parity-repaired-upstream-guid"}
             ],
         },
         "feed_refresh_empty_payload_noop": lambda: {
@@ -921,6 +939,25 @@ def assert_writer_feed_parity(  # noqa: PLR0912 - action-specific semantic asser
             assert post["title"] == "Refreshed parity episode"
             assert post["duration"] == 3600.25
             _assert_timestamp(feed["last_changed_at"])
+        return
+
+    if case_id == "feed_refresh_repaired_guid_relinks_jobs":
+        manifest = observation["pair"].manifest
+        assert observation["python_data"] == observation["rust_result"]
+        assert observation["python_data"]["updated_posts_count"] == 1
+        _assert_db_equal(
+            observation,
+            ignored_fields={"feed": {"last_changed_at"}},
+            ignored_row_predicates={"feed": lambda row: row["id"] == 201},
+        )
+        for backend in (observation["pair"].python, observation["pair"].rust):
+            tables = _rows_by_table(backend)
+            post = next(row for row in tables["post"] if row["id"] == 301)
+            assert post["guid"] == "parity-repaired-upstream-guid"
+            jobs = {row["id"]: row["post_guid"] for row in tables["processing_job"]}
+            assert jobs[manifest.job_ids[0]] == "parity-repaired-upstream-guid"
+            assert jobs[manifest.job_ids[2]] == "parity-repaired-upstream-guid"
+            assert jobs[manifest.job_ids[1]] == manifest.post_guids[1]
         return
 
     if case_id == "feed_refresh_empty_payload_noop":

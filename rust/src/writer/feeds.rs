@@ -114,6 +114,23 @@ fn refresh_feed(transaction: &Transaction<'_>, params: &Map<String, Value>) -> R
         let mut changed = false;
         for field in ["guid", "title", "description", "image_url", "duration"] {
             if let Some(value) = update.get(field) {
+                if field == "guid" {
+                    // Jobs reference posts by guid; repoint them so the
+                    // repaired post keeps its job history. Skipped while
+                    // another feed's post still shares the old guid.
+                    transaction
+                        .execute(
+                            "UPDATE processing_job SET post_guid=?1
+                              WHERE post_guid=(SELECT guid FROM post WHERE id=?2)
+                                AND post_guid<>?1
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM post other
+                                     WHERE other.guid=processing_job.post_guid
+                                       AND other.id<>?2)",
+                            rusqlite::params![sql_scalar(value)?, post_id],
+                        )
+                        .map_err(database_error)?;
+                }
                 update_post_column(transaction, post_id, field, value)?;
                 changed = true;
             }
