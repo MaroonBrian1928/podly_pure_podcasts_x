@@ -57,3 +57,40 @@ export function formatDuration(ms: number): string {
   }
   return `${seconds}s`;
 }
+
+export function formatEstimatedDuration(seconds: number | null | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
+    return '';
+  }
+  if (seconds < 60) {
+    return `~${Math.max(1, Math.round(seconds))}s`;
+  }
+  const totalMinutes = Math.round(seconds / 60);
+  if (totalMinutes < 60) {
+    return `~${totalMinutes} min`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  return remMinutes > 0 ? `~${hours}h ${remMinutes}m` : `~${hours}h`;
+}
+
+export function formatEtaTime(
+  value: string | null | undefined,
+  referenceNowMs: number = Date.now(),
+): string {
+  const date = parseBackendDate(value);
+  if (!date) {
+    return '';
+  }
+  const ref = new Date(referenceNowMs);
+  const sameLocalDay =
+    date.getFullYear() === ref.getFullYear() &&
+    date.getMonth() === ref.getMonth() &&
+    date.getDate() === ref.getDate();
+  const timeText = formatBackendTime(value);
+  if (sameLocalDay) {
+    return timeText;
+  }
+  const dateText = formatBackendDate(value, { month: 'short', day: 'numeric' });
+  return `${dateText} ${timeText}`;
+}
