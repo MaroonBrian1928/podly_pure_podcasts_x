@@ -55,6 +55,8 @@ struct Voiceprint {
     identity_name: Option<String>,
     score: Option<f64>,
     status: Option<String>,
+    /// As stored; the writer compares it as text.
+    created_at: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -78,7 +80,7 @@ fn integer_like(value: ValueRef<'_>) -> Option<i64> {
 fn read_rows(conn: &Connection) -> Result<Vec<Voiceprint>> {
     let mut stmt = conn.prepare(
         "SELECT v.id, v.post_id, v.speaker_label, v.space, v.dim, v.embedding, v.identity_id,
-                v.match_score, v.match_status, i.name
+                v.match_score, v.match_status, i.name, CAST(v.created_at AS TEXT)
          FROM speaker_voiceprint v LEFT JOIN speaker_identity i ON i.id = v.identity_id
          ORDER BY v.post_id, v.id",
     )?;
@@ -113,6 +115,7 @@ fn read_rows(conn: &Connection) -> Result<Vec<Voiceprint>> {
             identity_name: r.get(9)?,
             score,
             status: r.get(8)?,
+            created_at: r.get(10)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -347,6 +350,7 @@ pub fn run(args: MatchArgs) -> Result<Value> {
             let mut value = json!(decision);
             value["post_id"] = json!(row.post_id);
             value["speaker_label"] = json!(row.label);
+            value["created_at"] = json!(row.created_at);
             value["identity_name"] = json!(decision.identity_id.and_then(|id| names.get(&id)));
             value
         })
@@ -617,7 +621,7 @@ mod tests {
             "CREATE TABLE speaker_voiceprint (
                 id INTEGER PRIMARY KEY, post_id INTEGER, speaker_label TEXT, space TEXT,
                 dim INTEGER, embedding BLOB, identity_id INTEGER, match_score REAL,
-                match_status TEXT
+                match_status TEXT, created_at TEXT
              );
              CREATE TABLE speaker_identity (id INTEGER PRIMARY KEY, name TEXT);
              CREATE TABLE speaker_voiceprint_rejection (
@@ -637,7 +641,7 @@ mod tests {
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
             conn.execute(
-                "INSERT INTO speaker_voiceprint VALUES (?1, ?2, ?3, 's', 2, ?4, ?5, NULL, ?6)",
+                "INSERT INTO speaker_voiceprint VALUES (?1, ?2, ?3, 's', 2, ?4, ?5, NULL, ?6, 'now')",
                 rusqlite::params![id, post, label, blob, identity, status],
             )
             .unwrap();

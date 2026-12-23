@@ -6,10 +6,11 @@ import base64
 import binascii
 import json
 import math
+import re
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import String, cast, select
 
 from app.extensions import db
 from app.models import (
@@ -28,17 +29,24 @@ _CONFLICT_STATUSES = ("verified", "auto")
 HELD_STATUS = "held"
 
 
+def _parse_id(raw: Any, message: str) -> int:
+    """Accept what `parse_i64` in the Rust writer accepts: 12 or "12", not 12.9."""
+    if isinstance(raw, str) and re.fullmatch(r"[+-]?[0-9]+", raw.strip()):
+        raw = int(raw)
+    if type(raw) is not int or not -(2**63) <= raw < 2**63:
+        raise ValueError(message)
+    return raw
+
+
 def _parse_allow_same_post_ids(raw: Any) -> set[int]:
     if raw is None:
         return set()
     if not isinstance(raw, list):
         raise ValueError("allow_same_post_ids must be a list of integers")
-    allowed: set[int] = set()
-    for item in raw:
-        if item is None or isinstance(item, bool):
-            raise ValueError("allow_same_post_ids must be a list of integers")
-        allowed.add(int(item))
-    return allowed
+    return {
+        _parse_id(item, "allow_same_post_ids must be a list of integers")
+        for item in raw
+    }
 
 
 def _raise_on_same_post_conflicts(
@@ -127,9 +135,7 @@ def replace_server_voiceprints_action(params: dict[str, Any]) -> dict[str, Any]:
     space = params.get("space")
     voiceprints = params.get("voiceprints")
 
-    if post_id is None or isinstance(post_id, bool):
-        raise ValueError("post_id is required")
-    post_id_i = int(post_id)
+    post_id_i = _parse_id(post_id, "post_id is required")
 
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a non-empty string")
@@ -247,10 +253,7 @@ def _upsert_single_backfill_item(item: Any, now: datetime) -> bool:
     """Write one backfill row; True when its match was downgraded to review."""
     if not isinstance(item, dict):
         raise ValueError("each backfill item must be an object")
-    raw_post_id = item.get("post_id")
-    if raw_post_id is None or isinstance(raw_post_id, bool):
-        raise ValueError("post_id is required")
-    post_id_i = int(raw_post_id)
+    post_id_i = _parse_id(item.get("post_id"), "post_id is required")
     if db.session.get(Post, post_id_i) is None:
         raise ValueError(f"Post {post_id_i} not found")
 
@@ -394,10 +397,7 @@ def _backfill_guard_holds(guard: Any) -> bool:
         return True
     if not isinstance(guard, dict):
         raise ValueError("require_unchanged must be an object")
-    raw_post_id = guard.get("post_id")
-    if raw_post_id is None or isinstance(raw_post_id, bool):
-        raise ValueError("require_unchanged.post_id is required")
-    post_id = int(raw_post_id)
+    post_id = _parse_id(guard.get("post_id"), "require_unchanged.post_id is required")
     expected = guard.get("segments")
     if not isinstance(expected, list):
         raise ValueError("require_unchanged.segments must be a list")
@@ -455,9 +455,7 @@ def name_speaker_voiceprint_action(params: dict[str, Any]) -> dict[str, Any]:
     model = params.get("model")
     allow_same_post_ids = _parse_allow_same_post_ids(params.get("allow_same_post_ids"))
 
-    if post_id is None or isinstance(post_id, bool):
-        raise ValueError("post_id is required")
-    post_id_i = int(post_id)
+    post_id_i = _parse_id(post_id, "post_id is required")
 
     if not isinstance(speaker_label, str) or not speaker_label.strip():
         raise ValueError("speaker_label must be a non-empty string")
@@ -508,15 +506,20 @@ def _match_target_unchanged(
     SQLite reuses the ids of deleted rows, so an id alone does not prove that.
     """
     raw_post_id = item.get("expected_post_id")
-    if isinstance(raw_post_id, bool):
-        raise ValueError("expected_post_id must be an integer or null")
-    expected_post_id = int(raw_post_id) if raw_post_id is not None else None
+    expected_post_id = (
+        _parse_id(raw_post_id, "expected_post_id must be an integer or null")
+        if raw_post_id is not None
+        else None
+    )
     expected_label = item.get("expected_speaker_label")
     if expected_label is not None and not isinstance(expected_label, str):
         raise ValueError("expected_speaker_label must be a string or null")
     expected_name = item.get("expected_identity_name")
     if expected_name is not None and not isinstance(expected_name, str):
         raise ValueError("expected_identity_name must be a string or null")
+    expected_created_at = item.get("expected_created_at")
+    if expected_created_at is not None and not isinstance(expected_created_at, str):
+        raise ValueError("expected_created_at must be a string or null")
 
     if row is None:
         return False
@@ -524,6 +527,14 @@ def _match_target_unchanged(
         return False
     if expected_label is not None and row.speaker_label != expected_label:
         return False
+    if expected_created_at is not None:
+        stored_created_at = (
+            db.session.query(cast(SpeakerVoiceprint.created_at, String))
+            .filter(SpeakerVoiceprint.id == row.id)
+            .scalar()
+        )
+        if stored_created_at != expected_created_at:
+            return False
     if identity_id is None:
         return True
     identity = db.session.get(SpeakerIdentity, identity_id)
@@ -536,15 +547,14 @@ def _accepted_match_updates(updates: list[Any]) -> list[_MatchUpdate]:
     for item in updates:
         if not isinstance(item, dict):
             raise ValueError("each match update must be an object")
-        raw_id = item.get("id")
-        if raw_id is None or isinstance(raw_id, bool):
-            raise ValueError("id is required")
-        vp_id = int(raw_id)
+        vp_id = _parse_id(item.get("id"), "id is required")
 
         raw_identity_id = item.get("identity_id")
-        if raw_identity_id is not None and isinstance(raw_identity_id, bool):
-            raise ValueError("identity_id must be an integer or null")
-        identity_id = int(raw_identity_id) if raw_identity_id is not None else None
+        identity_id = (
+            _parse_id(raw_identity_id, "identity_id must be an integer or null")
+            if raw_identity_id is not None
+            else None
+        )
 
         match_score = _optional_finite_float(item.get("match_score"), "match_score")
         match_status = item.get("match_status")
@@ -623,9 +633,7 @@ def _parse_voiceprint_id_list(raw: Any) -> list[int]:
     ids: list[int] = []
     seen: set[int] = set()
     for item in raw:
-        if item is None or isinstance(item, bool):
-            raise ValueError("voiceprint_ids must contain integers")
-        vp_id = int(item)
+        vp_id = _parse_id(item, "voiceprint_ids must contain integers")
         if vp_id not in seen:
             seen.add(vp_id)
             ids.append(vp_id)
@@ -676,7 +684,7 @@ def reject_voiceprint_suggestion_action(params: dict[str, Any]) -> dict[str, Any
     )
     updated = 0
     for row in rows:
-        if row.match_status == "verified":
+        if row.match_status in ("verified", HELD_STATUS):
             continue
         if row.identity_id is not None:
             key = (int(row.id), int(row.identity_id))
@@ -694,10 +702,7 @@ def reject_voiceprint_suggestion_action(params: dict[str, Any]) -> dict[str, Any
 
 
 def rename_speaker_identity_action(params: dict[str, Any]) -> dict[str, Any]:
-    raw_id = params.get("identity_id")
-    if raw_id is None or isinstance(raw_id, bool):
-        raise ValueError("identity_id is required")
-    identity_id = int(raw_id)
+    identity_id = _parse_id(params.get("identity_id"), "identity_id is required")
 
     raw_name = params.get("new_name")
     if not isinstance(raw_name, str) or not raw_name.strip():
@@ -722,16 +727,13 @@ def rename_speaker_identity_action(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def merge_speaker_identities_action(params: dict[str, Any]) -> dict[str, Any]:
-    raw_source = params.get("source_identity_id")
-    raw_target = params.get("target_identity_id")
-    if raw_source is None or isinstance(raw_source, bool):
-        raise ValueError("source_identity_id is required")
-    if raw_target is None or isinstance(raw_target, bool):
-        raise ValueError("target_identity_id is required")
-
+    source_id = _parse_id(
+        params.get("source_identity_id"), "source_identity_id is required"
+    )
+    target_id = _parse_id(
+        params.get("target_identity_id"), "target_identity_id is required"
+    )
     allow_same_post_ids = _parse_allow_same_post_ids(params.get("allow_same_post_ids"))
-    source_id = int(raw_source)
-    target_id = int(raw_target)
     if source_id == target_id:
         raise ValueError("source_identity_id and target_identity_id must differ")
 
@@ -784,10 +786,7 @@ def merge_speaker_identities_action(params: dict[str, Any]) -> dict[str, Any]:
 
 def delete_feed_voiceprints_action(params: dict[str, Any]) -> dict[str, Any]:
     """Delete every voiceprint of a show, with its rejections."""
-    raw_feed_id = params.get("feed_id")
-    if raw_feed_id is None or isinstance(raw_feed_id, bool):
-        raise ValueError("feed_id is required")
-    feed_id = int(raw_feed_id)
+    feed_id = _parse_id(params.get("feed_id"), "feed_id is required")
     feed_posts = select(Post.id).where(Post.feed_id == feed_id)
     feed_voiceprints = select(SpeakerVoiceprint.id).where(
         SpeakerVoiceprint.post_id.in_(feed_posts)
@@ -817,17 +816,16 @@ def hold_voiceprints_action(params: dict[str, Any]) -> dict[str, Any]:
     for item in raw_items:
         if not isinstance(item, dict):
             raise ValueError("each voiceprint must be an object")
-        raw_id = item.get("id")
-        if raw_id is None or isinstance(raw_id, bool):
-            raise ValueError("id is required")
+        vp_id = _parse_id(item.get("id"), "id is required")
         raw_identity = item.get("expected_identity_id")
-        if isinstance(raw_identity, bool):
-            raise ValueError("expected_identity_id must be an integer or null")
+        expected_identity = (
+            _parse_id(raw_identity, "expected_identity_id must be an integer or null")
+            if raw_identity is not None
+            else None
+        )
         expected_status = item.get("expected_status")
         if not isinstance(expected_status, str):
             raise ValueError("expected_status must be a string")
-        expected_identity = int(raw_identity) if raw_identity is not None else None
-        vp_id = int(raw_id)
         row = db.session.get(SpeakerVoiceprint, vp_id)
         if row is None:
             raise ValueError(f"hold_mismatch: voiceprint {vp_id} not found")

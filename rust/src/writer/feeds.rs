@@ -117,7 +117,7 @@ fn refresh_feed(transaction: &Transaction<'_>, params: &Map<String, Value>) -> R
                 if field == "guid" {
                     // Jobs reference posts by guid; repoint them so the
                     // repaired post keeps its job history. Skipped while
-                    // another feed's post still shares the old guid.
+                    // another feed's post has the old or the new guid.
                     transaction
                         .execute(
                             "UPDATE processing_job SET post_guid=?1
@@ -125,7 +125,7 @@ fn refresh_feed(transaction: &Transaction<'_>, params: &Map<String, Value>) -> R
                                 AND post_guid<>?1
                                 AND NOT EXISTS (
                                     SELECT 1 FROM post other
-                                     WHERE other.guid=processing_job.post_guid
+                                     WHERE other.guid IN (processing_job.post_guid, ?1)
                                        AND other.id<>?2)",
                             rusqlite::params![sql_scalar(value)?, post_id],
                         )

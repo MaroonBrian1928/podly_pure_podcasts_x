@@ -1984,3 +1984,40 @@ def test_refresh_trims_once_after_context_session_cleanup(monkeypatch, planner_f
             refresh_feed(Feed(id=7, rss_url="https://example.com/rss"))
         assert events == []
     assert events == ["session removed", "trim"]
+
+
+def test_refresh_feed_action_guid_repair_keeps_jobs_when_new_guid_is_taken(app):
+    with app.app_context():
+        feeds = [
+            Feed(title=f"Feed {n}", rss_url=f"https://example.com/taken-{n}.xml")
+            for n in range(2)
+        ]
+        db.session.add_all(feeds)
+        db.session.flush()
+        posts = [
+            Post(
+                feed_id=feed.id,
+                guid=guid,
+                download_url=f"https://example.com/{guid}.mp3",
+                title=guid,
+            )
+            for feed, guid in zip(feeds, ("old-guid", "upstream-guid"), strict=True)
+        ]
+        db.session.add_all(posts)
+        db.session.add(ProcessingJob(id="job-1", post_guid="old-guid", status="failed"))
+        db.session.commit()
+
+        refresh_feed_action(
+            {
+                "feed_id": feeds[0].id,
+                "existing_post_updates": [
+                    {"post_id": posts[0].id, "guid": "upstream-guid"}
+                ],
+            }
+        )
+        db.session.commit()
+        db.session.expire_all()
+
+        assert posts[0].guid == "upstream-guid"
+        job = db.session.get(ProcessingJob, "job-1")
+        assert job is not None and job.post_guid == "old-guid"

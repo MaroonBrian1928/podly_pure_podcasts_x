@@ -8,6 +8,7 @@ import struct
 from typing import Any
 
 import pytest
+from sqlalchemy import text
 
 from app.extensions import db
 from app.models import (
@@ -22,6 +23,7 @@ from app.writer.actions.voiceprints import (
     hold_voiceprints_action,
     merge_speaker_identities_action,
     name_speaker_voiceprint_action,
+    reject_voiceprint_suggestion_action,
     update_voiceprint_matches_action,
     upsert_voiceprints_backfill_action,
 )
@@ -404,3 +406,48 @@ def test_held_voiceprint_can_be_named(app: Any) -> None:
         {"post_id": post_id, "speaker_label": "SPEAKER_00", "identity_name": "Manny"}
     )
     assert named["updated"] == 1
+
+
+def test_update_matches_skips_a_row_written_again_since_the_decision(app: Any) -> None:
+    post_id = _post("a")
+    manny = _identity("Manny")
+    row = _vp(post_id, "SPEAKER_00", None, "unknown")
+    stored = db.session.execute(
+        text("SELECT created_at FROM speaker_voiceprint WHERE id = :id"), {"id": row}
+    ).scalar_one()
+    update = {
+        **_match(row, manny, "auto"),
+        "expected_post_id": post_id,
+        "expected_speaker_label": "SPEAKER_00",
+    }
+
+    stale = {**update, "expected_created_at": "2020-01-01 00:00:00.000000"}
+    assert update_voiceprint_matches_action({"updates": [stale]}) == {"updated": 0}
+    assert _state(row) == (None, "unknown")
+
+    current = {**update, "expected_created_at": stored}
+    assert update_voiceprint_matches_action({"updates": [current]}) == {"updated": 1}
+    assert _state(row) == (manny, "auto")
+
+
+def test_reject_leaves_held_and_verified_rows(app: Any) -> None:
+    post_id = _post("a")
+    manny = _identity("Manny")
+    held = _vp(post_id, "SPEAKER_00", None, "held")
+    verified = _vp(post_id, "SPEAKER_01", manny, "verified")
+    review = _vp(post_id, "SPEAKER_02", manny, "review")
+    result = reject_voiceprint_suggestion_action(
+        {"voiceprint_ids": [held, verified, review]}
+    )
+    assert result == {"updated": 1}
+    assert _state(held) == (None, "held")
+    assert _state(verified) == (manny, "verified")
+    assert _state(review) == (None, "unknown")
+
+
+@pytest.mark.parametrize("bad_id", [1.9, 1.0, True, None, "1.9", "1_0", 2**63])
+def test_writer_refuses_ids_that_are_not_integers(app: Any, bad_id: Any) -> None:
+    with pytest.raises(ValueError, match="voiceprint_ids must contain integers"):
+        reject_voiceprint_suggestion_action({"voiceprint_ids": [bad_id]})
+    with pytest.raises(ValueError, match="id is required"):
+        update_voiceprint_matches_action({"updates": [_match(bad_id, None, "auto")]})

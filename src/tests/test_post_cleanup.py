@@ -928,3 +928,52 @@ def test_cleanup_original_audio_ignores_later_skipped_job(
 
         assert cleanup_original_audio(0) == expected_cleaned
         assert original.exists() is (expected_cleaned == 0)
+
+
+@pytest.mark.parametrize(
+    ("jobs", "file_age_days", "expected_cleaned"),
+    [
+        # A restored file with an old mtime doesn't age a recent run.
+        ([("completed", 1)], 30, 0),
+        # Only completed jobs count.
+        ([("completed", 5), ("skipped", 0)], 0, 1),
+        # Without a completion time the file's own time decides.
+        ([("completed", None)], 30, 1),
+        ([("completed", None)], 1, 0),
+    ],
+)
+def test_original_retention_counts_from_the_latest_completed_job(
+    app,
+    tmp_path,
+    jobs: list[tuple[str, int | None]],
+    file_age_days: int,
+    expected_cleaned: int,
+) -> None:
+    from app.post_cleanup import cleanup_original_audio
+
+    with app.app_context():
+        post = _create_post(_create_feed(), "retention", "https://example.com/r.mp3")
+        original = tmp_path / "original.mp3"
+        processed = tmp_path / "processed.mp3"
+        original.write_text("orig")
+        processed.write_text("proc")
+        now = _utc_now()
+        _set_file_mtime(processed, now - timedelta(days=file_age_days))
+        post.unprocessed_audio_path = str(original)
+        post.processed_audio_path = str(processed)
+        for n, (status, age) in enumerate(jobs):
+            finished = now - timedelta(days=age) if age is not None else None
+            db.session.add(
+                ProcessingJob(
+                    id=f"job-{n}",
+                    post_guid=post.guid,
+                    status=status,
+                    created_at=finished or now,
+                    completed_at=finished,
+                )
+            )
+        db.session.commit()
+
+        assert cleanup_original_audio(3) == expected_cleaned
+        assert original.exists() is (expected_cleaned == 0)
+        assert processed.exists()

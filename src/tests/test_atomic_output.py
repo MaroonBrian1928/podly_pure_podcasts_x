@@ -4,6 +4,7 @@ import logging
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -299,3 +300,92 @@ def test_chapter_based_processing_discards_partial_on_chapter_failure(
     assert not final.exists()
     assert not list(tmp_path.glob("*.partial.*"))
     processor._finalize_processing.assert_not_called()
+
+
+def _embed_chapters(processor: PodcastProcessor, output: Path) -> dict[str, Any]:
+    return processor._embed_llm_path_chapters(
+        post=Post(id=42, feed_id=1, guid="guid-42", title="Episode"),
+        job_id="job-42",
+        processed_audio_path=str(output),
+        chapters_for_output=[Chapter("c0", "Intro", 0, 10_000)],
+        chapter_source="description",
+        removed_segments_sec=[],
+    )
+
+
+@pytest.fixture
+def chapter_processor(monkeypatch: pytest.MonkeyPatch) -> PodcastProcessor:
+    processor = object.__new__(PodcastProcessor)
+    processor.logger = logging.getLogger("test_atomic_output.chapters")
+    processor._chapter_embedding_warning = None
+    monkeypatch.setattr(
+        "podcast_processor.podcast_processor.get_audio_duration_ms", lambda _: 10_000
+    )
+    return processor
+
+
+@pytest.mark.parametrize("rust_first", [False, True], ids=["python", "rust"])
+@pytest.mark.parametrize("suffix", [".mp3", ".m4a"])
+def test_chapter_write_that_fails_halfway_leaves_the_ad_cut_file_intact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chapter_processor: PodcastProcessor,
+    suffix: str,
+    rust_first: bool,
+) -> None:
+    output = tmp_path / f"{'t' * 240}{suffix}"
+    output.write_bytes(b"ad-cut audio")
+    seen: list[bytes] = []
+
+    def damage(path: str | Path) -> None:
+        assert Path(path).parent == tmp_path and Path(path).suffix == suffix
+        seen.append(Path(path).read_bytes())
+        Path(path).write_bytes(b"half")
+
+    def rust_write(*, audio_path: Path, **_: Any) -> bool:
+        damage(audio_path)
+        return False
+
+    def python_write(audio_path: str, _chapters: list[Chapter]) -> None:
+        damage(audio_path)
+        raise ChapterWriteError("disk full")
+
+    writer = "podcast_processor.chapter_writer"
+    monkeypatch.setattr(f"{writer}.rust_audio_enabled", lambda: rust_first)
+    monkeypatch.setattr(f"{writer}.try_write_chapters", rust_write)
+    monkeypatch.setattr(f"{writer}.write_chapters", python_write)
+
+    result = _embed_chapters(chapter_processor, output)
+
+    assert result["chapter_data"] is None
+    assert "disk full" in result["warning_message"]
+    assert output.read_bytes() == b"ad-cut audio"
+    assert list(tmp_path.iterdir()) == [output]
+    # The Python retry after a failed Rust write starts from intact audio.
+    assert seen == [b"ad-cut audio"] * (2 if rust_first else 1)
+
+
+def test_written_chapters_replace_the_ad_cut_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chapter_processor: PodcastProcessor,
+) -> None:
+    output = tmp_path / "episode.mp3"
+    output.write_bytes(b"ad-cut audio")
+    output.chmod(0o640)
+
+    def write(audio_path: str, _chapters: list[Chapter]) -> None:
+        assert output.read_bytes() == b"ad-cut audio"
+        with Path(audio_path).open("ab") as handle:
+            handle.write(b" + chapters")
+
+    writer = "podcast_processor.chapter_writer"
+    monkeypatch.setattr(f"{writer}.rust_audio_enabled", lambda: False)
+    monkeypatch.setattr(f"{writer}.write_chapters", write)
+
+    result = _embed_chapters(chapter_processor, output)
+
+    assert result["chapter_data"] is not None
+    assert output.read_bytes() == b"ad-cut audio + chapters"
+    assert output.stat().st_mode & 0o777 == 0o640
+    assert list(tmp_path.iterdir()) == [output]

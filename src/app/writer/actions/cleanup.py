@@ -485,7 +485,8 @@ def cleanup_original_audio_only_action(params: dict[str, Any]) -> dict[str, Any]
     Only cleans posts whose latest job, ignoring ``skipped`` ones, is
     ``completed`` and that have no active
     (``pending``/``running``) jobs, so originals belonging to in-flight or
-    failed runs are never touched.
+    failed runs are never touched. Fails when the file can't be deleted, so the
+    path is kept for the next cleanup.
     """
     post_id = params.get("post_id")
     if not post_id:
@@ -524,21 +525,13 @@ def cleanup_original_audio_only_action(params: dict[str, Any]) -> dict[str, Any]
         return {"post_id": post.id}
 
     if post.unprocessed_audio_path:
+        file_path = Path(post.unprocessed_audio_path)
         try:
-            file_path = Path(post.unprocessed_audio_path)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "[WRITER] Invalid path for post %s: %s",
-                post.guid,
-                post.unprocessed_audio_path,
-            )
+            file_path.unlink()
+        except FileNotFoundError, NotADirectoryError:
+            logger.info("[WRITER] Original audio file already gone: %s", file_path)
         else:
-            if file_path.exists() and file_path.is_file():
-                try:
-                    file_path.unlink()
-                    logger.info("[WRITER] Deleted original audio file: %s", file_path)
-                except OSError as exc:
-                    logger.warning("[WRITER] Unable to delete %s: %s", file_path, exc)
+            logger.info("[WRITER] Deleted original audio file: %s", file_path)
 
     post.unprocessed_audio_path = None
 

@@ -47,6 +47,11 @@ export default function JobsPage() {
   const [failedQueueError, setFailedQueueError] = useState<string | null>(null);
   const [failedQueueNotice, setFailedQueueNotice] = useState<string | null>(null);
   const failedQueueLimitRef = useRef<number>(FAILED_QUEUE_PAGE_SIZE);
+  // Only the response of the latest version may be shown; a newer request, a
+  // retry or a dismiss raises it.
+  const failedQueueVersionRef = useRef(0);
+  const failedQueueRequestRef = useRef<Promise<void> | null>(null);
+  const failedQueueReloadRef = useRef(false);
   const [retryingJobs, setRetryingJobs] = useState<Set<string>>(new Set());
   const [dismissingJobs, setDismissingJobs] = useState<Set<string>>(new Set());
   const [retryingAll, setRetryingAll] = useState(false);
@@ -79,7 +84,7 @@ export default function JobsPage() {
     }
   }, []);
 
-  const loadFailedQueue = useCallback(async () => {
+  const fetchFailedQueue = useCallback(async (isCurrent: () => boolean) => {
     try {
       const targetCount = Math.max(FAILED_QUEUE_PAGE_SIZE, failedQueueLimitRef.current);
       const collected: FailedJobItem[] = [];
@@ -90,6 +95,7 @@ export default function JobsPage() {
       while (collected.length < targetCount) {
         const chunkLimit = Math.min(FAILED_QUEUE_MAX_PAGE_LIMIT, targetCount - collected.length);
         const data = await jobsApi.getFailedJobs(chunkLimit, offset);
+        if (!isCurrent()) return;
         const chunk = Array.isArray(data?.items) ? data.items : [];
         total = typeof data?.total === 'number' ? data.total : offset + chunk.length;
         for (const item of chunk) {
@@ -112,15 +118,52 @@ export default function JobsPage() {
       queryClient.setQueryData(['jobs', 'failed-count'], { count: total });
       setFailedQueueError(null);
     } catch (e) {
+      if (!isCurrent()) return;
       console.error('Failed to load failed jobs queue:', e);
       setFailedQueueError('Failed to load failed episodes');
     }
   }, [queryClient]);
 
-  const loadMoreFailedQueue = useCallback(async () => {
+  const discardFailedQueueResponses = useCallback(() => {
+    failedQueueVersionRef.current += 1;
+    failedQueueRequestRef.current = null;
+    failedQueueReloadRef.current = false;
+  }, []);
+
+  // Runs one queue request, then the refresh that was asked for meanwhile.
+  const runFailedQueueRequest = useCallback(
+    (request: (isCurrent: () => boolean) => Promise<void>): Promise<void> => {
+      failedQueueVersionRef.current += 1;
+      const version = failedQueueVersionRef.current;
+      const isCurrent = () => failedQueueVersionRef.current === version;
+      const run = async () => {
+        await request(isCurrent);
+        while (isCurrent() && failedQueueReloadRef.current) {
+          failedQueueReloadRef.current = false;
+          await fetchFailedQueue(isCurrent);
+        }
+        if (isCurrent()) failedQueueRequestRef.current = null;
+      };
+      const running = run();
+      failedQueueRequestRef.current = running;
+      return running;
+    },
+    [fetchFailedQueue]
+  );
+
+  const loadFailedQueue = useCallback((): Promise<void> => {
+    if (failedQueueRequestRef.current) {
+      failedQueueReloadRef.current = true;
+      return failedQueueRequestRef.current;
+    }
+    return runFailedQueueRequest(fetchFailedQueue);
+  }, [fetchFailedQueue, runFailedQueueRequest]);
+
+  const fetchMoreFailedQueue = useCallback(async (isCurrent: () => boolean) => {
     setFailedQueueLoadingMore(true);
     try {
       const data = await jobsApi.getFailedJobs(FAILED_QUEUE_PAGE_SIZE, failedQueue.length);
+      if (!isCurrent()) return;
       const nextItems = Array.isArray(data?.items) ? data.items : [];
       const total = typeof data?.total === 'number' ? data.total : failedQueue.length + nextItems.length;
       const nextLoadedCount = failedQueue.length + nextItems.length;
@@ -137,12 +180,19 @@ export default function JobsPage() {
       queryClient.setQueryData(['jobs', 'failed-count'], { count: total });
       setFailedQueueError(null);
     } catch (e) {
+      if (!isCurrent()) return;
       console.error('Failed to load more failed jobs:', e);
       setFailedQueueError('Failed to load more failed episodes');
     } finally {
       setFailedQueueLoadingMore(false);
     }
   }, [failedQueue.length, queryClient]);
+
+  const loadMoreFailedQueue = useCallback((): Promise<void> => {
+    // The refresh this supersedes still has to happen.
+    if (failedQueueRequestRef.current) failedQueueReloadRef.current = true;
+    return runFailedQueueRequest(fetchMoreFailedQueue);
+  }, [fetchMoreFailedQueue, runFailedQueueRequest]);
 
   const loadActive = useCallback(async () => {
     setLoading(true);
@@ -217,6 +267,7 @@ export default function JobsPage() {
       setFailedQueueNotice(null);
       try {
         const result = await jobsApi.retryFailedJob(item.job_id);
+        discardFailedQueueResponses();
         if (result.status !== 'started' && result.status !== 'running') {
           setFailedQueueNotice(
             `Not retried: ${item.post_title || item.post_guid} · ${result.message || result.status}`
@@ -238,7 +289,7 @@ export default function JobsPage() {
         });
       }
     },
-    [refresh]
+    [discardFailedQueueResponses, refresh]
   );
 
   const dismissFailedJob = useCallback(
@@ -248,6 +299,7 @@ export default function JobsPage() {
       setFailedQueueNotice(null);
       try {
         await jobsApi.dismissJob(jobId);
+        discardFailedQueueResponses();
         await refresh();
       } catch (e) {
         console.error('Failed to dismiss job:', e);
@@ -262,7 +314,7 @@ export default function JobsPage() {
         });
       }
     },
-    [refresh]
+    [discardFailedQueueResponses, refresh]
   );
 
   const retryAllFailedJobs = useCallback(async () => {
@@ -288,6 +340,7 @@ export default function JobsPage() {
     setFailedQueueNotice(null);
     try {
       const result = await jobsApi.retryAllFailedJobs(cutoff);
+      discardFailedQueueResponses();
       const failed = result.could_not_start ?? [];
       const omitted = Math.max(0, result.could_not_start_count - failed.length);
       const details = failed.map(item => `${item.post_guid}: ${item.reason}`).join('; ');
@@ -305,7 +358,7 @@ export default function JobsPage() {
     } finally {
       setRetryingAll(false);
     }
-  }, [failedQueue, failedQueueTotal, refresh]);
+  }, [discardFailedQueueResponses, failedQueue, failedQueueTotal, refresh]);
 
   const dismissAllFailedJobs = useCallback(async () => {
     const count = Math.max(failedQueueTotal, failedQueue.length);
@@ -326,6 +379,7 @@ export default function JobsPage() {
     setFailedQueueNotice(null);
     try {
       await jobsApi.dismissAllFailedJobs(cutoff);
+      discardFailedQueueResponses();
       await refresh();
     } catch (e) {
       console.error('Failed to dismiss all failed jobs:', e);
@@ -337,7 +391,7 @@ export default function JobsPage() {
     } finally {
       setDismissingAll(false);
     }
-  }, [failedQueue, failedQueueTotal, refresh]);
+  }, [discardFailedQueueResponses, failedQueue, failedQueueTotal, refresh]);
 
   const cancelJob = useCallback(
     async (jobId: string) => {

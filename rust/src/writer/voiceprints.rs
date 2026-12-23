@@ -912,12 +912,14 @@ fn update_voiceprint_matches(
         };
         let expected_label = optional_str(obj, "expected_speaker_label")?;
         let expected_name = optional_str(obj, "expected_identity_name")?;
+        let expected_created_at = optional_str(obj, "expected_created_at")?;
 
         let row: Option<(i64, String, Option<String>, Option<i64>)> = transaction
             .query_row(
                 "SELECT post_id, speaker_label, match_status, identity_id
-                 FROM speaker_voiceprint WHERE id=?1",
-                [vp_id],
+                 FROM speaker_voiceprint
+                 WHERE id=?1 AND (?2 IS NULL OR CAST(created_at AS TEXT)=?2)",
+                rusqlite::params![vp_id, expected_created_at],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
@@ -1122,7 +1124,7 @@ fn reject_voiceprint_suggestion(
                 "INSERT OR IGNORE INTO speaker_voiceprint_rejection(voiceprint_id, identity_id)
                  SELECT id, identity_id FROM speaker_voiceprint
                  WHERE id=?1 AND identity_id IS NOT NULL
-                   AND COALESCE(match_status, '') != 'verified'",
+                   AND COALESCE(match_status, '') NOT IN ('verified', 'held')",
                 [vp_id],
             )
             .map_err(database_error)?;
@@ -1130,7 +1132,7 @@ fn reject_voiceprint_suggestion(
             .execute(
                 "UPDATE speaker_voiceprint
                  SET identity_id=NULL, match_score=NULL, match_status='unknown'
-                 WHERE id=?1 AND COALESCE(match_status, '') != 'verified'",
+                 WHERE id=?1 AND COALESCE(match_status, '') NOT IN ('verified', 'held')",
                 [vp_id],
             )
             .map_err(database_error)?;

@@ -34,8 +34,15 @@ def _resolve_post_id(record: dict[str, Any]) -> int | None:
 
     raw_guid = record.get("post_guid")
     if isinstance(raw_guid, str) and raw_guid.strip():
-        row = db.session.query(Post.id).filter(Post.guid == raw_guid.strip()).first()
-        return int(row[0]) if row is not None else None
+        rows = (
+            db.session.query(Post.id)
+            .filter(Post.guid == raw_guid.strip())
+            .limit(2)
+            .all()
+        )
+        if len(rows) > 1:
+            raise ValueError("post_guid matches several episodes; use post_id")
+        return int(rows[0][0]) if rows else None
 
     return None
 

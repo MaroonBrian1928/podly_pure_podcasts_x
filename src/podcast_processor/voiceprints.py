@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from sqlalchemy import inspect
+from sqlalchemy import String, cast, inspect
 from sqlalchemy.orm import joinedload
 
 CANONICAL_WESPEAKER_SPACE = "wespeaker-resnet34-lm"
@@ -75,6 +75,7 @@ class MatchCandidate:
     space: str
     dim: int
     vector: tuple[float, ...]
+    created_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,8 @@ class MatchDecision:
     post_id: int | None = None
     speaker_label: str | None = None
     identity_name: str | None = None
+    # The stored text, which the writer compares as is.
+    created_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -663,6 +666,19 @@ def _with_identity(model: Any) -> Any:
     return joinedload(inspect(model).relationships["identity"].class_attribute)
 
 
+def _load_match_rows(session: Any, model: Any) -> tuple[list[Any], dict[int, str]]:
+    """Every voiceprint, and its ``created_at`` as stored, from one snapshot."""
+    loaded = (
+        session.query(model, cast(model.created_at, String))
+        .options(_with_identity(model))
+        .order_by(model.post_id, model.id)
+        .populate_existing()
+        .all()
+    )
+    rows = [row for row, _ in loaded]
+    return rows, {int(row.id): created_at for row, created_at in loaded}
+
+
 def _load_rejections(session: Any, model: Any) -> dict[int, set[int]]:
     rejected: dict[int, set[int]] = defaultdict(set)
     for row in session.query(model).all():
@@ -677,6 +693,7 @@ def _run_matching_for_rows(
     seed_auto: bool,
     config: VoiceprintMatchConfig | None = None,
     rejected_by_voiceprint: Mapping[int, set[int]] | None = None,
+    created_at_by_id: Mapping[int, str] | None = None,
 ) -> tuple[list[MatchDecision], dict[str, int]]:
     """Compute match decisions for ``target_ids`` across posts."""
     cfg = config or VoiceprintMatchConfig.from_env()
@@ -717,6 +734,7 @@ def _run_matching_for_rows(
                     space=str(row.space),
                     dim=int(row.dim),
                     vector=vec,
+                    created_at=(created_at_by_id or {}).get(row_id),
                 )
             )
             continue
@@ -773,6 +791,7 @@ def _run_matching_for_rows(
                         if decision.identity_id is not None
                         else None
                     ),
+                    created_at=cand.created_at,
                 )
             )
             counts["matched"] += 1
@@ -810,6 +829,7 @@ def _persist_match_decisions(decisions: Sequence[MatchDecision]) -> int:
                 "expected_post_id": d.post_id,
                 "expected_speaker_label": d.speaker_label,
                 "expected_identity_name": d.identity_name,
+                "expected_created_at": d.created_at,
             }
             for d in batch
         ]
@@ -862,6 +882,7 @@ def _try_rust_match(
             post_id=int(row["post_id"]),
             speaker_label=row["speaker_label"],
             identity_name=row["identity_name"],
+            created_at=row["created_at"],
         )
         for row in payload["decisions"]
     ]
@@ -893,12 +914,7 @@ def run_matching_for_post(
     if rust_counts is not None:
         return rust_counts
 
-    all_rows = (
-        db.session.query(SpeakerVoiceprint)
-        .options(_with_identity(SpeakerVoiceprint))
-        .order_by(SpeakerVoiceprint.post_id, SpeakerVoiceprint.id)
-        .all()
-    )
+    all_rows, created_at_by_id = _load_match_rows(db.session, SpeakerVoiceprint)
     target_ids = {
         int(row.id)
         for row in all_rows
@@ -919,6 +935,7 @@ def run_matching_for_post(
         seed_auto=True,
         config=config,
         rejected_by_voiceprint=_load_rejections(db.session, SpeakerVoiceprintRejection),
+        created_at_by_id=created_at_by_id,
     )
     updated = _persist_match_decisions(decisions)
     counts["updated"] = updated
@@ -960,12 +977,7 @@ def run_matching_all(
     if rust_counts is not None:
         return rust_counts
 
-    all_rows = (
-        db.session.query(SpeakerVoiceprint)
-        .options(_with_identity(SpeakerVoiceprint))
-        .order_by(SpeakerVoiceprint.post_id, SpeakerVoiceprint.id)
-        .all()
-    )
+    all_rows, created_at_by_id = _load_match_rows(db.session, SpeakerVoiceprint)
     if rematch_all:
         target_ids = {
             int(row.id)
@@ -1003,6 +1015,7 @@ def run_matching_all(
         seed_auto=not rematch_all,
         config=config,
         rejected_by_voiceprint=_load_rejections(db.session, SpeakerVoiceprintRejection),
+        created_at_by_id=created_at_by_id,
     )
     if preserved_review_ids:
         filtered: list[MatchDecision] = []

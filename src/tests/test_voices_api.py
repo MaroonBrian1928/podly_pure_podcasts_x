@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 from pathlib import Path
@@ -24,6 +25,7 @@ from app.models import (
     SpeakerVoiceprintRejection,
     TranscriptSegment,
     User,
+    UserFeed,
 )
 from app.routes.voices_routes import _removed_windows_for_post, voices_bp
 from app.runtime_config import config as runtime_config
@@ -1810,3 +1812,132 @@ def test_backfill_status_lists_unmatched_episodes_until_they_have_voices(
             "reason": "ambiguous_labels",
         }
     ]
+
+
+def test_guid_lookup_ignores_a_feed_the_session_user_cannot_see(
+    tmp_path: Path,
+) -> None:
+    from app.auth.feed_tokens import find_post_for_request
+
+    app = _make_voices_app(tmp_path, require_auth=True)
+    with app.app_context():
+        db.create_all()
+        for feed_id in (1, 2, 3):
+            db.session.add(
+                Feed(id=feed_id, title=f"F{feed_id}", rss_url=f"https://a/{feed_id}")
+            )
+            db.session.add(
+                Post(
+                    id=feed_id,
+                    feed_id=feed_id,
+                    guid="shared-guid",
+                    download_url=f"https://a/{feed_id}.mp3",
+                    title=f"Episode {feed_id}",
+                )
+            )
+        user = User(username="listener", password_hash="x", role="user")
+        db.session.add(user)
+        db.session.flush()
+        db.session.add(UserFeed(user_id=user.id, feed_id=3))
+        db.session.commit()
+        listener = AuthenticatedUser(user.id, "listener", "user")
+        admin = AuthenticatedUser(99, "admin", "admin")
+        token = SimpleNamespace(resource_feed_id=2)
+
+        def lookup(
+            query: str, who: AuthenticatedUser | None, feed_token: Any = None
+        ) -> int | None:
+            with app.test_request_context(f"/{query}"):
+                g.current_user = who
+                g.feed_token = feed_token
+                post = find_post_for_request("shared-guid")
+                return post.id if post is not None else None
+
+        assert lookup("?feed_id=2", listener) is None
+        assert lookup("?feed_id=2", None) is None
+        assert lookup("?feed_id=1", listener) == 1
+        assert lookup("?feed_id=3", listener) == 3
+        assert lookup("", listener) == 1
+        assert lookup("?feed_id=2", admin) == 2
+        assert lookup("?feed_id=2", listener, token) == 2
+
+
+def test_catalogue_and_queue_caches_miss_after_a_reimport_changes_an_embedding(
+    tmp_path: Path,
+) -> None:
+    from app.routes import voices_routes
+    from app.writer.actions.voiceprints import upsert_voiceprints_backfill_action
+
+    app, post_id, _manny_id, _ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+
+        def reimport(vector: tuple[float, ...]) -> tuple[Any, ...]:
+            blob, dim = pack_embedding(vector)
+            upsert_voiceprints_backfill_action(
+                {
+                    "items": [
+                        {
+                            "post_id": post_id,
+                            "speaker_label": "SPEAKER_01",
+                            "model": "m",
+                            "space": CANONICAL_WESPEAKER_SPACE,
+                            "dim": dim,
+                            "embedding_b64": base64.b64encode(blob).decode(),
+                        }
+                    ]
+                }
+            )
+            db.session.commit()
+            return voices_routes._catalogue_fingerprint()
+
+        first = reimport((1.0, 0.0, 0.0, 0.0))
+        assert voices_routes._catalogue_fingerprint() == first
+        assert reimport((0.0, 1.0, 0.0, 0.0)) != first
+
+
+@pytest.mark.parametrize("bad_id", [12.9, 0, -1, True, "1", None, 2**63])
+@pytest.mark.parametrize("action", ["assign", "reject"])
+def test_assign_and_reject_refuse_ids_that_are_not_positive_integers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, bad_id: Any
+) -> None:
+    from app.routes import voices_routes
+
+    app, _post_id, _manny_id, ids = _seed_two_label_post(tmp_path)
+    sent: list[Any] = []
+    monkeypatch.setattr(
+        voices_routes.writer_client, "action", lambda *args, **_: sent.append(args)
+    )
+    with app.app_context():
+        res = app.test_client().post(
+            f"/api/voices/{action}",
+            json={"voiceprint_ids": [ids[1], bad_id], "name": "Noah"},
+        )
+        assert res.status_code == 400
+        assert res.get_json() == {"error": "voiceprint_ids must be positive integers."}
+        assert sent == []
+
+
+def test_hold_endpoint_accepts_more_ids_than_one_sql_batch(tmp_path: Path) -> None:
+    app, post_id, _manny_id, _ids = _seed_two_label_post(tmp_path)
+    with app.app_context():
+        blob, dim = pack_embedding((1.0, 0.0, 0.0, 0.0))
+        rows = [
+            SpeakerVoiceprint(
+                post_id=post_id,
+                speaker_label=f"EXTRA_{n}",
+                model="m",
+                space=CANONICAL_WESPEAKER_SPACE,
+                dim=dim,
+                embedding=blob,
+                source="server",
+                match_status="unknown",
+            )
+            for n in range(501)
+        ]
+        db.session.add_all(rows)
+        db.session.commit()
+        res = app.test_client().post(
+            "/api/voices/hold", json={"voiceprint_ids": [row.id for row in rows]}
+        )
+        assert res.status_code == 200
+        assert res.get_json() == {"held": 501}

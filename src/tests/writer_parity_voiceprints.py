@@ -146,6 +146,36 @@ WRITER_DIFFERENTIAL_CASES: tuple[dict[str, Any], ...] = (
         "expected_matches": {911: (801, 0.91, "review"), 912: (801, None, "verified")},
     },
     {
+        "case_id": "voiceprints_update_matches_rewritten_row",
+        "operation": "action",
+        "action": "update_voiceprint_matches",
+        "owner_group": "voiceprints",
+        "owner": "update_voiceprint_matches",
+        "source": "src/app/writer/actions/voiceprints.py:update_voiceprint_matches_action",
+        "expected_result": {"updated": 1},
+        "expected_matches": {911: (802, 0.91, "review"), 912: (801, None, "verified")},
+    },
+    {
+        "case_id": "voiceprints_reject_keeps_held",
+        "operation": "action",
+        "action": "reject_voiceprint_suggestion",
+        "owner_group": "voiceprints",
+        "owner": "reject_voiceprint_suggestion",
+        "source": "src/app/writer/actions/voiceprints.py:reject_voiceprint_suggestion_action",
+        "expected_result": {"updated": 0},
+        "expected_matches": {911: (802, 0.58, "held"), 912: (801, None, "verified")},
+    },
+    {
+        "case_id": "voiceprints_assign_fractional_id",
+        "operation": "action",
+        "action": "assign_voiceprints_identity",
+        "owner_group": "voiceprints",
+        "owner": "assign_voiceprints_identity",
+        "source": "src/app/writer/actions/voiceprints.py:assign_voiceprints_identity_action",
+        "expect_success": False,
+        "expected_error": "voiceprint_ids must contain integers",
+    },
+    {
         "case_id": "voiceprints_backfill_keeps_identity",
         "operation": "action",
         "action": "upsert_voiceprints_backfill",
@@ -295,6 +325,9 @@ def _seed_preconditions(pair: WriterParityPair, case_id: str) -> None:
         "voiceprints_merge_identities",
         "voiceprints_delete_feed",
         "voiceprints_update_matches_stale",
+        "voiceprints_update_matches_rewritten_row",
+        "voiceprints_reject_keeps_held",
+        "voiceprints_assign_fractional_id",
         "voiceprints_backfill_keeps_identity",
     ):
         _seed_both(
@@ -483,7 +516,14 @@ def _seed_other_feed_voiceprint(pair: WriterParityPair) -> None:
     )
 
 
+def _seed_held_with_identity(pair: WriterParityPair) -> None:
+    _seed_both(
+        pair, "UPDATE speaker_voiceprint SET match_status='held' WHERE id=?", (911,)
+    )
+
+
 _EXTRA_SEEDS: dict[str, Callable[[WriterParityPair], None]] = {
+    "voiceprints_reject_keeps_held": _seed_held_with_identity,
     "voiceprints_update_matches": _seed_update_matches_rejection,
     "voiceprints_update_matches_reassign": _seed_update_matches_reassign,
     "voiceprints_delete_feed": _seed_other_feed_voiceprint,
@@ -513,6 +553,30 @@ _GUARD_CASE_PARAMS: dict[str, dict[str, Any]] = {
                 (928, 803, "auto"),
             )
         ],
+    },
+    "voiceprints_update_matches_rewritten_row": {
+        "updates": [
+            {
+                "id": 911,
+                "identity_id": 802,
+                "match_score": 0.91,
+                "match_status": "review",
+                "expected_created_at": "2026-01-01 00:00:00.000000",
+            },
+            # Would overwrite the row above if applied.
+            {
+                "id": 911,
+                "identity_id": 802,
+                "match_score": 0.95,
+                "match_status": "auto",
+                "expected_created_at": "2026-01-01 00:00:00.000001",
+            },
+        ],
+    },
+    "voiceprints_reject_keeps_held": {"voiceprint_ids": [911]},
+    "voiceprints_assign_fractional_id": {
+        "voiceprint_ids": [911, 912.9],
+        "identity_name": "Host Assigned",
     },
     "voiceprints_assign_conflict": {
         "voiceprint_ids": [911, 912],

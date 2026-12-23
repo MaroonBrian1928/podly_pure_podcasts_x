@@ -213,6 +213,15 @@ def _resource_candidates(path: str) -> list[tuple[str | None, list[int]]]:
     return [(guid, _feed_ids_for_guid(guid)) for guid in _resolve_post_guids(path)]
 
 
+def _session_may_see_feed(feed_id: int) -> bool:
+    # app.speaker_history imports from this package, so a module-level import
+    # would be circular.
+    from app.speaker_history import accessible_feed_ids
+
+    accessible = accessible_feed_ids(getattr(g, "current_user", None))
+    return accessible is None or feed_id in accessible
+
+
 def find_post_for_request(guid: str) -> Post | None:
     """Look up an episode by GUID, scoped to the feed a feed token authorized."""
     query = Post.query.filter_by(guid=guid)
@@ -226,5 +235,7 @@ def find_post_for_request(guid: str) -> Post | None:
         request.args.get("feed_id", type=int) if has_request_context() else None
     )
     if requested_feed_id is not None:
+        if token_result is None and not _session_may_see_feed(requested_feed_id):
+            return None
         query = query.filter_by(feed_id=requested_feed_id)
     return query.order_by(Post.id).first()

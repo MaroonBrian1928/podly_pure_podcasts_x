@@ -514,6 +514,17 @@ await scenario('voices catalogue merge and removal', { width: 1280, height: 800 
   check(allowed() === '901,902', `merge approvals add up (${allowed()})`);
 });
 
+const personDetail = (name) => ({
+  identity: { identity_id: 1, name },
+  appearances: [],
+  analytics: {
+    totals: { episodes: 1, feeds: 1, speaking_seconds: 60, removed_seconds: 0, removed_known_episodes: 0, removed_share: null },
+    by_month: [],
+    co_speakers: [],
+    coverage: { processed_episodes: 1, episodes_with_voices: 1 },
+  },
+});
+
 await scenario('voices clip cancelled while loading', { width: 1280, height: 800 }, async (page) => {
   // A silent 60 s WAV: 8-bit mono at 8 kHz.
   const samples = 60 * 8000;
@@ -535,11 +546,18 @@ await scenario('voices clip cancelled while loading', { width: 1280, height: 800
     window.plays = [];
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
+      window.audio = this;
       window.plays.push(`${new URL(this.src).pathname}@${this.currentTime}`);
       return play.call(this);
     };
   });
-  await mockVoices(page);
+  const appearances = [3, 7].map((id) => ({
+    voiceprint_id: id, post_title: `Voice 0${id}`, post_id: id, post_guid: `voice-${id}`, feed_title: 'Mock Feed',
+    feed_id: 1, speaker_label: 'Host', talk_seconds: 30, match_status: 'verified', match_score: null, release_date: null,
+  }));
+  await mockVoices(page, {
+    identities: [{ id: 1, name: 'Host', appearance_count: 2, feed_count: 1, total_talk_seconds: 60, appearances }],
+  });
   const heldClips = [];
   await page.route('**/api/voices/voiceprints/*/clips', async (route) => {
     const id = Number(route.request().url().match(/voiceprints\/(\d+)/)[1]);
@@ -622,12 +640,150 @@ await scenario('voices clip cancelled while loading', { width: 1280, height: 800
   await releaseClips();
   check((await plays()).length === 0 && await toasts() === 0, 'a clip looked up after turning the page stays silent');
 
+  const paused = () => page.evaluate(() => window.audio.paused);
+  const openTab = async (name, first) => {
+    await page.getByRole('button', { name }).click();
+    await voiceRow(page, first).waitFor();
+  };
+  const voiceSearch = page.getByPlaceholder('Search voices or episodes…');
+
   await turnPage('Previous', 1);
+  await clickAndHold(6);
+  await openTab(/^Catalogue/, 7);
+  await release();
+  check((await plays()).length === 0 && await toasts() === 0, 'switching the Voices tab cancels a loading clip');
+
+  await button(7).click();
+  await pausing(7);
+  await openTab(/^Review Queue/, 1);
+  check(await paused(), 'switching the Voices tab stops playback');
+
+  await openTab(/^Catalogue/, 7);
+  await plays();
+  await requestClips(3);
+  await voiceSearch.fill('Voice');
+  await releaseClips();
+  check((await plays()).length === 0 && await toasts() === 0, 'searching the catalogue cancels a clip lookup');
+
+  await button(7).click();
+  await pausing(7);
+  await voiceSearch.fill('');
+  check(await paused(), 'clearing the catalogue search stops playback');
+
+  await page.route('**/api/people/1?*', (route) => route.fulfill({ json: personDetail('Host') }));
+  await page.route('**/api/people/1/speech?*', (route) => route.fulfill({ json: {
+    truncated: false,
+    results: [{
+      post_id: 8, post_guid: 'voice-8', post_title: 'Voice 08', feed_id: 1, feed_title: 'Mock Feed', release_date: null,
+      segment_id: 80, text: 'hello there', original_start: 31, original_end: 40, processed_start: 31, processed_end: 40,
+      cut: false, audio_url: '/api/mock-audio/8.wav', approximate: false,
+    }],
+  } }));
+  await page.goto(`${base}/people/1`);
+  const speechSearch = page.getByLabel('Search transcripts');
+  const playLine = page.getByRole('button', { name: 'Play', exact: true });
+  await speechSearch.fill('hello');
+  await playLine.waitFor();
+  holding = true;
+  const lineRequested = page.waitForRequest('**/api/mock-audio/8.wav');
+  await playLine.click();
+  await lineRequested;
+  await speechSearch.fill('hello t');
+  await release();
+  check((await plays()).length === 0 && await toasts() === 0, 'changing a transcript search cancels a loading clip');
+
+  await playLine.click();
+  await page.getByRole('button', { name: 'Pause', exact: true }).waitFor({ timeout: 5000 });
+  await page.getByRole('button', { name: 'Clear', exact: true }).click();
+  check(await paused(), 'clearing a transcript search stops playback');
+
+  await page.goto(`${base}/voices`);
+  await voiceRow(page, 5).waitFor();
   await clickAndHold(5);
   await page.getByRole('link', { name: 'Jobs' }).first().click();
   await page.waitForURL('**/jobs');
   await release();
   check((await plays()).length === 0 && await toasts() === 0, 'leaving the page cancels a loading clip');
+});
+
+await scenario('cached data does not outlive the account', { width: 1280, height: 800 }, async (page) => {
+  const accounts = {
+    alice: { id: 1, username: 'alice', role: 'admin' },
+    bob: { id: 2, username: 'bob', role: 'user' },
+    carol: { id: 3, username: 'carol', role: 'admin' },
+  };
+  let current = accounts.alice;
+  let held = null;
+  await page.route('**/api/auth/status', (r) =>
+    r.fulfill({ json: { require_auth: true, landing_page_enabled: false, show_discord_integration: false } })
+  );
+  await page.route('**/api/auth/me', (r) =>
+    r.fulfill(current ? { json: { user: current } } : { status: 401, json: { error: 'Authentication required.' } })
+  );
+  await page.route('**/api/auth/login', (r) => {
+    current = accounts[r.request().postDataJSON().username];
+    return r.fulfill({ json: { user: current } });
+  });
+  await page.route('**/api/auth/logout', (r) => r.fulfill({ json: { status: 'ok' } }));
+  await page.route('**/api/auth/change-password', (r) => r.fulfill({ json: { status: 'ok' } }));
+  await page.route('**/api/auth/users', (r) => r.fulfill({ json: { users: [] } }));
+  await page.route('**/api/people?*', async (r) => {
+    const name = `Known to ${current?.username}`;
+    if (held) await new Promise((resolve) => held.push(resolve));
+    return r.fulfill({ json: { people: [{
+      identity_id: 1, name, episode_count: 1, feed_count: 1, speaking_seconds: 60, last_appearance: null,
+    }] } }).catch(() => {});
+  });
+
+  // Opens People while its response is held, so only cached names can show.
+  const cachedNames = async () => {
+    held = [];
+    const requested = page.waitForRequest('**/api/people?*');
+    await page.getByRole('link', { name: 'People', exact: true }).first().click();
+    await requested;
+    await page.waitForTimeout(500);
+    const names = await page.getByText(/^Known to /).allTextContents();
+    held.forEach((resolve) => resolve());
+    held = null;
+    await page.getByText(`Known to ${current.username}`).waitFor({ timeout: 5000 });
+    return names.join();
+  };
+  // Changing the password makes the app read the signed-in user again.
+  const changePassword = async () => {
+    await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
+    await page.getByRole('button', { name: 'Users', exact: true }).first().click();
+    await page.getByLabel('Current password').fill('old');
+    await page.getByLabel('New password', { exact: true }).fill('new');
+    await page.getByLabel('Confirm new password').fill('new');
+    const refreshed = page.waitForResponse('**/api/auth/me');
+    await page.getByRole('button', { name: 'Change password' }).click();
+    await refreshed;
+    await page.waitForTimeout(500);
+  };
+  const signIn = async (username) => {
+    await page.getByLabel('Username').fill(username);
+    await page.getByLabel('Password').fill('secret');
+    await page.locator('button[type=submit]').click();
+    await page.getByRole('link', { name: 'People', exact: true }).first().waitFor();
+  };
+
+  await page.goto(`${base}/people`);
+  await page.getByText('Known to alice').waitFor();
+  await changePassword();
+  check(await cachedNames() === 'Known to alice', 'refreshing the same user keeps the cache');
+
+  current = accounts.carol;
+  await changePassword();
+  check(await cachedNames() === '', 'a different signed-in user starts with an empty cache');
+
+  current = null;
+  await changePassword();
+  await signIn('bob');
+  check(await cachedNames() === '', 'an expired session leaves nothing for the next user');
+
+  await page.getByRole('button', { name: 'Logout' }).first().click();
+  await signIn('alice');
+  check(await cachedNames() === '', 'logging out leaves nothing for the next user');
 });
 
 const openFeed = async (page, title = 'Mock Feed') => {
@@ -815,6 +971,82 @@ await scenario('jobs page needs attention queue (desktop)', { width: 1280, heigh
   await page.waitForFunction(() => !document.body.innerText.includes('Needs attention'));
   check(retriedId === 'fail-2', 'Retry calls /api/jobs/fail-2/retry');
   check((await navBadge.count()) === 0, 'Nav badge disappears when queue is empty');
+});
+
+await scenario('jobs page ignores superseded queue responses', { width: 1280, height: 720 }, async (page) => {
+  let queue = Array.from({ length: 60 }, (_, i) => ({
+    job_id: `fail-${i + 1}`, post_guid: `guid-fail-${i + 1}`, post_id: 101 + i, post_title: `Broken ${i + 1}`,
+    feed_id: 1, feed_title: 'Mock Feed', status: 'failed', step: 2, step_name: 'Transcribing', total_steps: 4,
+    progress_percentage: 50, created_at: '2026-10-01T10:00:00', started_at: '2026-10-01T10:00:05',
+    completed_at: '2026-10-01T10:05:00', failed_at: '2026-10-01T10:05:00', error_message: 'Rate limit exceeded', attempt_count: 1,
+  }));
+  // Each held response keeps the queue as it was when it was requested.
+  const held = [];
+  let holding = false;
+  await page.route('**/api/jobs/failed?*', async (r) => {
+    const params = new URL(r.request().url()).searchParams;
+    const offset = Number(params.get('offset'));
+    const json = { items: queue.slice(offset, offset + Number(params.get('limit'))), total: queue.length, limit: 50, offset };
+    if (holding) await new Promise((resolve) => held.push(resolve));
+    return r.fulfill({ json }).catch(() => {});
+  });
+  await page.route('**/api/jobs/failed/count', (r) => r.fulfill({ json: { count: queue.length } }));
+  await page.route('**/api/jobs/*/dismiss', (r) => {
+    const id = decodeURIComponent(r.request().url().match(/\/api\/jobs\/([^/]+)\//)[1]);
+    queue = queue.filter((item) => item.job_id !== id);
+    return r.fulfill({ json: { status: 'dismissed', message: 'Failed job dismissed' } });
+  });
+  const requests = async (count) => {
+    for (let i = 0; i < 50 && held.length < count; i++) await page.waitForTimeout(100);
+    await page.waitForTimeout(300);
+    return held.length;
+  };
+  const respond = async (index) => {
+    held[index]();
+    await page.waitForTimeout(500);
+  };
+
+  await page.goto(`${base}/jobs`);
+  const section = page.getByRole('region', { name: 'Needs attention' });
+  await section.waitFor({ timeout: 10000 });
+  const rows = section.getByRole('link', { name: /^Broken \d+$/ });
+  const first = section.getByRole('link', { name: 'Broken 1', exact: true });
+  const refresh = page.getByRole('button', { name: 'Refresh', exact: true }).first();
+  const navBadge = page.getByTestId('jobs-nav-failed-badge');
+  check(await rows.count() === 50, 'the queue starts with one page');
+
+  holding = true;
+  await refresh.click();
+  await requests(1);
+  await section.getByRole('button', { name: 'Dismiss', exact: true }).first().click();
+  check(await requests(2) === 2, 'a dismiss refreshes the queue without waiting for an older request');
+  await respond(1);
+  check(await first.count() === 0, 'the dismissed failure leaves the queue');
+  await respond(0);
+  check(await first.count() === 0, 'an older response does not restore a dismissed failure');
+  check((await navBadge.textContent())?.trim() === '59', 'an older response does not restore the old count');
+
+  await refresh.click();
+  await requests(3);
+  await refresh.click();
+  await refresh.click();
+  check(await requests(4) === 3, 'refreshes do not overlap');
+  await respond(2);
+  check(await requests(4) === 4, 'one more refresh runs afterwards');
+  await respond(3);
+  check(await requests(5) === 4, 'and only one');
+
+  await refresh.click();
+  await requests(5);
+  await section.getByRole('button', { name: 'Load more' }).click();
+  await requests(6);
+  await respond(5);
+  check(await rows.count() === 59, 'Load more adds the next page');
+  await respond(4);
+  check(await rows.count() === 59, 'an older refresh does not drop the loaded page');
+  await requests(7);
+  await respond(6);
+  check(await rows.count() === 59 && held.length === 7, 'the replaced refresh runs once Load more is done');
 });
 
 await scenario('jobs page needs attention notices (desktop)', { width: 1280, height: 720 }, async (page) => {

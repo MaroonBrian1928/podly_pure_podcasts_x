@@ -78,7 +78,11 @@ def test_llm_chapter_fallback_tagging_disabled_skips_resolver_and_writer() -> No
     assert finalize_kwargs["original_duration_seconds"] == 600.0
 
 
-def test_llm_description_chapters_skip_word_refiner_and_write_unmodified() -> None:
+def test_llm_description_chapters_skip_word_refiner_and_write_unmodified(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "output.mp3"
+    output.write_bytes(b"ad-cut audio")
     config = create_standard_test_config()
     config.enable_llm_chapter_fallback_tagging = True
     # Intra-segment refinement OFF -> description chapters are written verbatim.
@@ -139,7 +143,7 @@ def test_llm_description_chapters_skip_word_refiner_and_write_unmodified() -> No
             "podcast_processor.podcast_processor.write_adjusted_chapters"
         ) as write_mock,
     ):
-        processor._perform_llm_based_processing(post, job, "/tmp/output.mp3")
+        processor._perform_llm_based_processing(post, job, str(output))
 
     resolve_mock.assert_called_once()
     assert write_mock.call_count == 1
@@ -147,7 +151,11 @@ def test_llm_description_chapters_skip_word_refiner_and_write_unmodified() -> No
     assert write_mock.call_args.kwargs["removed_segments"] == []
 
 
-def test_llm_description_chapters_refined_when_word_level_enabled() -> None:
+def test_llm_description_chapters_refined_when_word_level_enabled(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "output.mp3"
+    output.write_bytes(b"ad-cut audio")
     config = create_standard_test_config()
     config.enable_llm_chapter_fallback_tagging = True
     config.enable_boundary_refinement = True
@@ -205,13 +213,17 @@ def test_llm_description_chapters_refined_when_word_level_enabled() -> None:
             return_value=refined_chapters,
         ) as refine_mock,
     ):
-        processor._perform_llm_based_processing(post, job, "/tmp/output.mp3")
+        processor._perform_llm_based_processing(post, job, str(output))
 
     assert refine_mock.called
     assert write_mock.call_args.kwargs["chapters_to_keep"] == refined_chapters
 
 
-def test_llm_transcript_chapters_exclude_removed_ad_overlap_segments() -> None:
+def test_llm_transcript_chapters_exclude_removed_ad_overlap_segments(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "output.mp3"
+    output.write_bytes(b"ad-cut audio")
     config = create_standard_test_config()
     config.enable_llm_chapter_fallback_tagging = True
 
@@ -275,7 +287,7 @@ def test_llm_transcript_chapters_exclude_removed_ad_overlap_segments() -> None:
             "podcast_processor.podcast_processor.write_adjusted_chapters"
         ) as write_mock,
     ):
-        processor._perform_llm_based_processing(post, job, "/tmp/output.mp3")
+        processor._perform_llm_based_processing(post, job, str(output))
 
     topic_input_segments = topic_mock.call_args.args[0]
     assert [segment.sequence_num for segment in topic_input_segments] == [0, 2]
@@ -354,7 +366,11 @@ def test_transcript_topic_chapters_pull_coarse_boundary_back_to_title_match() ->
     ]
 
 
-def test_llm_embedded_chapters_adjust_each_marker_by_prior_removed_audio() -> None:
+def test_llm_embedded_chapters_adjust_each_marker_by_prior_removed_audio(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "output.mp3"
+    output.write_bytes(b"ad-cut audio")
     config = create_standard_test_config()
     config.enable_llm_chapter_fallback_tagging = True
 
@@ -403,7 +419,7 @@ def test_llm_embedded_chapters_adjust_each_marker_by_prior_removed_audio() -> No
             "podcast_processor.podcast_processor.write_adjusted_chapters"
         ) as write_mock,
     ):
-        processor._perform_llm_based_processing(post, job, "/tmp/output.mp3")
+        processor._perform_llm_based_processing(post, job, str(output))
 
     assert write_mock.call_args.kwargs["chapters_to_keep"] == embedded_chapters
     assert write_mock.call_args.kwargs["removed_segments"] == [

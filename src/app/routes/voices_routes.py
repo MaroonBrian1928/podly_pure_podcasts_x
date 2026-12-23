@@ -966,7 +966,11 @@ def _catalogue_fingerprint() -> tuple[Any, ...]:
     queries = (
         "SELECT count(*), max(id), total(coalesce(identity_id, 0) * id),"
         " total(length(coalesce(match_status, '')) * id),"
-        " total(coalesce(match_score, 0) * id), total(length(speaker_label) * id)"
+        " total(coalesce(match_score, 0) * id), total(length(speaker_label) * id),"
+        # Every rewrite of a row, its embedding included, stamps created_at. The
+        # modulus keeps the exact microsecond sum within SQLite's integers.
+        " sum((strftime('%s', created_at) * 1000000"
+        " + CAST(substr(created_at, 21, 6) AS INTEGER)) % 1000000007)"
         " FROM speaker_voiceprint",
         "SELECT group_concat(id || ':' || name, '|') FROM speaker_identity",
         "SELECT group_concat(id || ':' || coalesce(title, ''), '|') FROM feed",
@@ -1478,6 +1482,10 @@ def _writer_conflict_response(
     return _conflict_response(ids_by_post, requested_ids)
 
 
+def _are_voiceprint_ids(values: list[Any]) -> bool:
+    return all(type(i) is int and 0 < i < 2**63 for i in values)
+
+
 @voices_bp.route("/api/voices/assign", methods=["POST"])
 def api_voices_assign() -> flask.Response:
     """Assign an identity name to one or more voiceprints as 'verified' and re-run matching."""
@@ -1492,6 +1500,10 @@ def api_voices_assign() -> flask.Response:
         return flask.make_response(
             jsonify({"error": "voiceprint_ids must be a non-empty list."}), 400
         )
+    if not _are_voiceprint_ids(vp_ids):
+        return flask.make_response(
+            jsonify({"error": "voiceprint_ids must be positive integers."}), 400
+        )
     if not isinstance(name, str) or not name.strip():
         return flask.make_response(
             jsonify({"error": "name must be a non-empty string."}), 400
@@ -1502,25 +1514,24 @@ def api_voices_assign() -> flask.Response:
         return err
     clean_name = name.strip()
 
-    if all(type(v) is int for v in vp_ids):
-        requested_ids = set(vp_ids)
-        requested = {
-            int(vp_id): (int(post_id), str(label).strip())
-            for vp_id, post_id, label in db.session.query(
-                SpeakerVoiceprint.id,
-                SpeakerVoiceprint.post_id,
-                SpeakerVoiceprint.speaker_label,
-            ).filter(SpeakerVoiceprint.id.in_(list(requested_ids)[:_SQL_IN_CHUNK_SIZE]))
-        }
-        if requested_ids == requested.keys():
-            identity_id = (
-                db.session.query(SpeakerIdentity.id)
-                .filter(SpeakerIdentity.name == clean_name)
-                .scalar()
-            )
-            conflicts = _same_post_conflict_ids(identity_id, requested, set(allow_ids))
-            if conflicts:
-                return _conflict_response(conflicts, requested_ids)
+    requested_ids = set(vp_ids)
+    requested = {
+        int(vp_id): (int(post_id), str(label).strip())
+        for vp_id, post_id, label in db.session.query(
+            SpeakerVoiceprint.id,
+            SpeakerVoiceprint.post_id,
+            SpeakerVoiceprint.speaker_label,
+        ).filter(SpeakerVoiceprint.id.in_(list(requested_ids)[:_SQL_IN_CHUNK_SIZE]))
+    }
+    if requested_ids == requested.keys():
+        identity_id = (
+            db.session.query(SpeakerIdentity.id)
+            .filter(SpeakerIdentity.name == clean_name)
+            .scalar()
+        )
+        conflicts = _same_post_conflict_ids(identity_id, requested, set(allow_ids))
+        if conflicts:
+            return _conflict_response(conflicts, requested_ids)
 
     res = writer_client.action(
         "assign_voiceprints_identity",
@@ -1533,9 +1544,7 @@ def api_voices_assign() -> flask.Response:
     )
     if not res or not res.success:
         err_msg = str(getattr(res, "error", None) or "Failed to assign identity.")
-        mapped = _writer_conflict_response(
-            err_msg, {v for v in vp_ids if type(v) is int}
-        )
+        mapped = _writer_conflict_response(err_msg, requested_ids)
         if mapped is not None:
             return mapped
         return flask.make_response(jsonify({"error": err_msg}), 400)
@@ -1556,6 +1565,10 @@ def api_voices_reject() -> flask.Response:
     if not isinstance(vp_ids, list) or not vp_ids:
         return flask.make_response(
             jsonify({"error": "voiceprint_ids must be a non-empty list."}), 400
+        )
+    if not _are_voiceprint_ids(vp_ids):
+        return flask.make_response(
+            jsonify({"error": "voiceprint_ids must be positive integers."}), 400
         )
 
     res = writer_client.action(
@@ -1580,22 +1593,19 @@ def api_voices_hold() -> flask.Response:
 
     payload = request.get_json(silent=True) or {}
     vp_ids = payload.get("voiceprint_ids")
-    if (
-        not isinstance(vp_ids, list)
-        or not vp_ids
-        or any(type(i) is not int or not 0 < i < 2**63 for i in vp_ids)
-    ):
+    if not isinstance(vp_ids, list) or not vp_ids or not _are_voiceprint_ids(vp_ids):
         return flask.make_response(
             jsonify({"error": "voiceprint_ids must be a non-empty list of ids."}), 400
         )
 
     found = {
         int(vp_id): (identity_id, status)
+        for batch in _chunked_ints(set(vp_ids))
         for vp_id, identity_id, status in db.session.query(
             SpeakerVoiceprint.id,
             SpeakerVoiceprint.identity_id,
             SpeakerVoiceprint.match_status,
-        ).filter(SpeakerVoiceprint.id.in_(vp_ids[:_SQL_IN_CHUNK_SIZE]))
+        ).filter(SpeakerVoiceprint.id.in_(batch))
     }
     if any(vp_id not in found for vp_id in vp_ids):
         return flask.make_response(jsonify({"error": "Voiceprint not found."}), 404)

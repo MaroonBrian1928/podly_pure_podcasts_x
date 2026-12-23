@@ -43,13 +43,14 @@ def _apply_existing_post_updates(
                 field_name == "guid"
                 and post_update["guid"] != post.guid
                 and not Post.query.filter(
-                    Post.guid == post.guid, Post.id != post.id
+                    Post.guid.in_([post.guid, post_update["guid"]]),
+                    Post.id != post.id,
                 ).first()
             ):
                 # Jobs reference posts by guid; repoint them so the repaired
                 # post keeps its job history and isn't re-queued as job-less.
-                # Skipped while another feed's post still shares the old
-                # guid, since those jobs may be that post's.
+                # Skipped while another feed's post has the old or the new
+                # guid, since that would mix two episodes' jobs.
                 ProcessingJob.query.filter_by(post_guid=post.guid).update(
                     {"post_guid": post_update["guid"]}, synchronize_session=False
                 )

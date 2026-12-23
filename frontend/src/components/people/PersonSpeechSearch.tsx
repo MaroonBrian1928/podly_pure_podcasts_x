@@ -107,11 +107,21 @@ export default function PersonSpeechSearch({
   const [input, setInput] = useState('');
   const [debounced, setDebounced] = useState('');
   const player = useClipPlayer();
+  const { stopClip } = player;
+
+  const changeInput = (value: string) => {
+    stopClip();
+    setInput(value);
+  };
 
   useEffect(() => {
-    const handle = window.setTimeout(() => setDebounced(input.trim()), DEBOUNCE_MS);
+    const handle = window.setTimeout(() => {
+      // The old results stay playable until now.
+      stopClip();
+      setDebounced(input.trim());
+    }, DEBOUNCE_MS);
     return () => window.clearTimeout(handle);
-  }, [input]);
+  }, [input, stopClip]);
 
   const active = debounced.length >= MIN_CHARS;
   const { data, isFetching, isError } = useQuery({
@@ -139,7 +149,7 @@ export default function PersonSpeechSearch({
             inputMode="search"
             autoComplete="off"
             value={input}
-            onChange={e => setInput(e.target.value)}
+            onChange={e => changeInput(e.target.value)}
             maxLength={100}
             enterKeyHint="search"
             className="input w-full text-base sm:text-sm"
@@ -147,7 +157,7 @@ export default function PersonSpeechSearch({
           {input && (
             <button
               type="button"
-              onClick={() => setInput('')}
+              onClick={() => changeInput('')}
               className="btn btn-secondary shrink-0"
             >
               Clear

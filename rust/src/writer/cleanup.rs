@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -370,9 +371,16 @@ fn cleanup_original_audio_only(
         return Ok(json!({"post_id": post_id}));
     }
     if let Some(path) = unprocessed {
-        let path = Path::new(&path);
-        if path.exists() && path.is_file() {
-            let _ = fs::remove_file(path);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            // Failing keeps the path, so the next cleanup retries the file.
+            Err(err) => {
+                return Err(error(
+                    "file_delete_failed",
+                    &format!("Unable to delete {path}: {err}"),
+                ))
+            }
         }
     }
     transaction

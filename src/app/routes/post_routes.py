@@ -71,6 +71,7 @@ from app.routes.post_utils import (
 )
 from app.runtime_config import config as runtime_config
 from app.speaker_anomalies import detect_speaker_cut_anomalies
+from app.speaker_history import accessible_feed_ids
 from app.writer.client import writer_client
 from podcast_processor.chapter_filter import parse_filter_strings
 from podcast_processor.chapter_reader import read_chapters
@@ -899,6 +900,20 @@ def _attach_speaker_identity(
         entry["speaker_identity_status"] = vp_info["speaker_identity_status"]
 
 
+def _hide_speaker_names_of_unseen_feed(stats: dict[str, Any], post: Post) -> None:
+    """Drop recognised speakers from the stats when the user can't see the feed."""
+    accessible = accessible_feed_ids(getattr(g, "current_user", None))
+    if accessible is None or post.feed_id in accessible:
+        return
+    for entry in (
+        *stats["transcript_segments"],
+        *stats["processing_stats"]["speaker_breakdown"],
+    ):
+        entry.pop("speaker_identity", None)
+        entry.pop("speaker_identity_status", None)
+    stats["speaker_cut_anomalies"] = []
+
+
 @post_bp.route("/api/posts/<path:p_guid>/stats", methods=["GET"])
 def api_post_stats(p_guid: str) -> flask.Response:
     """Get processing statistics for a post in JSON format."""
@@ -931,6 +946,7 @@ def api_post_stats(p_guid: str) -> flask.Response:
         srv_root=get_srv_root(),
     )
     if rust_stats is not None:
+        _hide_speaker_names_of_unseen_feed(rust_stats, post)
         _maybe_add_admin_cost_estimate(rust_stats, post)
         return flask.jsonify(rust_stats)
 
@@ -1239,6 +1255,7 @@ def api_post_stats(p_guid: str) -> flask.Response:
             },
         }
 
+    _hide_speaker_names_of_unseen_feed(stats_data, post)
     _maybe_add_admin_cost_estimate(stats_data, post)
     return flask.jsonify(stats_data)
 

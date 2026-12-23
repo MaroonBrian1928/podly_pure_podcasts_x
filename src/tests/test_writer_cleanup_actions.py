@@ -1,4 +1,7 @@
 from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
 
 from app.extensions import db
 from app.models import (
@@ -14,6 +17,7 @@ from app.models import (
     TranscriptSegment,
 )
 from app.writer.actions.cleanup import (
+    cleanup_original_audio_only_action,
     clear_post_processing_data_action,
     clear_post_processing_data_keep_transcript_action,
 )
@@ -328,3 +332,57 @@ def test_full_cleanup_removes_voiceprints_of_every_source(app) -> None:
 
         assert SpeakerVoiceprint.query.filter_by(post_id=post.id).count() == 0
         assert SpeakerVoiceprintRejection.query.count() == 0
+
+
+def _post_with_original(path: str) -> Post:
+    feed = Feed(title="F", rss_url="https://example.com/original.xml")
+    db.session.add(feed)
+    db.session.flush()
+    post = Post(
+        feed_id=feed.id,
+        guid="original",
+        download_url="https://example.com/original.mp3",
+        title="Original",
+        unprocessed_audio_path=path,
+    )
+    db.session.add(post)
+    db.session.add(
+        ProcessingJob(id="job-original", post_guid="original", status="completed")
+    )
+    db.session.commit()
+    return post
+
+
+def test_cleanup_original_audio_keeps_the_path_until_the_file_is_deleted(
+    app, tmp_path, monkeypatch
+) -> None:
+    original = tmp_path / "original.mp3"
+    original.write_text("orig")
+    unlink = Path.unlink
+
+    def denied(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    with app.app_context():
+        post = _post_with_original(str(original))
+        monkeypatch.setattr(Path, "unlink", denied)
+        with pytest.raises(PermissionError):
+            cleanup_original_audio_only_action({"post_id": post.id})
+        db.session.rollback()
+        assert post.unprocessed_audio_path == str(original)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        cleanup_original_audio_only_action({"post_id": post.id})
+        assert not original.exists()
+        assert post.unprocessed_audio_path is None
+
+
+@pytest.mark.parametrize("gone", ["missing.mp3", "file.txt/original.mp3"])
+def test_cleanup_original_audio_clears_the_path_of_a_missing_file(
+    app, tmp_path, gone: str
+) -> None:
+    (tmp_path / "file.txt").write_text("not a directory")
+    with app.app_context():
+        post = _post_with_original(str(tmp_path / gone))
+        cleanup_original_audio_only_action({"post_id": post.id})
+        assert post.unprocessed_audio_path is None

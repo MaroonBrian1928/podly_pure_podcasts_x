@@ -4,13 +4,25 @@ import json
 from collections.abc import Generator
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
+from flask import g
 
 from app import speaker_anomalies
+from app.auth.service import AuthenticatedUser
 from app.extensions import db
-from app.models import Feed, Post, SpeakerIdentity, SpeakerVoiceprint, TranscriptSegment
+from app.models import (
+    Feed,
+    Post,
+    SpeakerIdentity,
+    SpeakerVoiceprint,
+    TranscriptSegment,
+    User,
+    UserFeed,
+)
+from app.routes import post_routes
 from app.routes.post_routes import post_bp
 from tests.test_rust_python_parity import _rust_binary_path
 from tests.test_speaker_history import make_app
@@ -275,3 +287,74 @@ def test_anomalies_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
                 "result"
             ] == speaker_anomalies._detect_python(post_id)
         assert speaker_anomalies._detect_python(target.id)
+
+
+@pytest.mark.parametrize("rust", [False, True], ids=["python", "rust"])
+def test_stats_hide_speakers_of_a_feed_the_user_cannot_see(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rust: bool
+) -> None:
+    binary = _rust_binary_path()
+    if rust and binary is None:
+        pytest.skip("podly_tools binary not built; skipping the Rust stats path")
+    monkeypatch.setenv("PODLY_RUST_STATS_ENABLED", "true" if rust else "false")
+    monkeypatch.setenv("PODLY_RUST_SPEAKERS_ENABLED", "false")
+    if binary is not None:
+        monkeypatch.setenv("PODLY_RUST_TOOLS_BIN", str(binary))
+    monkeypatch.setattr(
+        post_routes, "_sqlite_db_path_for_sidecar", lambda: tmp_path / "speakers.db"
+    )
+    rendered: list[bool] = []
+    render = post_routes.try_render_post_stats
+
+    def recording(**kwargs: Any) -> dict[str, Any] | None:
+        stats = render(**kwargs)
+        rendered.append(stats is not None)
+        return stats
+
+    monkeypatch.setattr(post_routes, "try_render_post_stats", recording)
+
+    app = make_app(tmp_path, require_auth=True)
+    app.register_blueprint(post_bp)
+    active: dict[str, AuthenticatedUser] = {}
+
+    @app.before_request
+    def _login() -> None:
+        g.current_user = active["user"]
+
+    with app.app_context():
+        seed_history()
+        db.session.add(Feed(id=3, title="Three", rss_url="https://a/3"))
+        user = User(username="listener", password_hash="x", role="user")
+        db.session.add(user)
+        db.session.flush()
+        Post.query.update({"feed_id": 3})
+        db.session.commit()
+        user_id = user.id
+        client = app.test_client()
+
+        def stats() -> dict[str, Any]:
+            response = client.get("/api/posts/target/stats")
+            assert response.status_code == 200
+            return response.get_json()
+
+        active["user"] = AuthenticatedUser(user_id, "listener", "user")
+        hidden = stats()
+        db.session.add(UserFeed(user_id=user_id, feed_id=3))
+        db.session.commit()
+        visible = stats()
+
+    assert rendered == [rust, rust]
+    assert [a["name"] for a in visible["speaker_cut_anomalies"]] == ["Brad"]
+    named = [
+        *visible["transcript_segments"],
+        *visible["processing_stats"]["speaker_breakdown"],
+    ]
+    assert any(entry.get("speaker_identity") == "Brad" for entry in named)
+    assert "Brad" not in json.dumps(hidden)
+
+    # Nothing but the names and anomalies differs.
+    for entry in named:
+        entry.pop("speaker_identity", None)
+        entry.pop("speaker_identity_status", None)
+    visible["speaker_cut_anomalies"] = []
+    assert hidden == visible

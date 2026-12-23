@@ -29,6 +29,7 @@ from app.models import (
     TranscriptSegment,
 )
 from app.routes.post_routes import post_bp
+from app.voiceprints_cli import import_voiceprints_jsonl
 from app.voiceprints_cli import register_cli as register_voiceprints_cli
 from podcast_processor import voiceprints as voiceprints_module
 from podcast_processor.transcribe import (
@@ -2256,3 +2257,131 @@ def test_word_timestamp_recovery_honours_the_show_setting(
     # The global setting is on, but this show is off: the recovery request
     # must not ask for embeddings.
     assert seen == [False]
+
+
+@pytest.mark.parametrize("rust", [False, True], ids=["python", "rust"])
+def test_matcher_result_is_dropped_when_a_reprocess_reuses_the_row_id(
+    tmp_path: Path, rust: bool
+) -> None:
+    import base64
+
+    from app.writer.actions.voiceprints import (
+        replace_server_voiceprints_action,
+        update_voiceprint_matches_action,
+    )
+    from app.writer.client import writer_client
+
+    binary = _rust_tools_bin()
+    if rust and binary is None:
+        pytest.skip("podly_tools binary not built; skipping Rust matcher check")
+
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        named, target = _seed_feed_and_posts(2)
+        alice = SpeakerIdentity(name="Alice")
+        db.session.add(alice)
+        db.session.flush()
+        blob, dim = pack_embedding((1.0, 0.0))
+        for post, identity_id, status in (
+            (named, alice.id, "verified"),
+            (target, None, None),
+        ):
+            db.session.add(
+                SpeakerVoiceprint(
+                    post_id=post.id,
+                    speaker_label="SPEAKER_00",
+                    model="m",
+                    space="s",
+                    dim=dim,
+                    embedding=blob,
+                    source="server",
+                    identity_id=identity_id,
+                    match_status=status,
+                )
+            )
+        db.session.commit()
+        target_id = target.id
+        old_id = SpeakerVoiceprint.query.filter_by(post_id=target_id).one().id
+        reprocess = True
+
+        def reprocess_then_write(
+            _name: str, params: dict[str, Any], wait: bool = True
+        ) -> SimpleNamespace:
+            if reprocess:
+                other, other_dim = pack_embedding((0.0, 1.0))
+                replace_server_voiceprints_action(
+                    {
+                        "post_id": target_id,
+                        "model": "m",
+                        "space": "s",
+                        "voiceprints": [
+                            {
+                                "speaker_label": "SPEAKER_00",
+                                "dim": other_dim,
+                                "embedding_b64": base64.b64encode(other).decode(),
+                            }
+                        ],
+                    }
+                )
+                db.session.commit()
+            data = update_voiceprint_matches_action(params)
+            db.session.commit()
+            return SimpleNamespace(success=True, data=data)
+
+        env = {"PODLY_RUST_VOICEPRINT_MATCH_ENABLED": "true" if rust else "false"}
+        if binary is not None:
+            env["PODLY_RUST_TOOLS_BIN"] = str(binary)
+        with (
+            patch.dict("os.environ", env),
+            patch.object(writer_client, "action", reprocess_then_write),
+        ):
+            counts = voiceprints_module.run_matching_all()
+            assert (counts["auto"], counts["updated"]) == (1, 0)
+            row = SpeakerVoiceprint.query.filter_by(post_id=target_id).one()
+            assert (row.id, row.identity_id) == (old_id, None)
+
+            reprocess = False
+            assert voiceprints_module.run_matching_all()["updated"] == 1
+
+
+def test_voiceprints_cli_import_skips_a_guid_shared_by_several_feeds(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = _make_test_app(tmp_path)
+    with app.app_context():
+        db.create_all()
+        (post,) = _seed_feed_and_posts(1)
+        other_feed = Feed(title="Other", rss_url="https://example.com/other.xml")
+        db.session.add(other_feed)
+        db.session.flush()
+        db.session.add(
+            Post(
+                feed_id=other_feed.id,
+                guid=post.guid,
+                download_url="https://example.com/other.mp3",
+                title="Same guid",
+            )
+        )
+        db.session.commit()
+        record = {
+            "speaker_label": "SPEAKER_00",
+            "model": "m",
+            "embedding": [1.0, 0.0],
+        }
+        jsonl_path = tmp_path / "shared.jsonl"
+        jsonl_path.write_text(
+            json.dumps({**record, "post_guid": post.guid})
+            + "\n"
+            + json.dumps({**record, "post_id": post.id})
+            + "\n",
+            encoding="utf-8",
+        )
+
+        with caplog.at_level("WARNING", logger="global_logger"):
+            summary = import_voiceprints_jsonl(jsonl_path)
+
+        assert (summary["imported"], summary["skipped"]) == (1, 1)
+        assert "Skipping line 1" in caplog.text
+        assert "use post_id" in caplog.text
+        assert [vp.post_id for vp in SpeakerVoiceprint.query.all()] == [post.id]

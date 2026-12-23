@@ -1304,6 +1304,11 @@ export default function VoicesPage() {
   const [selectedFeedId, setSelectedFeedId] = useState<string>('');
   const [searchTerm, setSearchTerm] = useState('');
 
+  const selectTab = (tab: ActiveTab) => {
+    if (tab !== activeTab) player.stopClip();
+    setActiveTab(tab);
+  };
+
   const {
     data: catalogue,
     isLoading: catalogueLoading,
@@ -1607,7 +1612,7 @@ export default function VoicesPage() {
       <div className="flex items-center gap-2 border-b border-gray-200">
         <button
           type="button"
-          onClick={() => setActiveTab('review')}
+          onClick={() => selectTab('review')}
           className={`border-b-2 px-3 py-2 text-sm font-medium transition-colors ${
             activeTab === 'review'
               ? 'border-blue-600 text-blue-600'
@@ -1618,7 +1623,7 @@ export default function VoicesPage() {
         </button>
         <button
           type="button"
-          onClick={() => setActiveTab('catalogue')}
+          onClick={() => selectTab('catalogue')}
           className={`border-b-2 px-3 py-2 text-sm font-medium transition-colors ${
             activeTab === 'catalogue'
               ? 'border-blue-600 text-blue-600'
@@ -1755,7 +1760,10 @@ export default function VoicesPage() {
               <input
                 type="search"
                 value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
+                onChange={(e) => {
+                  player.stopClip();
+                  setSearchTerm(e.target.value);
+                }}
                 placeholder="Search voices or episodes…"
                 className="input text-sm"
               />

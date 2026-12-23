@@ -9,6 +9,7 @@ routinely serve MP4/AAC audio under a ``.mp3`` name.
 
 import logging
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -409,6 +410,7 @@ def write_adjusted_chapters(
     audio_path: str,
     chapters_to_keep: list[Chapter],
     removed_segments: list[tuple[float, float]],
+    intact_copy_path: str | None = None,
 ) -> None:
     """
     Write chapters to an audio file with timestamps adjusted for removed segments.
@@ -419,6 +421,8 @@ def write_adjusted_chapters(
         audio_path: Path to the audio file
         chapters_to_keep: List of chapters that were not removed as ads
         removed_segments: List of (start_sec, end_sec) tuples that were removed
+        intact_copy_path: Same audio, copied back before the Python writer retries
+            a failed Rust write, which may have left audio_path half-written
     """
     adjusted_chapters = recalculate_chapter_times(chapters_to_keep, removed_segments)
     if rust_audio_enabled():
@@ -436,4 +440,6 @@ def write_adjusted_chapters(
             removed_windows=removed_segments,
         ):
             return
+        if intact_copy_path is not None:
+            shutil.copyfile(intact_copy_path, audio_path)
     write_chapters(audio_path, adjusted_chapters)

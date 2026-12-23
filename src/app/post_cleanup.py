@@ -228,8 +228,9 @@ def _load_latest_job_status_map(
 def cleanup_original_audio(retention_days: int | None) -> int:
     """Delete retained original audio files for completed episodes.
 
-    When ``retention_days > 0``, removes originals whose processing completed
-    more than ``retention_days`` ago. When ``retention_days`` is ``None`` or
+    When ``retention_days > 0``, removes originals whose latest completed job
+    finished more than ``retention_days`` ago (the processed file's time counts
+    only when no completion time is recorded). When ``retention_days`` is ``None`` or
     ``<= 0``, removes any leftover kept originals of completed episodes.
     Never touches originals of posts whose latest job, ignoring ``skipped``
     ones, is not ``completed`` or that have any active
@@ -273,17 +274,21 @@ def cleanup_original_audio(retention_days: int | None) -> int:
         post_guids = [post.guid for post in posts]
         latest_statuses = _load_latest_job_status_map(post_guids)
         latest_completed = (
-            _load_latest_completed_map(post_guids) if cutoff is not None else {}
+            _load_latest_completed_map(post_guids, completed_only=True)
+            if cutoff is not None
+            else {}
         )
 
         cleaned_originals = 0
         for post in posts:
             if latest_statuses.get(post.guid) != "completed":
                 continue
-            if cutoff is not None and not _processed_timestamp_before_cutoff(
-                post, cutoff, latest_completed
-            ):
-                continue
+            if cutoff is not None:
+                completed_at = latest_completed.get(
+                    post.guid
+                ) or _get_processed_file_timestamp(post)
+                if completed_at is None or completed_at >= cutoff:
+                    continue
 
             try:
                 result = writer_client.action(
@@ -364,21 +369,19 @@ def _remove_associated_files(post: Post) -> None:
 
 
 def _load_latest_completed_map(
-    post_guids: Sequence[str],
+    post_guids: Sequence[str], *, completed_only: bool = False
 ) -> dict[str, datetime | None]:
+    """Latest ``completed_at`` per guid; failed and skipped jobs have one too."""
     if not post_guids:
         return {}
 
-    rows = (
-        db.session.query(
-            ProcessingJob.post_guid,
-            func.max(ProcessingJob.completed_at),
-        )
-        .filter(ProcessingJob.post_guid.in_(post_guids))
-        .group_by(ProcessingJob.post_guid)
-        .all()
-    )
-    return dict(rows)
+    query = db.session.query(
+        ProcessingJob.post_guid,
+        func.max(ProcessingJob.completed_at),
+    ).filter(ProcessingJob.post_guid.in_(post_guids))
+    if completed_only:
+        query = query.filter(ProcessingJob.status == "completed")
+    return dict(query.group_by(ProcessingJob.post_guid).all())
 
 
 def _processed_timestamp_before_cutoff(

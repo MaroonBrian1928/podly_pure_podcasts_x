@@ -276,6 +276,16 @@ WRITER_DIFFERENTIAL_CASES = (
         "semantics": "failed_job_before_skipped_job_is_untouched",
     },
     {
+        "case_id": "cleanup_original_audio_only_undeletable_path",
+        "operation": "action",
+        "action": "cleanup_original_audio_only",
+        "owner": "cleanup_original_audio_only",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_original_audio_only_action",
+        "semantics": "failed_delete_keeps_the_path",
+        "expect_success": False,
+    },
+    {
         "case_id": "cleanup_original_audio_only_missing_post",
         "operation": "action",
         "action": "cleanup_original_audio_only",
@@ -401,6 +411,12 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
         processed_path.unlink(missing_ok=True)
         input_value = str(input_path)
         processed_value = str(processed_path)
+    elif case_id == "cleanup_original_audio_only_undeletable_path":
+        # Neither writer can unlink a directory, whatever user runs the tests.
+        input_path.unlink(missing_ok=True)
+        input_path.mkdir()
+        input_value = str(input_path)
+        processed_value = str(processed_path)
     elif case_id == "cleanup_processed_post_files_only_skips_directories":
         input_path.unlink(missing_ok=True)
         input_path.mkdir()
@@ -513,6 +529,7 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
         if case_id in {
             "cleanup_original_audio_only",
             "cleanup_original_audio_only_ignores_later_skipped_job",
+            "cleanup_original_audio_only_undeletable_path",
         }:
             connection.execute(
                 """UPDATE processing_job SET status='completed',current_step=4,
@@ -810,6 +827,9 @@ def assert_writer_cleanup_parity(  # noqa: PLR0912 - action-specific parity bran
                 input_path, processed_path, _ = _paths_for_assertion(backend)
                 assert input_path.is_file()
                 assert not processed_path.exists()
+        elif case_id == "cleanup_original_audio_only_undeletable_path":
+            for backend in (pair.python, pair.rust):
+                assert (backend.data_in / _INPUT_NAME).is_dir()
         else:
             # Missing-record validation must fail before touching fixture files.
             for backend in (pair.python, pair.rust):

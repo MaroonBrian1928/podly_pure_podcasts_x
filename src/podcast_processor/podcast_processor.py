@@ -917,6 +917,9 @@ class PodcastProcessor:
     ) -> dict[str, Any]:
         """Embed chapters on the LLM path without discarding the ad-cut audio.
 
+        The ad-cut file is already published, so chapters go into a copy that
+        replaces it only when complete.
+
         Returns extra keyword arguments for ``_finalize_processing``:
         ``chapter_data`` (populated when embedding succeeds) and optionally
         ``warning_message`` when embedding fails so the job records it visibly.
@@ -924,11 +927,14 @@ class PodcastProcessor:
         if not chapters_for_output:
             return {"chapter_data": None}
         try:
-            write_adjusted_chapters(
-                audio_path=processed_audio_path,
-                chapters_to_keep=chapters_for_output,
-                removed_segments=removed_segments_sec,
-            )
+            with self._atomic_output(processed_audio_path) as staging_path:
+                shutil.copy(processed_audio_path, staging_path)
+                write_adjusted_chapters(
+                    audio_path=staging_path,
+                    chapters_to_keep=chapters_for_output,
+                    removed_segments=removed_segments_sec,
+                    intact_copy_path=processed_audio_path,
+                )
         except Exception as exc:
             self.logger.error(
                 "Chapter embedding failed for %s (post %s, job_id=%s); keeping "
