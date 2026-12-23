@@ -1,3 +1,5 @@
+import pytest
+
 from podcast_processor.chapter_reader import Chapter
 from podcast_processor.chapter_writer import (
     ChapterWriteError,
@@ -116,6 +118,58 @@ def test_m4a_named_mp3_round_trip_via_rust_sidecar(tmp_path) -> None:
     assert read_back is not None
     assert [chapter["title"] for chapter in read_back] == ["Intro", "Main"]
     assert read_back[0]["start_time_ms"] == 0
+
+
+@pytest.mark.parametrize("writer", ["python", "rust"])
+def test_m4a_chapter_titles_survive_backslashes_and_line_breaks(
+    tmp_path, monkeypatch, writer
+) -> None:
+    from pathlib import Path
+    from shutil import copyfile
+
+    from podcast_processor.chapter_reader import read_chapters
+    from shared.rust_sidecar import rust_tools_bin, try_write_chapters
+
+    titles = {
+        "Ends in backslash\\": "Ends in backslash",
+        "Two\\\\": "Two",
+        "One\r\nTwo\rThree\nFour": "One Two Three Four",
+        "Break after backslash\\\nnext": "Break after backslash\\ next",
+        "a=b;c#d\\e": "a=b;c#d\\e",
+        "Last": "Last",
+    }
+    audio = tmp_path / "episode.mp3"
+    copyfile(Path(__file__).parent / "data" / "count_0_99_aac.mp3", audio)
+    if writer == "rust":
+        if not rust_tools_bin().exists():
+            pytest.skip("podly_tools binary not built")
+        assert try_write_chapters(
+            audio_path=audio,
+            chapters=[
+                {
+                    "title": title,
+                    "start_time_ms": index * 1_000,
+                    "end_time_ms": (index + 1) * 1_000,
+                }
+                for index, title in enumerate(titles)
+            ],
+            removed_windows=[],
+        )
+    else:
+        write_chapters(
+            str(audio),
+            [
+                Chapter(f"c{index}", title, index * 1_000, (index + 1) * 1_000)
+                for index, title in enumerate(titles)
+            ],
+        )
+
+    monkeypatch.setattr(
+        "podcast_processor.chapter_reader.try_read_chapters", lambda _path: None
+    )
+    assert [chapter.title for chapter in read_chapters(str(audio))] == list(
+        titles.values()
+    )
 
 
 def test_m4a_chapter_rewrite_drops_old_chapter_track_and_keeps_cover_art(

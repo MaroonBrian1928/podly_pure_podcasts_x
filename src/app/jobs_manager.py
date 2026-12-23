@@ -873,6 +873,36 @@ class JobsManager:
             "message": message,
         }
 
+    def retry_failed_job(
+        self,
+        job_id: str,
+        *,
+        requested_by_user_id: int | None = None,
+        billing_user_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Re-queue the episode of one failed job, as ``retry_all_failed_jobs`` does."""
+        with _scheduler_app_context():
+            job = _db.session.get(ProcessingJob, job_id)
+            if job is None:
+                return {
+                    "status": "error",
+                    "error_code": "NOT_FOUND",
+                    "message": "Job not found",
+                }
+            if job.status != "failed":
+                return {
+                    "status": "error",
+                    "error_code": "NOT_FAILED",
+                    "message": f"Only failed jobs can be retried (status is {job.status})",
+                }
+            post_guid = job.post_guid
+        return self.start_post_processing(
+            post_guid,
+            priority="interactive",
+            requested_by_user_id=requested_by_user_id,
+            billing_user_id=billing_user_id,
+        )
+
     def cleanup_stale_jobs(self, older_than: timedelta) -> int:
         try:
             result = writer_client.action(
@@ -1189,8 +1219,7 @@ class JobsManager:
             "app.processing_worker",
             "--job-id",
             job_id,
-            "--post-guid",
-            post_guid,
+            f"--post-guid={post_guid}",
         ]
         logger.info(
             "Launching processing worker: job_id=%s post_guid=%s command=%s",

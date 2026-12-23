@@ -7278,12 +7278,16 @@ fn chapter_audio_container(audio: &Path) -> Result<&'static str> {
 }
 
 fn ffmetadata_escape(value: &str) -> String {
+    // ffmpeg's ffmetadata reader ends a value at \r even when it is escaped, and
+    // treats any newline after a backslash, escaped or not, as a continuation.
     value
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .trim_end_matches('\\')
         .replace('\\', "\\\\")
         .replace('=', "\\=")
         .replace(';', "\\;")
         .replace('#', "\\#")
-        .replace('\n', "\\\n")
 }
 
 fn write_mp4_chapters(audio: &Path, chapters: &[ChapterPayload]) -> Result<OkResponse> {
@@ -11705,5 +11709,15 @@ mod tests {
         ];
         let candidates = find_repeat_ad_candidates(&segments, 1, 1, &[], 0.85);
         assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn ffmetadata_escape_flattens_line_breaks_and_strips_trailing_backslashes() {
+        assert_eq!(
+            ffmetadata_escape("One\r\nTwo\rThree\nFour"),
+            "One Two Three Four"
+        );
+        assert_eq!(ffmetadata_escape("Ends in\\\\"), "Ends in");
+        assert_eq!(ffmetadata_escape("a=b;c#d\\e"), "a\\=b\\;c\\#d\\\\e");
     }
 }

@@ -54,28 +54,15 @@ def add_background_job(minutes: int) -> None:
     )
 
 
-def schedule_cleanup_job(
-    retention_days: int | None,
-    *,
-    original_audio_retention_days: int | None = None,
-) -> None:
-    """Ensure the periodic cleanup job is scheduled or disabled as needed."""
-    job_id = "cleanup_processed_posts"
-    post_cleanup_enabled = retention_days is not None and retention_days > 0
-    original_cleanup_enabled = (
-        original_audio_retention_days is not None and original_audio_retention_days > 0
-    )
-    if not post_cleanup_enabled and not original_cleanup_enabled:
-        try:
-            scheduler.remove_job(job_id)
-        except Exception:  # noqa: BLE001
-            # Job may not be scheduled; ignore.
-            pass
-        return
+def schedule_cleanup_job() -> None:
+    """Schedule the daily cleanup job.
 
+    Scheduled whatever the retention settings are: with original audio retention
+    at 0 it still removes originals kept under an earlier setting.
+    """
     # Run daily; allow scheduler to coalesce missed runs.
     scheduler.add_job(
-        id=job_id,
+        id="cleanup_processed_posts",
         func=scheduled_cleanup_processed_posts,
         trigger="interval",
         hours=24,

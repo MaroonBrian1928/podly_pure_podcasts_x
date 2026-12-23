@@ -482,7 +482,8 @@ def cleanup_processed_post_files_only_action(params: dict[str, Any]) -> dict[str
 def cleanup_original_audio_only_action(params: dict[str, Any]) -> dict[str, Any]:
     """Delete the retained original (unprocessed) audio file and clear its DB path.
 
-    Only cleans posts whose latest job is ``completed`` and that have no active
+    Only cleans posts whose latest job, ignoring ``skipped`` ones, is
+    ``completed`` and that have no active
     (``pending``/``running``) jobs, so originals belonging to in-flight or
     failed runs are never touched.
     """
@@ -505,7 +506,10 @@ def cleanup_original_audio_only_action(params: dict[str, Any]) -> dict[str, Any]
         is not None
     )
     latest_job = (
-        ProcessingJob.query.filter_by(post_guid=post.guid)
+        ProcessingJob.query.filter(
+            ProcessingJob.post_guid == post.guid,
+            ProcessingJob.status != "skipped",
+        )
         .order_by(ProcessingJob.created_at.desc(), ProcessingJob.id.desc())
         .first()
     )

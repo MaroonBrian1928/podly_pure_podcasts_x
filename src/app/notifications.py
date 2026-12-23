@@ -231,6 +231,55 @@ class NotificationService:
                 post_guid,
             )
 
+    def notify_chapters_not_written(
+        self,
+        *,
+        post_guid: str,
+        post_title: str | None,
+        feed_title: str | None,
+        ad_windows_count: int | None,
+        error_message: str,
+    ) -> None:
+        """Notify that an episode was processed but its chapters weren't written.
+
+        Sent when either success or failure notifications are on. Best-effort.
+        """
+        try:
+            settings = _notification_settings(self._config)
+            if settings is None or not getattr(settings, "enabled", False):
+                return
+            if not (
+                getattr(settings, "notify_on_success", False)
+                or getattr(settings, "notify_on_failure", False)
+            ):
+                return
+
+            urls = list(getattr(settings, "apprise_urls", []) or [])
+            if not urls:
+                return
+
+            episode = post_title or post_guid
+            feed = feed_title or "Unknown feed"
+            title = f'⚠️ Podly: "{episode}" processed, chapters not written'
+            body_lines = [f"Feed: {feed}", f"Episode: {episode}"]
+            if ad_windows_count is not None:
+                body_lines.append(f"Ad segments removed: {ad_windows_count}")
+            body_lines.append(f"Error: {error_message}")
+
+            ok, error = _dispatch(urls, title=title, body="\n".join(body_lines))
+            if not ok:
+                logger.warning(
+                    "Failed to send chapters-not-written notification for post %s: %s",
+                    post_guid,
+                    error,
+                )
+        except Exception:
+            logger.exception(
+                "Unexpected error while sending chapters-not-written "
+                "notification for post %s",
+                post_guid,
+            )
+
     def notify_rust_fallback(self, *, operation: str, error: str) -> None:
         """Notify that the Rust sidecar failed and Podly fell back to Python.
 

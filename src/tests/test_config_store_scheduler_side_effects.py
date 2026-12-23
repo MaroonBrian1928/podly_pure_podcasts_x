@@ -1,20 +1,20 @@
 from __future__ import annotations
 
+import pytest
+
 from app import config_store
 
 
 def test_apply_app_scheduler_side_effects_reconciles_both_jobs(monkeypatch) -> None:
     refresh_calls: list[tuple[int | None, int | None]] = []
-    cleanup_calls: list[tuple[int | None, int | None]] = []
+    cleanup_calls: list[str] = []
     monkeypatch.setattr(
         config_store,
         "_maybe_reschedule_refresh_job",
         lambda old, new: refresh_calls.append((old, new)),
     )
     monkeypatch.setattr(
-        config_store,
-        "_maybe_disable_cleanup_job",
-        lambda old, new: cleanup_calls.append((old, new)),
+        config_store, "_ensure_cleanup_job", lambda: cleanup_calls.append("ensured")
     )
 
     config_store.apply_app_scheduler_side_effects(
@@ -29,62 +29,46 @@ def test_apply_app_scheduler_side_effects_reconciles_both_jobs(monkeypatch) -> N
     )
 
     assert refresh_calls == [(30, 10)]
-    assert cleanup_calls == [(5, 0)]
+    assert cleanup_calls == ["ensured"]
 
 
-def test_apply_app_scheduler_side_effects_respects_env_original_retention(
-    monkeypatch,
+@pytest.mark.parametrize("env_original_retention", [None, "7"])
+@pytest.mark.parametrize("already_scheduled", [True, False])
+def test_disabling_retention_keeps_cleanup_job_scheduled(
+    monkeypatch, env_original_retention, already_scheduled
 ) -> None:
-    """When ORIGINAL_AUDIO_RETENTION_DAYS > 0 in env, disabling post cleanup
-    in the DB must NOT unschedule the cleanup job (and must schedule it if missing)."""
+    """Originals kept under the old setting still need the daily cleanup."""
     from app import background
 
-    monkeypatch.setenv("ORIGINAL_AUDIO_RETENTION_DAYS", "7")
-
-    scheduled_calls: list[tuple[int | None, int | None]] = []
-    disable_calls: list[tuple[int | None, int | None]] = []
+    if env_original_retention is None:
+        monkeypatch.delenv("ORIGINAL_AUDIO_RETENTION_DAYS", raising=False)
+    else:
+        monkeypatch.setenv("ORIGINAL_AUDIO_RETENTION_DAYS", env_original_retention)
+    scheduled_calls: list[str] = []
     removed_jobs: list[str] = []
-
-    monkeypatch.setattr(config_store.scheduler, "get_job", lambda _job_id: None)
     monkeypatch.setattr(
         config_store.scheduler,
-        "remove_job",
-        removed_jobs.append,
+        "get_job",
+        lambda job_id: object() if already_scheduled else None,
     )
+    monkeypatch.setattr(config_store.scheduler, "remove_job", removed_jobs.append)
     monkeypatch.setattr(
-        background,
-        "schedule_cleanup_job",
-        lambda post_days, *, original_audio_retention_days=None: scheduled_calls.append(
-            (post_days, original_audio_retention_days)
-        ),
-    )
-    monkeypatch.setattr(
-        config_store,
-        "_maybe_disable_cleanup_job",
-        lambda old, new: disable_calls.append((old, new)),
+        background, "schedule_cleanup_job", lambda: scheduled_calls.append("scheduled")
     )
 
     config_store.apply_app_scheduler_side_effects(
-        {
-            "post_cleanup_retention_days": 5,
-            "original_audio_retention_days": 0,
-        },
-        {
-            "post_cleanup_retention_days": 0,
-            "original_audio_retention_days": 0,
-        },
+        {"post_cleanup_retention_days": 5, "original_audio_retention_days": 7},
+        {"post_cleanup_retention_days": 0, "original_audio_retention_days": 0},
     )
 
-    assert scheduled_calls == [(0, 7)]
-    assert disable_calls == []
+    assert scheduled_calls == ([] if already_scheduled else ["scheduled"])
     assert removed_jobs == []
 
 
-def test_update_combined_reconciles_cleanup_with_env_original_retention(
-    app, monkeypatch
+@pytest.mark.parametrize("env_original_retention", ["0", "5"])
+def test_update_combined_keeps_cleanup_job_when_retention_is_disabled(
+    app, monkeypatch, env_original_retention
 ) -> None:
-    """Writer update_combined must also reconcile cleanup from the effective
-    (env-overlaid) original_audio_retention_days rather than raw DB 0."""
     from app import background
     from app.extensions import db
     from app.models import (
@@ -96,8 +80,8 @@ def test_update_combined_reconciles_cleanup_with_env_original_retention(
         WhisperSettings,
     )
 
-    monkeypatch.setenv("ORIGINAL_AUDIO_RETENTION_DAYS", "5")
-    scheduled_calls: list[tuple[int | None, int | None]] = []
+    monkeypatch.setenv("ORIGINAL_AUDIO_RETENTION_DAYS", env_original_retention)
+    scheduled_calls: list[str] = []
     removed_jobs: list[str] = []
 
     monkeypatch.setattr(config_store.scheduler, "get_job", lambda _job_id: None)
@@ -109,9 +93,7 @@ def test_update_combined_reconciles_cleanup_with_env_original_retention(
     monkeypatch.setattr(
         background,
         "schedule_cleanup_job",
-        lambda post_days, *, original_audio_retention_days=None: scheduled_calls.append(
-            (post_days, original_audio_retention_days)
-        ),
+        lambda: scheduled_calls.append("scheduled"),
     )
 
     with app.app_context():
@@ -124,14 +106,21 @@ def test_update_combined_reconciles_cleanup_with_env_original_retention(
                 AppSettings(
                     id=1,
                     post_cleanup_retention_days=5,
-                    original_audio_retention_days=0,
+                    original_audio_retention_days=7,
                 ),
                 NotificationSettings(id=1),
             ]
         )
         db.session.commit()
 
-        config_store.update_combined({"app": {"post_cleanup_retention_days": 0}})
+        config_store.update_combined(
+            {
+                "app": {
+                    "post_cleanup_retention_days": 0,
+                    "original_audio_retention_days": 0,
+                }
+            }
+        )
 
-    assert scheduled_calls == [(0, 5)]
+    assert scheduled_calls == ["scheduled"]
     assert removed_jobs == []

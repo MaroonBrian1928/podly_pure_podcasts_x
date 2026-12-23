@@ -743,7 +743,7 @@ await scenario('jobs page needs attention queue (desktop)', { width: 1280, heigh
     },
   ];
   let dismissedId = null;
-  let retriedGuid = null;
+  let retriedId = null;
 
   await page.route('**/api/jobs/failed?*', (r) =>
     r.fulfill({ json: { items: queue, total: queue.length, limit: 50, offset: 0 } })
@@ -760,10 +760,10 @@ await scenario('jobs page needs attention queue (desktop)', { width: 1280, heigh
     queue = queue.filter((item) => item.job_id !== dismissedId);
     return r.fulfill({ json: { status: 'dismissed', job_id: dismissedId, message: 'Failed job dismissed' } });
   });
-  await page.route('**/api/posts/*/process', (r) => {
-    const match = r.request().url().match(/\/api\/posts\/([^/]+)\/process/);
-    retriedGuid = match ? decodeURIComponent(match[1]) : null;
-    queue = queue.filter((item) => item.post_guid !== retriedGuid);
+  await page.route('**/api/jobs/*/retry', (r) => {
+    const match = r.request().url().match(/\/api\/jobs\/([^/]+)\/retry/);
+    retriedId = match ? decodeURIComponent(match[1]) : null;
+    queue = queue.filter((item) => item.job_id !== retriedId);
     return r.fulfill({ json: { status: 'started', job_id: 'retry-job-1', message: 'Started' } });
   });
 
@@ -791,8 +791,105 @@ await scenario('jobs page needs attention queue (desktop)', { width: 1280, heigh
   // Retry remaining row
   await section.getByRole('button', { name: 'Retry', exact: true }).first().click();
   await page.waitForFunction(() => !document.body.innerText.includes('Needs attention'));
-  check(retriedGuid === 'guid-fail-2', 'Retry calls /api/posts/guid-fail-2/process');
+  check(retriedId === 'fail-2', 'Retry calls /api/jobs/fail-2/retry');
   check((await navBadge.count()) === 0, 'Nav badge disappears when queue is empty');
+});
+
+await scenario('jobs page needs attention notices (desktop)', { width: 1280, height: 720 }, async (page) => {
+  let queue = ['One', 'Two', 'Three'].map((name, i) => ({
+    job_id: `fail-${i + 1}`,
+    post_guid: `guid-fail-${i + 1}`,
+    post_id: 101 + i,
+    post_title: `Broken Episode ${name}`,
+    feed_id: 1,
+    feed_title: 'Mock Feed',
+    status: 'failed',
+    step: 2,
+    step_name: 'Transcribing',
+    total_steps: 4,
+    progress_percentage: 50,
+    created_at: '2026-10-01T10:00:00',
+    started_at: '2026-10-01T10:00:05',
+    completed_at: '2026-10-01T10:05:00',
+    failed_at: '2026-10-01T10:05:00',
+    error_message: 'Rate limit exceeded',
+    attempt_count: 1,
+  }));
+  let queueStatus = 200;
+  let retryResult = { status: 'started', job_id: 'retry-job-1', message: 'Job queued for processing' };
+
+  page.on('dialog', (dialog) => dialog.accept());
+  await page.route('**/api/jobs/failed?*', (r) =>
+    r.fulfill({ status: queueStatus, json: { items: queue, total: queue.length, limit: 50, offset: 0 } })
+  );
+  await page.route('**/api/jobs/failed/count', (r) => r.fulfill({ json: { count: queue.length } }));
+  await page.route('**/api/job-manager/status', (r) => r.fulfill({ json: { run: null } }));
+  await page.route('**/api/jobs/failed/retry-all', (r) =>
+    r.fulfill({
+      json: {
+        status: 'ok', retried_count: 0, skipped_count: 0, failed_count: 1,
+        could_not_start: [{ post_guid: 'guid-fail-1', reason: 'worker unavailable' }],
+        could_not_start_count: 1, remaining_count: queue.length, job_ids: [], message: 'Retried 0 failed jobs',
+      },
+    })
+  );
+  const removeRow = (r) => {
+    const id = decodeURIComponent(r.request().url().match(/\/api\/jobs\/([^/]+)\//)[1]);
+    queue = queue.filter((item) => item.job_id !== id);
+  };
+  await page.route('**/api/jobs/*/dismiss', (r) => {
+    removeRow(r);
+    return r.fulfill({ json: { status: 'dismissed', message: 'Failed job dismissed' } });
+  });
+  await page.route('**/api/jobs/*/retry', (r) => {
+    removeRow(r);
+    return r.fulfill({ json: retryResult });
+  });
+
+  await page.goto(`${base}/`);
+  await page.getByRole('link', { name: /Jobs/ }).first().click();
+  const section = page.getByRole('region', { name: 'Needs attention' });
+  await section.waitFor({ timeout: 10000 });
+  const bulkNotice = section.getByText("couldn't be started", { exact: false });
+  const retryAll = async () => {
+    await section.getByRole('button', { name: 'Retry all' }).click();
+    await bulkNotice.waitFor({ timeout: 10000 });
+    await section.getByRole('button', { name: 'Retry all' }).waitFor({ timeout: 10000 });
+  };
+
+  await retryAll();
+  await section.getByRole('button', { name: 'Dismiss notice' }).click();
+  check((await bulkNotice.count()) === 0, 'Retry all notice can be dismissed');
+
+  await retryAll();
+  await section.getByRole('button', { name: 'Dismiss', exact: true }).first().click();
+  await section.getByText('Broken Episode One').waitFor({ state: 'detached', timeout: 10000 });
+  check((await bulkNotice.count()) === 0, 'Dismissing a row clears the Retry all notice');
+
+  await retryAll();
+  await section.getByRole('button', { name: 'Retry', exact: true }).first().click();
+  await section.getByText('Broken Episode Two').waitFor({ state: 'detached', timeout: 10000 });
+  check((await bulkNotice.count()) === 0, 'Retrying a row clears the Retry all notice');
+
+  // Last row is already processed: the row clears and the reason stays visible.
+  retryResult = { status: 'skipped', job_id: 'skip-1', message: 'Post already processed' };
+  await section.getByRole('button', { name: 'Retry', exact: true }).first().click();
+  await section.getByRole('link', { name: 'Broken Episode Three' }).waitFor({ state: 'detached', timeout: 10000 });
+  check(
+    await section.getByText('Not retried: Broken Episode Three · Post already processed').isVisible(),
+    'Retry that starts nothing says why, even with an empty queue'
+  );
+  check((await section.getByRole('button', { name: 'Retry all' }).count()) === 0, 'Empty queue has no bulk actions');
+  await section.getByRole('button', { name: 'Dismiss notice' }).click();
+  check((await section.count()) === 0, 'Section disappears once the notice is dismissed');
+
+  queueStatus = 500;
+  await page.getByRole('button', { name: /^Refresh/ }).first().click();
+  await section.waitFor({ timeout: 10000 }).catch(() => {});
+  check(
+    (await section.getByText('Failed to load failed episodes').count()) === 1,
+    'Queue load error shows with an empty queue'
+  );
 });
 
 await scenario('jobs page estimates and queue ETA (desktop)', { width: 1280, height: 800 }, async (page) => {

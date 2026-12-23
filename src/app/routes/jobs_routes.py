@@ -177,6 +177,24 @@ def api_dismiss_failed_job(job_id: str) -> ResponseReturnValue:
         )
 
 
+@jobs_bp.route("/api/jobs/<string:job_id>/retry", methods=["POST"])
+def api_retry_failed_job(job_id: str) -> ResponseReturnValue:
+    """Retry one failed job. A retry that starts nothing is still a 200."""
+    user, error_response = require_admin("retry failed jobs")
+    if error_response:
+        return error_response
+
+    user_id = getattr(user, "id", None)
+    result = get_jobs_manager().retry_failed_job(
+        job_id,
+        requested_by_user_id=user_id,
+        billing_user_id=user_id,
+    )
+    db.session.expire_all()
+    status_code = 404 if result.get("error_code") == "NOT_FOUND" else 200
+    return flask.jsonify(result), status_code
+
+
 @jobs_bp.route("/api/jobs/failed/dismiss-all", methods=["POST"])
 def api_dismiss_all_failed_jobs() -> ResponseReturnValue:
     _, error_response = require_admin("dismiss failed jobs")

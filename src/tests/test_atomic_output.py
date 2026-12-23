@@ -1,6 +1,7 @@
 """Tests for atomic output staging and chapter-write failure handling."""
 
 import logging
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -38,14 +39,37 @@ def test_atomic_output_discards_failed_chapter_write(tmp_path: Path) -> None:
 
 def test_atomic_output_clears_stale_partial_before_build(tmp_path: Path) -> None:
     final = tmp_path / "episode.mp3"
-    stale = tmp_path / "episode.partial.mp3"
+    with PodcastProcessor._atomic_output(str(final)) as staging:
+        stale = Path(staging)
+        stale.write_bytes(b"first run")
     stale.write_bytes(b"leftover from a previous crash")
 
     with PodcastProcessor._atomic_output(str(final)) as staging:
+        assert Path(staging) == stale
         assert not stale.exists()
         Path(staging).write_bytes(b"fresh")
 
     assert final.read_bytes() == b"fresh"
+
+
+def test_atomic_output_staging_name_is_short_and_unique_per_output(
+    tmp_path: Path,
+) -> None:
+    longest = tmp_path / f"{'t' * 251}.mp3"
+    other = tmp_path / f"{'t' * 250}u.mp3"
+    with (
+        PodcastProcessor._atomic_output(str(longest)) as staging,
+        PodcastProcessor._atomic_output(str(other)) as other_staging,
+    ):
+        assert staging != other_staging
+        for path in (Path(staging), Path(other_staging)):
+            assert path.parent == tmp_path
+            assert re.fullmatch(r"[0-9a-f]{16}\.partial\.mp3", path.name)
+            path.write_bytes(path.name.encode())
+
+    assert longest.read_bytes() == Path(staging).name.encode()
+    assert other.read_bytes() == Path(other_staging).name.encode()
+    assert not list(tmp_path.glob("*.partial.*"))
 
 
 def test_llm_path_keeps_ad_cut_audio_and_records_warning_on_chapter_failure(
@@ -125,7 +149,9 @@ def test_llm_path_keeps_ad_cut_audio_and_records_warning_on_chapter_failure(
     assert update_payload["processed_audio_path"] == str(output)
     assert "chapter_data" not in update_payload
     assert any(
-        record.levelno == logging.ERROR and "Chapter embedding failed" in record.message
+        record.levelno == logging.ERROR
+        and "Chapter embedding failed" in record.message
+        and "job_id=job-42" in record.message
         for record in caplog.records
     )
 
@@ -147,7 +173,7 @@ def test_llm_path_keeps_ad_cut_audio_and_records_warning_on_chapter_failure(
     )
 
 
-def test_process_alerts_failure_not_success_when_llm_chapter_write_fails(
+def test_process_alerts_chapters_not_written_when_llm_chapter_write_fails(
     tmp_path: Path,
 ) -> None:
     processor = object.__new__(PodcastProcessor)
@@ -194,6 +220,7 @@ def test_process_alerts_failure_not_success_when_llm_chapter_write_fails(
         ):
             processor._embed_llm_path_chapters(
                 post=post,
+                job_id="job-42",
                 processed_audio_path=str(output),
                 chapters_for_output=[Chapter("c0", "Intro", 0, 10_000)],
                 chapter_source="description",
@@ -218,14 +245,13 @@ def test_process_alerts_failure_not_success_when_llm_chapter_write_fails(
     assert result == str(output)
     assert output.read_bytes() == b"ad-cut audio"
     mock_notifications.notify_processing_succeeded.assert_not_called()
-    mock_notifications.notify_processing_failed.assert_called_once_with(
+    mock_notifications.notify_processing_failed.assert_not_called()
+    mock_notifications.notify_chapters_not_written.assert_called_once_with(
         post_guid="guid-42",
-        post_id=42,
         post_title="Episode",
         feed_title="Feed",
-        step_name="Embedding chapters",
+        ad_windows_count=None,
         error_message="Chapter embedding failed; ad-removed audio was kept: boom",
-        job_id="job-42",
     )
     assert processor._chapter_embedding_warning is None
 

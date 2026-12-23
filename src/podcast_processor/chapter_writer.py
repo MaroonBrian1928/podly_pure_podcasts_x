@@ -317,23 +317,29 @@ def write_chapters(
         raise ChapterWriteError(str(e)) from e
 
 
+def _escape_ffmetadata(value: str) -> str:
+    # ffmpeg's ffmetadata reader ends a value at \r even when it is escaped, and
+    # treats any newline after a backslash, escaped or not, as a continuation.
+    flat = value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return (
+        flat.rstrip("\\")
+        .replace("\\", "\\\\")
+        .replace("=", "\\=")
+        .replace(";", "\\;")
+        .replace("#", "\\#")
+    )
+
+
 def _build_ffmetadata(chapters: list[Chapter]) -> str:
     lines = [";FFMETADATA1"]
     for chapter in chapters:
-        title = (
-            chapter.title.replace("\\", "\\\\")
-            .replace("=", "\\=")
-            .replace(";", "\\;")
-            .replace("#", "\\#")
-            .replace("\n", "\\\n")
-        )
         lines.extend(
             [
                 "[CHAPTER]",
                 "TIMEBASE=1/1000",
                 f"START={max(0, chapter.start_time_ms)}",
                 f"END={max(0, chapter.end_time_ms)}",
-                f"title={title}",
+                f"title={_escape_ffmetadata(chapter.title)}",
             ]
         )
     return "\n".join(lines) + "\n"

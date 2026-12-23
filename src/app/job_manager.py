@@ -121,7 +121,12 @@ class JobManager:
         self,
     ) -> tuple[Post | None, dict[str, Any] | None]:
         """Load the post and perform lifecycle validations."""
-        post = Post.query.filter_by(guid=self.post_guid).first()
+        # Feeds can share a guid: prefer the ticked post over an unticked twin.
+        post = (
+            Post.query.filter_by(guid=self.post_guid)
+            .order_by(Post.whitelisted.desc(), Post.id.asc())
+            .first()
+        )
         if not post:
             job = self._mark_job_skipped("Post no longer exists")
             return (
@@ -210,25 +215,23 @@ class JobManager:
         return post, None
 
     def _mark_job_skipped(self, reason: str) -> ProcessingJob | None:
-        job = self.get_active_job()
-        if job and job.status in {"pending", "running"}:
-            job.error_message = None
-            total_steps = job.total_steps or job.current_step or 4
-            self._status_manager.update_job_status(
-                job,
-                "skipped",
-                total_steps,
-                reason,
-                100.0,
-            )
-            return job
+        """Mark the active job skipped, if there is one.
 
-        try:
-            return self.skip(reason)
-        except Exception as err:  # noqa: BLE001
-            self._logger.error(
-                "Failed to mark job as skipped for %s: %s", self.post_guid, err
-            )
+        Never creates a job: a new ``skipped`` job would become the latest one
+        and hide an earlier failure from the failed-jobs queue.
+        """
+        job = self.get_active_job()
+        if job is None:
+            return None
+        job.error_message = None
+        total_steps = job.total_steps or job.current_step or 4
+        self._status_manager.update_job_status(
+            job,
+            "skipped",
+            total_steps,
+            reason,
+            100.0,
+        )
         return job
 
     def start_processing(self, priority: str) -> dict[str, Any]:

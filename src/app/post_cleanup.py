@@ -193,7 +193,10 @@ def cleanup_processed_posts(retention_days: int | None) -> int:
 def _load_latest_job_status_map(
     post_guids: Sequence[str],
 ) -> dict[str, str]:
-    """Return the status of the latest ProcessingJob per post_guid."""
+    """Return the status of the latest ProcessingJob per post_guid.
+
+    ``skipped`` jobs did no work, so they don't count as the latest one.
+    """
     if not post_guids:
         return {}
 
@@ -204,7 +207,10 @@ def _load_latest_job_status_map(
             ProcessingJob.created_at,
             ProcessingJob.id,
         )
-        .filter(ProcessingJob.post_guid.in_(post_guids))
+        .filter(
+            ProcessingJob.post_guid.in_(post_guids),
+            ProcessingJob.status != "skipped",
+        )
         .order_by(
             ProcessingJob.post_guid.asc(),
             ProcessingJob.created_at.desc(),
@@ -225,10 +231,10 @@ def cleanup_original_audio(retention_days: int | None) -> int:
     When ``retention_days > 0``, removes originals whose processing completed
     more than ``retention_days`` ago. When ``retention_days`` is ``None`` or
     ``<= 0``, removes any leftover kept originals of completed episodes.
-    Never touches originals of posts whose latest job is not ``completed`` or
-    that have any active (``pending``/``running``) job. Clears
-    ``unprocessed_audio_path`` in the same writer action without touching
-    processed audio or re-queueing anything.
+    Never touches originals of posts whose latest job, ignoring ``skipped``
+    ones, is not ``completed`` or that have any active
+    (``pending``/``running``) job. Clears ``unprocessed_audio_path`` in the
+    same writer action without touching processed audio or re-queueing anything.
     """
     with db_guard("cleanup_original_audio", db.session, logger):
         cutoff: datetime | None = None

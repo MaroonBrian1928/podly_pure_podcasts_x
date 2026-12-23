@@ -359,7 +359,7 @@ fn cleanup_original_audio_only(
     let latest_status: Option<String> = transaction
         .query_row(
             "SELECT status FROM processing_job
-             WHERE post_guid=?1
+             WHERE post_guid=?1 AND status<>'skipped'
              ORDER BY created_at DESC NULLS LAST, id DESC LIMIT 1",
             [&guid],
             |row| row.get(0),
@@ -1204,6 +1204,42 @@ mod tests {
                 Some(input.to_string_lossy().into_owned()),
                 "status={status} should keep path"
             );
+        }
+    }
+
+    #[test]
+    fn cleanup_original_audio_only_ignores_later_skipped_job() {
+        for (status, removed) in [("completed", true), ("failed", false), ("cancelled", false)] {
+            let temp = TempDir::new().unwrap();
+            let input = temp.path().join("orig.mp3");
+            fs::write(&input, b"orig").unwrap();
+            let mut connection = Connection::open_in_memory().unwrap();
+            schema(&connection);
+            connection
+                .execute(
+                    "UPDATE post SET unprocessed_audio_path=?1 WHERE id=1",
+                    [input.to_string_lossy().into_owned()],
+                )
+                .unwrap();
+            seed_graph(&connection, 1);
+            connection
+                .execute("UPDATE processing_job SET status=?1", [status])
+                .unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TEMP TABLE later AS SELECT * FROM processing_job;
+                     UPDATE later SET id='later',status='skipped',created_at='2999-01-01';
+                     INSERT INTO processing_job SELECT * FROM later;",
+                )
+                .unwrap();
+            let transaction = connection.transaction().unwrap();
+            cleanup_original_audio_only(
+                &transaction,
+                &Map::from_iter([("post_id".to_owned(), json!(1))]),
+            )
+            .unwrap();
+            transaction.commit().unwrap();
+            assert_eq!(!input.exists(), removed, "status={status}");
         }
     }
 

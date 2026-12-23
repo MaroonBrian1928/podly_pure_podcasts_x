@@ -892,3 +892,39 @@ def test_cleanup_original_audio_at_zero_removes_only_completed_leftovers(
             assert post.unprocessed_audio_path == str(orig), (
                 f"{status} job path must not be cleared"
             )
+
+
+@pytest.mark.parametrize(
+    ("latest_real_status", "expected_cleaned"),
+    [("completed", 1), ("failed", 0), ("cancelled", 0), ("running", 0)],
+)
+def test_cleanup_original_audio_ignores_later_skipped_job(
+    app, tmp_path, latest_real_status, expected_cleaned
+) -> None:
+    from app.post_cleanup import cleanup_original_audio
+
+    with app.app_context():
+        post = _create_post(
+            _create_feed(), "skipped-later", "https://example.com/s.mp3"
+        )
+        original = tmp_path / "original.mp3"
+        original.write_text("orig")
+        post.unprocessed_audio_path = str(original)
+        now = _utc_now()
+        for job_id, status, created_at in (
+            ("job-real", latest_real_status, now - timedelta(hours=1)),
+            ("job-skipped", "skipped", now),
+        ):
+            db.session.add(
+                ProcessingJob(
+                    id=job_id,
+                    post_guid=post.guid,
+                    status=status,
+                    created_at=created_at,
+                    completed_at=created_at,
+                )
+            )
+        db.session.commit()
+
+        assert cleanup_original_audio(0) == expected_cleaned
+        assert original.exists() is (expected_cleaned == 0)

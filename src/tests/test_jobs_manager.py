@@ -359,8 +359,7 @@ def test_process_job_spawns_expected_processing_worker_command(
         "app.processing_worker",
         "--job-id",
         job_id,
-        "--post-guid",
-        "spawn-guid",
+        "--post-guid=spawn-guid",
     ]
     env = cast(dict[str, str], launched["env"])
     assert "PYTHONPATH" in env

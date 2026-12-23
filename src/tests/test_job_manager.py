@@ -278,3 +278,57 @@ def test_ensure_job_skips_writer_when_attribution_already_matches(app) -> None:
 
     action_mock.assert_not_called()
     assert job.id == "job-noop"
+
+
+def _create_shared_guid_posts(whitelisted: tuple[bool, ...]) -> list[Post]:
+    posts = []
+    for index, ticked in enumerate(whitelisted):
+        feed = Feed(title=f"Feed {index}", rss_url=f"https://example.com/{index}.xml")
+        db.session.add(feed)
+        db.session.commit()
+        posts.append(
+            _create_post(
+                feed_id=feed.id,
+                guid="shared-guid",
+                title=f"Episode {index}",
+                download_url=f"https://example.com/{index}.mp3",
+                whitelisted=ticked,
+            )
+        )
+    return posts
+
+
+def test_load_and_validate_post_prefers_ticked_post_with_shared_guid(app) -> None:
+    _, ticked = _create_shared_guid_posts((False, True))
+    manager = JobManager("shared-guid", mock.MagicMock(), mock.MagicMock(), None)
+
+    loaded_post, early_result = manager._load_and_validate_post()
+
+    assert early_result is None
+    assert loaded_post is not None
+    assert loaded_post.id == ticked.id
+
+
+def test_refused_start_only_skips_an_active_job(app) -> None:
+    from app.models import ProcessingJob
+
+    _create_shared_guid_posts((False,))
+    job = ProcessingJob(id="job-refused", post_guid="shared-guid", status="failed")
+    db.session.add(job)
+    db.session.commit()
+    status_manager = mock.MagicMock()
+
+    refused = JobManager("shared-guid", status_manager, mock.MagicMock(), None)
+    result = refused.start_processing("interactive")
+
+    assert result["error_code"] == "NOT_WHITELISTED"
+    assert result["job_id"] is None
+    status_manager.create_job.assert_not_called()
+    status_manager.update_job_status.assert_not_called()
+
+    job.status = "pending"
+    db.session.commit()
+    queued = JobManager("shared-guid", status_manager, mock.MagicMock(), None)
+    assert queued.start_processing("interactive")["job_id"] == "job-refused"
+    status_manager.create_job.assert_not_called()
+    assert status_manager.update_job_status.call_args.args[1] == "skipped"

@@ -249,6 +249,8 @@ ORIGINAL_AUDIO_RETENTION_DAYS=0
 - The daily cleanup job removes originals older than `N` days and clears their
   paths without re-queueing the episode. Episode expiry (`Retention (days)`)
   still deletes both files, so whichever retention window is shorter applies.
+- Setting `N` back to `0` makes the next daily cleanup remove the originals of
+  completed episodes that are still kept.
 - Setting `ORIGINAL_AUDIO_RETENTION_DAYS` in the environment makes the field
   read-only in the web UI.
 

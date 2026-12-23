@@ -815,7 +815,6 @@ def test_chapter_insert_strategy_writes_chapters_without_ad_removal(
         Chapter("topic1", "Topic", 10_000, 20_000),
     ]
     output_path = tmp_path / "output.mp3"
-    staging_path = tmp_path / "output.partial.mp3"
 
     with (
         patch(
@@ -862,7 +861,10 @@ def test_chapter_insert_strategy_writes_chapters_without_ad_removal(
         word_align_config=None,
         full_block_text=False,
     )
-    copy_mock.assert_called_once_with("/tmp/input.mp3", str(staging_path))
+    copy_mock.assert_called_once_with("/tmp/input.mp3", ANY)
+    staging_path = Path(copy_mock.call_args.args[1])
+    assert staging_path.parent == tmp_path
+    assert staging_path.name.endswith(".partial.mp3")
     write_mock.assert_called_once_with(
         audio_path=str(staging_path),
         chapters_to_keep=topic_chapters,

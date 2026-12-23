@@ -788,6 +788,84 @@ def test_feed_render_accepts_token_and_guid_values_starting_with_dash(
     assert b"-Utoken" in xml
 
 
+def test_wb_resolve_accepts_guid_and_phrases_starting_with_dash(
+    tmp_path: Path, rust_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from flask import Flask
+
+    from app.extensions import db
+    from app.models import Feed, Post, TranscriptSegment
+    from shared import rust_sidecar
+
+    db_path = tmp_path / "dash-guid.sqlite"
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_path}"
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    guid = "-guid-starting-with-dash"
+    with app.app_context():
+        db.init_app(app)
+        db.create_all()
+        feed = Feed(title="Dash Feed", rss_url="https://example.com/dash.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = Post(
+            feed_id=feed.id,
+            guid=guid,
+            title="Episode",
+            download_url="https://example.com/episode.mp3",
+            whitelisted=True,
+        )
+        db.session.add(post)
+        db.session.flush()
+        db.session.add_all(
+            [
+                TranscriptSegment(
+                    post_id=post.id,
+                    sequence_num=index,
+                    start_time=index * 10.0,
+                    end_time=(index + 1) * 10.0,
+                    text=text,
+                )
+                for index, text in enumerate(
+                    (
+                        "welcome back to the show this week brought to you by acme",
+                        "use code podcast for ten percent off now back to it",
+                    )
+                )
+            ]
+        )
+        db.session.commit()
+
+    fallbacks: list[tuple[str, str]] = []
+    monkeypatch.setattr(rust_sidecar, "rust_tools_bin", lambda: rust_bin)
+    monkeypatch.setattr(
+        rust_sidecar, "_notify_rust_fallback", lambda *a: fallbacks.append(a)
+    )
+    monkeypatch.setenv(rust_sidecar.RUST_WORD_BOUNDARY_ENABLED_ENV, "true")
+
+    payload = rust_sidecar.try_wb_resolve(
+        db_path=db_path,
+        post_guid=guid,
+        orig_ad_start=0.0,
+        orig_ad_end=20.0,
+        first_seq=0,
+        last_seq=1,
+        start_segment_seq=0,
+        start_phrase="-brought to you by",
+        start_word="-brought",
+        start_occurrence="-first",
+        start_word_index=None,
+        end_segment_seq=1,
+        end_phrase="-ten percent off",
+    )
+
+    assert fallbacks == []
+    assert payload is not None
+    # Both boundaries move only if the segments were found under this guid.
+    assert payload["start_changed"] is True
+    assert payload["end_changed"] is True
+
+
 def test_rust_job_estimates_match_python_on_same_database(
     tmp_path: Path, rust_bin: Path
 ) -> None:

@@ -428,12 +428,11 @@ def _update_section_output(data: dict[str, Any]) -> None:
 
 def _update_section_app(
     data: dict[str, Any],
-) -> tuple[int | None, int | None, int | None]:
+) -> int | None:
+    """Apply the app settings and return the previous refresh interval."""
     row = db.session.get(AppSettings, 1)
     assert row is not None
     old_interval: int | None = row.background_update_interval_minute
-    old_retention: int | None = row.post_cleanup_retention_days
-    old_original_retention: int | None = row.original_audio_retention_days
     for key in [
         "background_update_interval_minute",
         "automatically_whitelist_new_episodes",
@@ -455,7 +454,7 @@ def _update_section_app(
         context="update_app_settings",
         logger_obj=logger,
     )
-    return old_interval, old_retention, old_original_retention
+    return old_interval
 
 
 def _update_section_notifications(data: dict[str, Any]) -> None:
@@ -516,66 +515,11 @@ def _maybe_reschedule_refresh_job(
         reschedule(job_id, trigger="interval", minutes=int(new_interval))
 
 
-def _maybe_disable_cleanup_job(
-    old_retention: int | None, new_retention: int | None
-) -> None:
-    if old_retention == new_retention:
-        return
+def _ensure_cleanup_job() -> None:
+    from app.background import schedule_cleanup_job
 
-    job_id = "cleanup_processed_posts"
-    job = scheduler.get_job(job_id)
-
-    if new_retention is None or new_retention <= 0:
-        if job:
-            try:
-                scheduler.remove_job(job_id)
-            except Exception:  # noqa: BLE001
-                pass
-
-
-def _effective_original_audio_retention_days(db_value: int | None) -> int:
-    """Return effective original_audio_retention_days after applying env overlay."""
-    env_val = _parse_int(
-        os.environ.get("ORIGINAL_AUDIO_RETENTION_DAYS"),
-        env_name="ORIGINAL_AUDIO_RETENTION_DAYS",
-    )
-    if env_val is not None and env_val >= 0:
-        return env_val
-    return max(0, int(db_value or 0))
-
-
-def _reconcile_cleanup_job(
-    old_post_retention: int | None,
-    new_post_retention: int | None,
-    old_original_retention: int | None = None,
-    new_original_retention: int | None = None,
-) -> None:
-    effective_old_orig = _effective_original_audio_retention_days(
-        old_original_retention
-    )
-    effective_new_orig = _effective_original_audio_retention_days(
-        new_original_retention
-    )
-    new_post_active = new_post_retention is not None and new_post_retention > 0
-    new_orig_active = effective_new_orig > 0
-    if new_post_active or new_orig_active:
-        from app.background import schedule_cleanup_job
-
-        if not scheduler.get_job("cleanup_processed_posts"):
-            schedule_cleanup_job(
-                new_post_retention,
-                original_audio_retention_days=effective_new_orig,
-            )
-        return
-
-    _maybe_disable_cleanup_job(old_post_retention, new_post_retention)
-    if effective_old_orig > 0:
-        job = scheduler.get_job("cleanup_processed_posts")
-        if job:
-            try:
-                scheduler.remove_job("cleanup_processed_posts")
-            except Exception:  # noqa: BLE001
-                pass
+    if not scheduler.get_job("cleanup_processed_posts"):
+        schedule_cleanup_job()
 
 
 def apply_app_scheduler_side_effects(
@@ -586,12 +530,7 @@ def apply_app_scheduler_side_effects(
         previous.get("background_update_interval_minute"),
         current.get("background_update_interval_minute"),
     )
-    _reconcile_cleanup_job(
-        previous.get("post_cleanup_retention_days"),
-        current.get("post_cleanup_retention_days"),
-        previous.get("original_audio_retention_days"),
-        current.get("original_audio_retention_days"),
-    )
+    _ensure_cleanup_job()
 
 
 def update_combined(payload: dict[str, Any]) -> dict[str, Any]:
@@ -604,21 +543,14 @@ def update_combined(payload: dict[str, Any]) -> dict[str, Any]:
     if "output" in payload:
         _update_section_output(payload["output"] or {})
     if "app" in payload:
-        old_interval, old_retention, old_original_retention = _update_section_app(
-            payload["app"] or {}
-        )
+        old_interval = _update_section_app(payload["app"] or {})
 
         app_s = db.session.get(AppSettings, 1)
         if app_s:
             _maybe_reschedule_refresh_job(
                 old_interval, app_s.background_update_interval_minute
             )
-            _reconcile_cleanup_job(
-                old_retention,
-                app_s.post_cleanup_retention_days,
-                old_original_retention,
-                app_s.original_audio_retention_days,
-            )
+            _ensure_cleanup_job()
     if "notifications" in payload:
         _update_section_notifications(payload["notifications"] or {})
 

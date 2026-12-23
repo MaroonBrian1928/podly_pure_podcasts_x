@@ -980,6 +980,12 @@ export const jobsApi = {
     const response = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/dismiss`);
     return response.data;
   },
+  retryFailedJob: async (
+    jobId: string
+  ): Promise<{ status: string; job_id?: string | null; message?: string }> => {
+    const response = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/retry`);
+    return response.data;
+  },
   dismissAllFailedJobs: async (cutoff?: {
     before_at?: string | null;
     before_job_id?: string | null;

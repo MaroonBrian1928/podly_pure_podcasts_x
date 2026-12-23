@@ -1249,17 +1249,17 @@ def try_wb_resolve(  # noqa: PLR0912 — branches mirror the Python `_refine_*` 
     if start_segment_seq is not None:
         args += ["--start-segment-seq", str(int(start_segment_seq))]
     if start_phrase is not None and str(start_phrase).strip():
-        args += ["--start-phrase", str(start_phrase)]
+        args += [f"--start-phrase={start_phrase}"]
     if start_word is not None and str(start_word).strip():
-        args += ["--start-word", str(start_word)]
+        args += [f"--start-word={start_word}"]
     if start_occurrence is not None and str(start_occurrence).strip():
-        args += ["--start-occurrence", str(start_occurrence)]
+        args += [f"--start-occurrence={start_occurrence}"]
     if start_word_index is not None:
         args += ["--start-word-index", str(int(start_word_index))]
     if end_segment_seq is not None:
         args += ["--end-segment-seq", str(int(end_segment_seq))]
     if end_phrase is not None and str(end_phrase).strip():
-        args += ["--end-phrase", str(end_phrase)]
+        args += [f"--end-phrase={end_phrase}"]
 
     try:
         payload = run_podly_tools(args)

@@ -1,4 +1,5 @@
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
@@ -265,6 +266,7 @@ class PodcastProcessor:
             # The post was unticked after its job was queued (the job
             # manager's own whitelist check ran earlier): skip, don't fail,
             # with the same step/progress as JobManager._mark_job_skipped.
+            self.db_session.refresh(post)
             if not post.whitelisted:
                 self.status_manager.update_job_status(
                     job,
@@ -390,10 +392,8 @@ class PodcastProcessor:
                 self.logger.info(f"Processing podcast: {post} complete")
                 self._notify_processing_outcome(
                     post_guid=cached_post_guid,
-                    post_id=cached_post_id,
                     post_title=cached_post_title,
                     feed_title=cached_feed_title,
-                    job_id=cached_job_id,
                     ad_windows_count=getattr(job, "ad_windows_count", None),
                 )
                 return processed_audio_path
@@ -503,22 +503,18 @@ class PodcastProcessor:
         self,
         *,
         post_guid: str,
-        post_id: int | None,
         post_title: str | None,
         feed_title: str | None,
-        job_id: str | None,
         ad_windows_count: int | None,
     ) -> None:
         warning = getattr(self, "_chapter_embedding_warning", None)
         if warning:
-            self._notify_processing_failed(
+            self._notify_chapters_not_written(
                 post_guid=post_guid,
-                post_id=post_id,
                 post_title=post_title,
                 feed_title=feed_title,
-                step_name="Embedding chapters",
+                ad_windows_count=ad_windows_count,
                 error_message=warning,
-                job_id=job_id,
             )
             return
         self._notify_processing_succeeded(
@@ -527,6 +523,32 @@ class PodcastProcessor:
             feed_title=feed_title,
             ad_windows_count=ad_windows_count,
         )
+
+    def _notify_chapters_not_written(
+        self,
+        *,
+        post_guid: str,
+        post_title: str | None,
+        feed_title: str | None,
+        ad_windows_count: int | None,
+        error_message: str,
+    ) -> None:
+        """Best-effort success-with-warning notification via Apprise. Never raises."""
+        try:
+            from app.notifications import notification_service
+
+            notification_service.notify_chapters_not_written(
+                post_guid=post_guid,
+                post_title=post_title,
+                feed_title=feed_title,
+                ad_windows_count=ad_windows_count,
+                error_message=error_message,
+            )
+        except Exception:
+            self.logger.exception(
+                "Failed to dispatch chapters-not-written notification for post %s",
+                post_guid,
+            )
 
     def _notify_processing_succeeded(
         self,
@@ -864,14 +886,17 @@ class PodcastProcessor:
     def _atomic_output(final_path: str) -> Generator[str]:
         """Build the output on a sibling staging path, then atomically move it in.
 
-        Keeping the real extension at the end (``<stem>.partial<suffix>``) lets
+        Keeping the real extension at the end (``<hash>.partial<suffix>``) lets
         ffmpeg infer the output container format while still ensuring nothing
         appears at ``final_path`` until both audio output and chapter embedding
-        have succeeded.
+        have succeeded. The hash of the final name keeps the staging name within
+        the 255-byte filename limit for long titles, and lets the next run for
+        the same episode clear a file left behind by a crash.
         """
         final = Path(final_path)
         final.parent.mkdir(parents=True, exist_ok=True)
-        staging = final.with_name(f"{final.stem}.partial{final.suffix}")
+        name_hash = hashlib.sha256(os.fsencode(final.name)).hexdigest()[:16]
+        staging = final.with_name(f"{name_hash}.partial{final.suffix}")
         staging.unlink(missing_ok=True)
         try:
             yield str(staging)
@@ -884,6 +909,7 @@ class PodcastProcessor:
         self,
         *,
         post: Post,
+        job_id: str,
         processed_audio_path: str,
         chapters_for_output: list[Any],
         chapter_source: str | None,
@@ -905,10 +931,11 @@ class PodcastProcessor:
             )
         except Exception as exc:
             self.logger.error(
-                "Chapter embedding failed for %s (post %s); keeping ad-cut "
-                "audio without embedded chapters: %s",
+                "Chapter embedding failed for %s (post %s, job_id=%s); keeping "
+                "ad-cut audio without embedded chapters: %s",
                 processed_audio_path,
                 post.id,
+                job_id,
                 exc,
                 exc_info=True,
             )
@@ -1647,6 +1674,7 @@ class PodcastProcessor:
 
         chapter_finalize_kwargs = self._embed_llm_path_chapters(
             post=post,
+            job_id=job.id,
             processed_audio_path=processed_audio_path,
             chapters_for_output=chapters_for_output,
             chapter_source=chapter_source,

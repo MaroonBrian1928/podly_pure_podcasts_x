@@ -153,3 +153,61 @@ def test_unexpected_exception_marks_nonterminal_job_failed(app, monkeypatch) -> 
     assert RecordingStatusManager.calls == [
         (job.id, "failed", 0, "Job execution failed: boom", 0.0)
     ]
+
+
+def test_worker_accepts_launched_guid_starting_with_dash(monkeypatch) -> None:
+    from app import jobs_manager
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        jobs_manager.subprocess,
+        "Popen",
+        lambda command, **_kwargs: commands.append(command),
+    )
+    manager = object.__new__(jobs_manager.JobsManager)
+    manager._launch_processing_worker("job-dash", "-guid-starting-with-dash")
+
+    received: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        processing_worker,
+        "run_processing_job",
+        lambda job_id, post_guid: received.append((job_id, post_guid)) or 0,
+    )
+    module_index = commands[0].index("app.processing_worker")
+    assert processing_worker.main(commands[0][module_index + 1 :]) == 0
+    assert received == [("job-dash", "-guid-starting-with-dash")]
+
+
+def test_worker_prefers_ticked_post_when_feeds_share_a_guid(app, monkeypatch) -> None:
+    _patch_worker_app(app, monkeypatch)
+    ticked_ids: list[int] = []
+    for index, whitelisted in enumerate((False, True)):
+        feed = Feed(title=f"Feed {index}", rss_url=f"https://example.com/{index}.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = Post(
+            feed_id=feed.id,
+            guid="shared-guid",
+            download_url=f"https://example.com/{index}.mp3",
+            title=f"Episode {index}",
+            whitelisted=whitelisted,
+        )
+        db.session.add(post)
+        db.session.commit()
+        if whitelisted:
+            ticked_ids.append(post.id)
+    job = _create_job("shared-guid")
+    received: list[int] = []
+
+    class FakeProcessor:
+        def process(self, received_post: Post, **_kwargs) -> None:
+            received.append(received_post.id)
+
+    exit_code = processing_worker.run_processing_job(
+        job.id,
+        "shared-guid",
+        processor_factory=lambda: cast(processing_worker.Processor, FakeProcessor()),
+    )
+
+    assert exit_code == 0
+    assert received == ticked_ids

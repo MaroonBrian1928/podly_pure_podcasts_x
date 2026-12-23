@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { FailedJobItem } from '../../types';
 import { formatBackendDateTime } from '../../utils/datetime';
+import { CloseIcon } from '../icons';
 
 const LONG_ERROR_THRESHOLD = 160;
 
@@ -15,6 +16,7 @@ interface NeedsAttentionSectionProps {
   dismissingJobs: Set<string>;
   retryingAll: boolean;
   dismissingAll: boolean;
+  onDismissNotice: () => void;
   onRetry: (item: FailedJobItem) => void;
   onDismiss: (jobId: string) => void;
   onRetryAll: () => void;
@@ -51,6 +53,7 @@ export function NeedsAttentionSection({
   dismissingJobs,
   retryingAll,
   dismissingAll,
+  onDismissNotice,
   onRetry,
   onDismiss,
   onRetryAll,
@@ -59,12 +62,13 @@ export function NeedsAttentionSection({
 }: NeedsAttentionSectionProps) {
   const [expandedErrors, setExpandedErrors] = useState<Set<string>>(new Set());
 
-  if (items.length === 0 && total === 0) {
+  const displayCount = Math.max(total, items.length);
+  const hasFailures = displayCount > 0;
+  if (!hasFailures && !error && !notice) {
     return null;
   }
 
   const bulkBusy = retryingAll || dismissingAll;
-  const displayCount = Math.max(total, items.length);
 
   const toggleError = (jobId: string) => {
     setExpandedErrors((prev) => {
@@ -87,33 +91,39 @@ export function NeedsAttentionSection({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h2 className="text-base font-semibold text-gray-900">Needs attention</h2>
-            <span className="inline-flex items-center rounded-full bg-red-100 px-2 py-0.5 text-xs font-semibold tabular-nums text-red-800">
-              {displayCount}
-            </span>
+            {hasFailures && (
+              <span className="inline-flex items-center rounded-full bg-red-100 px-2 py-0.5 text-xs font-semibold tabular-nums text-red-800">
+                {displayCount}
+              </span>
+            )}
           </div>
-          <p className="text-xs text-gray-600">
-            Episodes whose latest processing job failed and has not been dismissed.
-          </p>
+          {hasFailures && (
+            <p className="text-xs text-gray-600">
+              Episodes whose latest processing job failed and has not been dismissed.
+            </p>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onRetryAll}
-            disabled={bulkBusy || items.length === 0}
-            className="btn btn-primary btn-sm"
-          >
-            {retryingAll ? 'Retrying all…' : 'Retry all'}
-          </button>
-          <button
-            type="button"
-            onClick={onDismissAll}
-            disabled={bulkBusy || items.length === 0}
-            className="btn btn-secondary btn-sm text-red-700 disabled:text-gray-600"
-          >
-            {dismissingAll ? 'Dismissing all…' : 'Dismiss all'}
-          </button>
-        </div>
+        {hasFailures && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onRetryAll}
+              disabled={bulkBusy || items.length === 0}
+              className="btn btn-primary btn-sm"
+            >
+              {retryingAll ? 'Retrying all…' : 'Retry all'}
+            </button>
+            <button
+              type="button"
+              onClick={onDismissAll}
+              disabled={bulkBusy || items.length === 0}
+              className="btn btn-secondary btn-sm text-red-700 disabled:text-gray-600"
+            >
+              {dismissingAll ? 'Dismissing all…' : 'Dismiss all'}
+            </button>
+          </div>
+        )}
       </div>
 
       {error && (
@@ -123,8 +133,16 @@ export function NeedsAttentionSection({
       )}
 
       {notice && (
-        <div className="border-b border-blue-200 bg-blue-50 px-4 py-2 text-xs text-blue-800">
-          {notice}
+        <div className="flex items-start justify-between gap-2 border-b border-blue-200 bg-blue-50 px-4 py-2 text-xs text-blue-800">
+          <span className="min-w-0 break-words">{notice}</span>
+          <button
+            type="button"
+            onClick={onDismissNotice}
+            className="flex-shrink-0 rounded p-1 transition-colors hover:bg-blue-100 focus-visible:ring-2 focus-visible:ring-blue-500"
+            aria-label="Dismiss notice"
+          >
+            <CloseIcon className="h-4 w-4" />
+          </button>
         </div>
       )}
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { feedsApi, jobsApi } from '../services/api';
+import { jobsApi } from '../services/api';
 import type {
   CleanupPreview,
   FailedJobItem,
@@ -214,8 +214,14 @@ export default function JobsPage() {
     async (item: FailedJobItem) => {
       setRetryingJobs(prev => new Set(prev).add(item.job_id));
       setFailedQueueError(null);
+      setFailedQueueNotice(null);
       try {
-        await feedsApi.processPost(item.post_guid);
+        const result = await jobsApi.retryFailedJob(item.job_id);
+        if (result.status !== 'started' && result.status !== 'running') {
+          setFailedQueueNotice(
+            `Not retried: ${item.post_title || item.post_guid} · ${result.message || result.status}`
+          );
+        }
         await refresh();
       } catch (e) {
         console.error('Failed to retry job:', e);
@@ -239,6 +245,7 @@ export default function JobsPage() {
     async (jobId: string) => {
       setDismissingJobs(prev => new Set(prev).add(jobId));
       setFailedQueueError(null);
+      setFailedQueueNotice(null);
       try {
         await jobsApi.dismissJob(jobId);
         await refresh();
@@ -541,6 +548,7 @@ export default function JobsPage() {
         dismissingJobs={dismissingJobs}
         retryingAll={retryingAll}
         dismissingAll={dismissingAll}
+        onDismissNotice={() => { setFailedQueueNotice(null); }}
         onRetry={(item) => { void retryFailedJob(item); }}
         onDismiss={(jobId) => { void dismissFailedJob(jobId); }}
         onRetryAll={() => { void retryAllFailedJobs(); }}

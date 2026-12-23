@@ -821,6 +821,7 @@ def test_failed_queue_endpoints_require_admin_auth(
         ("GET", "/api/jobs/failed"),
         ("GET", "/api/jobs/failed/count"),
         ("POST", "/api/jobs/job-auth/dismiss"),
+        ("POST", "/api/jobs/job-auth/retry"),
         ("POST", "/api/jobs/failed/dismiss-all"),
         ("POST", "/api/jobs/failed/retry-all"),
     ]
@@ -874,3 +875,116 @@ def test_failed_queue_endpoints_require_admin_auth(
             ).status_code
             == 200
         )
+
+
+def _manager_with_recorded_jobs(monkeypatch: pytest.MonkeyPatch) -> JobsManager:
+    """A manager whose new jobs and status changes are written to the test DB."""
+
+    def create_job(post_guid: str, job_id: str, *_args: object, **_kw: object):
+        job = _seed_job(
+            job_id=job_id,
+            post_guid=post_guid,
+            status="pending",
+            created_at=datetime(2026, 7, 1, 12, 0, 0),
+        )
+        db.session.commit()
+        return job
+
+    def update_job_status(job: ProcessingJob, status: str, *_args: object) -> None:
+        job.status = status
+        db.session.commit()
+
+    manager = object.__new__(JobsManager)
+    manager._status_manager = mock.MagicMock()
+    manager._status_manager.generate_job_id.return_value = "job-new"
+    manager._status_manager.create_job.side_effect = create_job
+    manager._status_manager.update_job_status.side_effect = update_job_status
+    monkeypatch.setattr(manager, "_set_run_id", mock.Mock())
+    monkeypatch.setattr(manager, "_wake_worker", mock.Mock())
+    return manager
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+def test_retry_starts_ticked_post_when_feeds_share_a_guid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bulk: bool
+) -> None:
+    app, _ = _create_app(tmp_path)
+    monkeypatch.setenv(RUST_JOBS_ENABLED_ENV, "0")
+    with app.app_context():
+        _seed_feed_and_post(post_guid="shared", whitelisted=False)
+        _seed_feed_and_post(
+            post_guid="shared", rss_url="https://example.invalid/other.xml"
+        )
+        _seed_job(
+            job_id="job-failed",
+            post_guid="shared",
+            status="failed",
+            created_at=datetime(2026, 6, 1, 12, 0, 0),
+        )
+        db.session.commit()
+
+        manager = _manager_with_recorded_jobs(monkeypatch)
+        with (
+            mock.patch("app.routes.jobs_routes.get_jobs_manager", return_value=manager),
+            mock.patch(
+                "app.jobs_manager.writer_client.action",
+                return_value=WriteResult("cmd", True, data={"run_id": None}),
+            ),
+            mock.patch(
+                "app.jobs_manager._scheduler_app_context", side_effect=app.app_context
+            ),
+        ):
+            path = "failed/retry-all" if bulk else "job-failed/retry"
+            body = {"before_job_id": "job-failed"} if bulk else {}
+            response = app.test_client().post(f"/api/jobs/{path}", json=body)
+
+        assert response.status_code == 200
+        data = response.get_json()
+        assert (data["job_ids"] if bulk else [data["job_id"]]) == ["job-new"]
+        db.session.expire_all()
+        new_job = db.session.get(ProcessingJob, "job-new")
+        assert new_job is not None and new_job.status == "pending"
+
+
+def test_single_retry_of_processed_episode_clears_the_row_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _create_app(tmp_path)
+    monkeypatch.setenv(RUST_JOBS_ENABLED_ENV, "0")
+    processed = tmp_path / "processed.mp3"
+    processed.write_bytes(b"audio")
+    with app.app_context():
+        _, post = _seed_feed_and_post(post_guid="done")
+        post.processed_audio_path = str(processed)
+        _seed_job(
+            job_id="job-failed",
+            post_guid="done",
+            status="failed",
+            created_at=datetime(2026, 6, 1, 12, 0, 0),
+        )
+        db.session.commit()
+        assert count_failed_jobs_queue(db.session) == 1
+
+        manager = _manager_with_recorded_jobs(monkeypatch)
+        client = app.test_client()
+        with (
+            mock.patch("app.routes.jobs_routes.get_jobs_manager", return_value=manager),
+            mock.patch(
+                "app.jobs_manager.writer_client.action",
+                return_value=WriteResult("cmd", True, data={"run_id": None}),
+            ),
+            mock.patch(
+                "app.jobs_manager._scheduler_app_context", side_effect=app.app_context
+            ),
+        ):
+            response = client.post("/api/jobs/job-failed/retry")
+            missing = client.post("/api/jobs/nope/retry")
+            not_failed = client.post("/api/jobs/job-new/retry")
+
+        assert response.status_code == 200
+        assert response.get_json()["status"] == "skipped"
+        assert response.get_json()["message"] == "Post already processed"
+        assert missing.status_code == 404
+        assert not_failed.get_json()["error_code"] == "NOT_FAILED"
+        db.session.expire_all()
+        assert count_failed_jobs_queue(db.session) == 0

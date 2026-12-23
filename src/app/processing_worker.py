@@ -74,7 +74,12 @@ def run_processing_job(
             try:
                 db.session.expire_all()
                 job = db.session.get(ProcessingJob, job_id)
-                post = Post.query.filter_by(guid=post_guid).first()
+                # Same choice as JobManager when feeds share a guid.
+                post = (
+                    Post.query.filter_by(guid=post_guid)
+                    .order_by(Post.whitelisted.desc(), Post.id.asc())
+                    .first()
+                )
 
                 if not job:
                     logger.error(
