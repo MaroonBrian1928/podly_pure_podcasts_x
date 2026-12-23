@@ -91,9 +91,9 @@ export default function NameAssignForm({
 
   const options = useMemo(() => rankMatches(identities, value), [identities, value]);
   const trimmed = value.trim();
-  const isExisting = identities.some(
-    (item) => item.name.toLowerCase() === trimmed.toLowerCase()
-  );
+  const existing =
+    identities.find((item) => item.name === trimmed) ??
+    identities.find((item) => item.name.toLowerCase() === trimmed.toLowerCase());
   const showList = open && options.length > 0;
 
   const moveTo = (index: number) => {
@@ -133,7 +133,8 @@ export default function NameAssignForm({
     e.preventDefault();
     if (!trimmed) return;
     setOpen(false);
-    if (await onAssign(voiceprintIds, trimmed)) {
+    // The server matches names exactly; another spelling would add a second person.
+    if (await onAssign(voiceprintIds, existing?.name ?? trimmed)) {
       setValue('');
       setGuess(null);
     }
@@ -241,7 +242,7 @@ export default function NameAssignForm({
           {submitLabel}
         </button>
       </div>
-      {trimmed && !isExisting && !showList && (
+      {trimmed && !existing && !showList && (
         <p className="text-xs text-gray-500">New person: “{trimmed}”</p>
       )}
       {guess && (

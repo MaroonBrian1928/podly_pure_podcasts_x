@@ -229,12 +229,12 @@ def _prepare_audio(
         from app.routes.voices_routes import _removed_windows_for_post
 
         cuts = _removed_windows_for_post(post, segments)
-        if (
-            post.removed_ad_windows is None
-            and not cuts
-            and post.original_duration_seconds is not None
-        ):
-            if post.original_duration_seconds - float(post.duration or 0) > 5:
+        if post.removed_ad_windows is None and post.duration:
+            # Speech past the end of the audio means cuts are missing from the
+            # rebuilt list. Audio past the last line is only an outro.
+            speech_end = max((float(seg.end_time) for seg in segments), default=0.0)
+            removed = sum(end - start for start, end in cuts if end > start)
+            if speech_end - removed - float(post.duration) > 5:
                 return None, [], "missing_cut_map"
     mapped = map_stored_segments(segments, cuts, original=use_original)
     if not mapped:
@@ -348,7 +348,9 @@ def backfill_post(post_id: int) -> str:
 
 # Skips that a full reprocess resolves, since it records voiceprints during
 # transcription instead of matching them to stored labels afterwards.
-REPROCESS_FIXES = frozenset({"ambiguous_labels", "no_embeddings", "no_speakers"})
+REPROCESS_FIXES = frozenset(
+    {"ambiguous_labels", "missing_cut_map", "no_embeddings", "no_speakers"}
+)
 
 
 def run_backfill(

@@ -812,3 +812,32 @@ def test_backfill_post_skips_write_when_cuts_changed_during_the_upload(
     )
     expected = ("changed_during_backfill", []) if change else ("done", ["HOST"])
     assert (outcome, labels) == expected
+
+
+@pytest.mark.parametrize(
+    ("duration", "reason"),
+    [
+        # The last line ends at 38s, so 8s of cuts are unaccounted for.
+        (30, "missing_cut_map"),
+        # Audio running past the last line is an outro.
+        (60, None),
+        (None, None),
+    ],
+)
+def test_prepare_audio_refuses_an_episode_with_unknown_cuts(tmp_path, duration, reason):
+    app = _make_app(tmp_path)
+    audio = tmp_path / "processed.mp3"
+    audio.write_bytes(b"x")
+    with app.app_context():
+        db.create_all()
+        feed = Feed(title="F", rss_url="https://example.com/f.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = _seed_post(feed, 1, audio=audio, duration=duration)
+        db.session.commit()
+        segments = TranscriptSegment.query.filter_by(post_id=post.id).all()
+
+        path, _, skipped = backfill._prepare_audio(post, segments)
+
+    assert skipped == reason
+    assert (path is None) == (reason is not None)

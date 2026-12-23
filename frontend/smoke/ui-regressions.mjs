@@ -473,6 +473,18 @@ await scenario('voices same-person approvals add up', { width: 1280, height: 800
   check(allowed() === '', 'another name clears the approvals');
 });
 
+await scenario('voices naming matches an existing person in any case', { width: 1280, height: 800 }, async (page) => {
+  const state = await mockVoices(page, {
+    identities: [{ id: 1, name: 'Manny', appearance_count: 0, feed_count: 0, total_talk_seconds: 0, appearances: [] }],
+  });
+  await page.goto(`${base}/voices`);
+  await voiceRow(page, 1).waitFor();
+  const row = await openNameForm(page, 1, 'manny');
+  await row.getByRole('button', { name: 'Assign', exact: true }).click();
+  await row.getByText(/^Named manny$/i).waitFor({ timeout: 5000 });
+  check(state.assigns.at(-1).name === 'Manny', `the existing spelling is sent (${state.assigns.at(-1).name})`);
+});
+
 await scenario('voices catalogue merge and removal', { width: 1280, height: 800 }, async (page) => {
   const appearance = (id, status) => ({
     voiceprint_id: id, post_title: `Voice ${id}`, post_id: id, post_guid: `voice-${id}`, feed_title: 'Mock Feed',
