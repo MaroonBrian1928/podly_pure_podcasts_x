@@ -24,8 +24,14 @@ interface NeedsAttentionSectionProps {
   onLoadMore: () => void;
 }
 
-function formatFailedStep(item: FailedJobItem): string {
-  const stepName = item.step_name?.trim();
+function failureMessage(item: FailedJobItem): string {
+  return item.error_message?.trim() || item.step_name?.trim() || 'Processing failed';
+}
+
+// Jobs that crash store the error as their step name; it shows once, as the error.
+function formatFailedStep(item: FailedJobItem): string | null {
+  const step = item.step_name?.trim();
+  const stepName = step === failureMessage(item) ? undefined : step;
   const hasStepNumber = item.step > 0 && item.total_steps > 0;
   if (hasStepNumber && stepName) {
     return `Step ${item.step}/${item.total_steps} · ${stepName}`;
@@ -36,7 +42,7 @@ function formatFailedStep(item: FailedJobItem): string {
   if (hasStepNumber) {
     return `Step ${item.step}/${item.total_steps}`;
   }
-  return 'Failed';
+  return null;
 }
 
 function isLongError(message: string): boolean {
@@ -151,7 +157,8 @@ export function NeedsAttentionSection({
           const isRetrying = retryingJobs.has(item.job_id) || retryingAll;
           const isDismissing = dismissingJobs.has(item.job_id) || dismissingAll;
           const rowBusy = isRetrying || isDismissing;
-          const rawError = item.error_message?.trim() || 'Processing failed';
+          const rawError = failureMessage(item);
+          const failedStep = formatFailedStep(item);
           const expandable = isLongError(rawError);
           const isExpanded = expandedErrors.has(item.job_id);
           const failedTimestamp = item.failed_at ?? item.completed_at ?? item.created_at;
@@ -166,9 +173,11 @@ export function NeedsAttentionSection({
                   <span className="font-medium text-gray-600 truncate max-w-[16rem]">
                     {item.feed_title || 'Unknown feed'}
                   </span>
-                  <span className="inline-flex items-center rounded bg-red-100 px-1.5 py-0.5 text-[11px] font-medium text-red-800">
-                    {formatFailedStep(item)}
-                  </span>
+                  {failedStep && (
+                    <span className="inline-flex items-center rounded bg-red-100 px-1.5 py-0.5 text-[11px] font-medium text-red-800 [overflow-wrap:anywhere]">
+                      {failedStep}
+                    </span>
+                  )}
                   <span className="text-gray-600 tabular-nums">
                     {formatBackendDateTime(failedTimestamp)}
                   </span>
@@ -194,8 +203,8 @@ export function NeedsAttentionSection({
                   <p
                     className={
                       expandable && !isExpanded
-                        ? 'line-clamp-2 break-words'
-                        : 'whitespace-pre-wrap break-words'
+                        ? 'line-clamp-2 [overflow-wrap:anywhere]'
+                        : 'whitespace-pre-wrap [overflow-wrap:anywhere]'
                     }
                   >
                     {rawError}

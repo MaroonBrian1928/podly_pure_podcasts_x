@@ -701,6 +701,28 @@ await scenario('jobs page (desktop)', { width: 1280, height: 600 }, async (page)
   await expectWheelScrolls(page, page.locator('main'), page.getByText('Episode 4', { exact: true }).first(), 'jobs page');
 });
 
+await scenario('jobs page needs attention long error', { width: 1280, height: 720 }, async (page) => {
+  // A crashed job keeps the whole error in step_name, often one unbroken string.
+  const crash = `Unexpected error: ${'[b1][b2][b3]'.repeat(200)}`;
+  const item = {
+    job_id: 'crash-1', post_guid: 'guid-crash', post_id: 103, post_title: 'Crashed Episode', feed_id: 1, feed_title: 'Mock Feed',
+    status: 'failed', step: 0, step_name: crash, total_steps: 4, progress_percentage: 0, created_at: '2026-10-01T10:00:00',
+    started_at: null, completed_at: null, failed_at: '2026-10-01T10:05:00', error_message: crash, attempt_count: 1,
+  };
+  await page.route('**/api/jobs/failed?*', (r) => r.fulfill({ json: { items: [item], total: 1, limit: 50, offset: 0 } }));
+  await page.route('**/api/jobs/failed/count', (r) => r.fulfill({ json: { count: 1 } }));
+  await page.goto(`${base}/jobs`);
+  const section = page.getByRole('region', { name: 'Needs attention' });
+  await section.waitFor({ timeout: 10000 });
+  const message = section.getByText(/^Unexpected error/);
+  check((await message.count()) === 1, 'the error shows once');
+  const text = await message.first().boundingBox();
+  const inner = await message.first().evaluate((node) => node.scrollWidth <= node.clientWidth);
+  const retry = await section.getByRole('button', { name: 'Retry', exact: true }).boundingBox();
+  check(inner && text.x + text.width <= retry.x, 'a long error stays clear of the buttons');
+  check((await section.getByRole('button', { name: 'Show more' }).count()) === 1, 'a long error is collapsed');
+});
+
 await scenario('jobs page needs attention queue (desktop)', { width: 1280, height: 720 }, async (page) => {
   let queue = [
     {
