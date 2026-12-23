@@ -34,12 +34,13 @@ jobs:
           assets=$(gh api --paginate "repos/$GH_REPO/releases/$release_id/assets" \
             --jq '.[] | (.name | capture("^pr(?<pr>[0-9]+)-").pr) as $pr | "\($pr) \(.id)"')
           for pr in $(cut -d' ' -f1 <<< "$assets" | sort -un); do
-            state=$(gh api "repos/$GH_REPO/pulls/$pr" --jq .state)
-            echo "PR $pr: $state"
-            if [ "$state" != closed ]; then
-              continue
-            fi
             for id in $(awk -v pr="$pr" '$1 == pr {print $2}' <<< "$assets"); do
+              # Asked before every file, since a pull request can be reopened.
+              state=$(gh api "repos/$GH_REPO/pulls/$pr" --jq .state)
+              if [ "$state" != closed ]; then
+                echo "PR $pr is $state, keeping its files"
+                break
+              fi
               gh api -X DELETE "repos/$GH_REPO/releases/assets/$id"
             done
           done

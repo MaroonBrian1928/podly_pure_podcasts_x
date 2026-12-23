@@ -292,7 +292,7 @@ await scenario('voices queue and catalogue', { width: 1280, height: 800 }, async
 });
 
 // A stateful review queue: `left` holds the voices the server no longer lists.
-async function mockVoices(page, { total = 45, onAssign = () => null, identities = [] } = {}) {
+async function mockVoices(page, { total = 45, onAssign = () => null, identities = [], feeds = [] } = {}) {
   const left = new Set();
   const state = { left, queueCalls: 0, assigns: [], holds: [], rejects: [], merges: [] };
   const voice = (id) => ({
@@ -304,7 +304,7 @@ async function mockVoices(page, { total = 45, onAssign = () => null, identities 
   await page.route('**/api/voices/backfill', (route) =>
     route.fulfill({ json: { running: false, done: 0, total: 0, failed: 0, skipped: {} } })
   );
-  await page.route('**/api/voices', (route) => route.fulfill({ json: { identities, feeds: [], summary } }));
+  await page.route('**/api/voices', (route) => route.fulfill({ json: { identities, feeds, summary } }));
   await page.route('**/api/voices/review-queue*', (route) => {
     const params = new URL(route.request().url()).searchParams;
     const section = params.get('section');
@@ -569,6 +569,7 @@ await scenario('voices clip cancelled while loading', { width: 1280, height: 800
   }));
   await mockVoices(page, {
     identities: [{ id: 1, name: 'Host', appearance_count: 2, feed_count: 1, total_talk_seconds: 60, appearances }],
+    feeds: [{ id: 2, title: 'Other Feed', voice_count: 0, identities: [] }],
   });
   const heldClips = [];
   await page.route('**/api/voices/voiceprints/*/clips', async (route) => {
@@ -681,6 +682,19 @@ await scenario('voices clip cancelled while loading', { width: 1280, height: 800
   await pausing(7);
   await voiceSearch.fill('');
   check(await paused(), 'clearing the catalogue search stops playback');
+
+  const showFilter = page.getByLabel('Filter by show');
+  await button(7).click();
+  await pausing(7);
+  await showFilter.selectOption('2');
+  check(await paused(), 'filtering the catalogue by show stops playback');
+
+  await showFilter.selectOption('');
+  await button(7).click();
+  await pausing(7);
+  await page.getByRole('button', { name: 'By Show', exact: true }).click();
+  check(await paused(), 'changing the catalogue view stops playback');
+  await page.getByRole('button', { name: 'By Identity', exact: true }).click();
 
   await page.route('**/api/people/1?*', (route) => route.fulfill({ json: personDetail('Host') }));
   await page.route('**/api/people/1/speech?*', (route) => route.fulfill({ json: {

@@ -223,8 +223,10 @@ def try_match_voiceprints(
                 "identity_name",
                 "match_score",
                 "match_status",
+                "created_at",
             }
             <= item.keys()
+            or not isinstance(item["created_at"], str)
             for item in decisions
         ):
             raise RustSidecarError("voiceprint matcher returned invalid decisions")

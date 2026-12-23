@@ -1304,6 +1304,12 @@ export default function VoicesPage() {
   const [selectedFeedId, setSelectedFeedId] = useState<string>('');
   const [searchTerm, setSearchTerm] = useState('');
 
+  // Each of these replaces the list, and its clip controls with it.
+  const showCatalogueBy = (view: typeof catalogueView) => {
+    if (view !== catalogueView) player.stopClip();
+    setCatalogueView(view);
+  };
+
   const selectTab = (tab: ActiveTab) => {
     if (tab !== activeTab) player.stopClip();
     setActiveTab(tab);
@@ -1721,7 +1727,7 @@ export default function VoicesPage() {
             <div className="inline-flex rounded-md border border-gray-200 bg-surface p-0.5">
               <button
                 type="button"
-                onClick={() => setCatalogueView('identity')}
+                onClick={() => showCatalogueBy('identity')}
                 className={`rounded px-3 py-1 text-xs font-medium ${
                   catalogueView === 'identity'
                     ? 'bg-gray-100 text-gray-900'
@@ -1732,7 +1738,7 @@ export default function VoicesPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setCatalogueView('feed')}
+                onClick={() => showCatalogueBy('feed')}
                 className={`rounded px-3 py-1 text-xs font-medium ${
                   catalogueView === 'feed'
                     ? 'bg-gray-100 text-gray-900'
@@ -1746,7 +1752,10 @@ export default function VoicesPage() {
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={selectedFeedId}
-                onChange={(e) => setSelectedFeedId(e.target.value)}
+                onChange={(e) => {
+                  player.stopClip();
+                  setSelectedFeedId(e.target.value);
+                }}
                 className="input text-sm"
                 aria-label="Filter by show"
               >

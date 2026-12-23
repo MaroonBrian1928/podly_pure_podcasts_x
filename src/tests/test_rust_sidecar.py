@@ -854,3 +854,38 @@ def test_admin_costs_payload_without_audio_hours_falls_back() -> None:
     assert rust_sidecar._is_valid_admin_costs_payload(payload)
     del payload["total_audio_hours"]
     assert not rust_sidecar._is_valid_admin_costs_payload(payload)
+
+
+@pytest.mark.parametrize("created_at", [{}, {"created_at": None}])
+def test_match_voiceprints_falls_back_without_a_row_timestamp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, created_at: dict[str, None]
+) -> None:
+    decision = {
+        "id": 1,
+        "post_id": 2,
+        "speaker_label": "SPEAKER_00",
+        "identity_id": None,
+        "identity_name": None,
+        "match_score": None,
+        "match_status": "unknown",
+    }
+    payload = {"engine": "rust", "decisions": [decision], "counts": {}}
+    monkeypatch.setenv("PODLY_RUST_VOICEPRINT_MATCH_ENABLED", "true")
+    monkeypatch.setattr(rust_sidecar, "run_podly_tools", lambda _args: payload)
+
+    def match() -> dict[str, Any] | None:
+        return rust_sidecar.try_match_voiceprints(
+            db_path=tmp_path / "db.sqlite",
+            post_id=None,
+            rematch_all=True,
+            only_unassigned=False,
+            auto_threshold=0.8,
+            review_threshold=0.6,
+            min_margin=0.1,
+        )
+
+    decision.update({"created_at": "2026-01-01 00:00:00.000000"})
+    assert match() == payload
+    del decision["created_at"]
+    decision.update(created_at)
+    assert match() is None
