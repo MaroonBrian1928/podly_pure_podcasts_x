@@ -8,15 +8,12 @@ on:
   workflow_run:
     workflows: ["Smoke Test"]
     types: [completed]
-  pull_request_target:
-    types: [closed]
 
 permissions: {}
 
 jobs:
   report:
     if: >
-      github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion != 'skipped' &&
       github.event.workflow_run.conclusion != 'cancelled'
@@ -67,20 +64,3 @@ jobs:
           STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
           UPDATED_AT: ${{ github.event.workflow_run.updated_at }}
         run: bash .github/scripts/smoke-report.sh
-
-  # Deletes a closed PR's files from the smoke-media release. Runs no PR code.
-  cleanup:
-    if: github.event_name == 'pull_request_target'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
-    steps:
-      - name: Delete release files
-        run: |
-          release_id=$(gh api "repos/$GH_REPO/releases/tags/smoke-media" --jq .id 2>/dev/null) || exit 0
-          gh api --paginate "repos/$GH_REPO/releases/$release_id/assets" --jq ".[] | select(.name | startswith(\"pr$PR_NUMBER-\")) | .id" |
-            while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/assets/$id"; done

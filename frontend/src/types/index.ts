@@ -17,6 +17,7 @@ export interface Feed {
   self_promo_action?: PromoAction | null;
   cross_promo_action?: PromoAction | null;
   ad_detection_hint?: string | null;
+  voiceprints_enabled?: boolean | null;
   auto_whitelist_new_episodes_override?: boolean | null;
   enable_profanity_bleeping?: boolean;
   confirm_whisperx_endpoint?: boolean;
@@ -32,6 +33,7 @@ export interface FeedSettingsUpdate {
   self_promo_action?: PromoAction | null;
   cross_promo_action?: PromoAction | null;
   ad_detection_hint?: string | null;
+  voiceprints_enabled?: boolean | null;
   auto_whitelist_new_episodes_override?: boolean | null;
   enable_profanity_bleeping?: boolean;
   confirm_whisperx_endpoint?: boolean;
@@ -109,6 +111,11 @@ export interface Job {
       max_retries?: number;
     };
   };
+  estimated_total_seconds?: number | null;
+  estimated_remaining_seconds?: number | null;
+  eta_at?: string | null;
+  estimate_basis?: 'history' | 'fallback' | null;
+  is_overrun?: boolean | null;
 }
 
 export interface JobManagerRun {
@@ -131,6 +138,33 @@ export interface JobManagerRun {
 
 export interface JobManagerStatus {
   run: JobManagerRun | null;
+}
+
+export interface FailedJobItem {
+  job_id: string;
+  post_guid: string;
+  post_id: number;
+  post_title: string | null;
+  feed_id: number | null;
+  feed_title: string | null;
+  status: string;
+  step: number;
+  step_name: string | null;
+  total_steps: number;
+  progress_percentage: number;
+  created_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  failed_at: string | null;
+  error_message: string | null;
+  attempt_count: number;
+}
+
+export interface FailedJobsResponse {
+  items: FailedJobItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface CleanupPreview {
@@ -215,6 +249,7 @@ export interface AppConfigUI {
   background_update_interval_minute: number | null;
   automatically_whitelist_new_episodes: boolean;
   post_cleanup_retention_days: number | null;
+  original_audio_retention_days: number;
   number_of_episodes_to_whitelist_from_archive_of_new_feed: number;
   enable_public_landing_page: boolean;
   user_limit_total: number | null;

@@ -9,10 +9,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+
+mod job_eta;
+mod speaker_history;
+mod voiceprint_match;
+mod voices_catalogue;
 
 #[derive(Parser)]
 #[command(name = "podly_tools")]
@@ -32,6 +37,30 @@ enum Commands {
     Stats(StatsCommand),
     Transcript(TranscriptCommand),
     Chapters(ChaptersCommand),
+    Voices(VoicesCommand),
+    Speakers(SpeakersArgs),
+}
+
+#[derive(Args)]
+struct SpeakersArgs {
+    op: String,
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long = "request-json")]
+    request_json: String,
+}
+
+#[derive(Args)]
+struct VoicesCommand {
+    #[command(subcommand)]
+    command: VoicesSubcommand,
+}
+
+#[derive(Subcommand)]
+enum VoicesSubcommand {
+    Match(voiceprint_match::MatchArgs),
+    Group(voiceprint_match::GroupArgs),
+    Catalogue(voices_catalogue::CatalogueArgs),
 }
 
 #[derive(Args)]
@@ -199,6 +228,8 @@ struct JobsCommand {
 enum JobsSubcommand {
     Active(JobsListArgs),
     All(JobsListArgs),
+    Failed(JobsFailedArgs),
+    FailedCount(JobsStatusArgs),
     Status(JobsStatusArgs),
 }
 
@@ -208,6 +239,18 @@ struct JobsListArgs {
     db: PathBuf,
     #[arg(long, default_value_t = 100)]
     limit: i64,
+    #[arg(long, hide = true)]
+    now: Option<String>,
+}
+
+#[derive(Args)]
+struct JobsFailedArgs {
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long, default_value_t = 50)]
+    limit: i64,
+    #[arg(long, default_value_t = 0)]
+    offset: i64,
 }
 
 #[derive(Args)]
@@ -718,7 +761,6 @@ struct StatsPostRow {
 
 struct StatsFeedRow {
     ad_detection_strategy: String,
-    chapter_filter_strings: Option<String>,
 }
 
 #[derive(Clone)]
@@ -805,6 +847,18 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Speakers(args) => {
+            let request: Value = serde_json::from_str(&args.request_json)
+                .with_context(|| "invalid --request-json")?;
+            let conn = open_readonly_sqlite(&args.db)?;
+            let result = speaker_history::run(&args.op, &conn, &request)?;
+            print_json(&json!({ "result": result }))
+        }
+        Commands::Voices(voices) => match voices.command {
+            VoicesSubcommand::Match(args) => print_json(&voiceprint_match::run(args)?),
+            VoicesSubcommand::Group(args) => print_json(&voiceprint_match::run_group(args)?),
+            VoicesSubcommand::Catalogue(args) => print_json(&voices_catalogue::run(args)?),
+        },
         Commands::Audio(audio) => match audio.command {
             AudioSubcommand::Probe(args) => print_json(&probe_audio_path(&args.input)?),
             AudioSubcommand::Cut(args) => print_json(&cut_audio(args)?),
@@ -825,6 +879,8 @@ fn run() -> Result<()> {
         Commands::Jobs(jobs) => match jobs.command {
             JobsSubcommand::Active(args) => print_json(&render_jobs(args, true)?),
             JobsSubcommand::All(args) => print_json(&render_jobs(args, false)?),
+            JobsSubcommand::Failed(args) => print_json(&render_failed_jobs(args)?),
+            JobsSubcommand::FailedCount(args) => print_json(&render_failed_jobs_count(args)?),
             JobsSubcommand::Status(args) => print_json(&render_jobs_status(args)?),
         },
         Commands::Posts(posts) => match posts.command {
@@ -3400,6 +3456,7 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
     let transcript_segments = query_stats_transcript_segments(&conn, post.id)?;
     let audio_segments = query_stats_audio_segments(&conn, post.id)?;
     let identifications = query_stats_identifications(&conn, post.id)?;
+    let speaker_identities = query_stats_speaker_identities(&conn, post.id)?;
 
     let ad_detection_strategy = feed
         .as_ref()
@@ -3427,7 +3484,7 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
             let mixed = has_ad_label
                 && is_mixed_segment(segment.start_time, segment.end_time, &refined_windows);
             segment_mixed_by_id.insert(segment.id, mixed);
-            json!({
+            let mut seg_val = json!({
                 "id": segment.id,
                 "sequence_num": segment.sequence_num,
                 "start_time": round_to(segment.start_time, 1),
@@ -3442,7 +3499,25 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
                     "confidence": ident.confidence.map(|value| round_to(value, 2)),
                     "model_call_id": ident.model_call_id,
                 })).collect::<Vec<_>>(),
-            })
+            });
+            if let Some(label) = segment
+                .speaker_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some((identity_name, match_status)) = speaker_identities.get(label) {
+                    if let Some(obj) = seg_val.as_object_mut() {
+                        if let Some(name) = identity_name {
+                            obj.insert("speaker_identity".to_string(), json!(name));
+                        }
+                        if let Some(status) = match_status {
+                            obj.insert("speaker_identity_status".to_string(), json!(status));
+                        }
+                    }
+                }
+            }
+            seg_val
         })
         .collect();
 
@@ -3531,7 +3606,12 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
     let chapters = build_stats_chapters(&post, feed.as_ref(), ad_detection_strategy)?;
     let related_logs = build_related_logs_for_stats(&args.log_path, &post, &recent_jobs);
 
+    let speaker_cut_anomalies =
+        speaker_history::run("anomalies", &conn, &json!({ "post_id": post.id }))
+            .context("compute speaker cut anomalies")?;
+
     let mut stats = json!({
+        "speaker_cut_anomalies": speaker_cut_anomalies,
         "post": {
             "guid": post.guid,
             "title": post.title,
@@ -3567,7 +3647,7 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
                 "end_time": round_to(*end, 3),
             })).collect::<Vec<_>>(),
             "edited_bleep_windows": build_edited_timeline_bleep_windows(&bleep_windows, &ad_blocks),
-            "speaker_breakdown": build_stats_speaker_breakdown(&transcript_segments),
+            "speaker_breakdown": build_stats_speaker_breakdown(&transcript_segments, &speaker_identities),
             "model_call_statuses": model_call_statuses,
             "model_types": model_types,
         },
@@ -3628,7 +3708,10 @@ fn render_stats(args: StatsRenderArgs) -> Result<Value> {
             "download_url": post.download_url,
             "download_count": post.download_count,
             "has_processed_audio": post.processed_audio_path.is_some(),
-            "has_unprocessed_audio": post.unprocessed_audio_path.is_some(),
+            "has_unprocessed_audio": post
+                .unprocessed_audio_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).is_file()),
             "processed_audio": build_file_debug(post.processed_audio_path.as_deref()),
             "unprocessed_audio": build_file_debug(post.unprocessed_audio_path.as_deref()),
             "processed_audio_path_candidates": [],
@@ -3731,7 +3814,7 @@ fn render_jobs(args: JobsListArgs, active_only: bool) -> Result<Value> {
     let post_ids: Vec<i64> = entries.iter().filter_map(|(id, _)| *id).collect();
     let tier_by_post = load_service_tier_summary(&conn, &post_ids)?;
 
-    let jobs: Vec<Value> = entries
+    let mut jobs: Vec<Value> = entries
         .into_iter()
         .map(|(post_id, mut entry)| {
             if let Some(pid) = post_id {
@@ -3744,6 +3827,8 @@ fn render_jobs(args: JobsListArgs, active_only: bool) -> Result<Value> {
             entry
         })
         .collect();
+
+    job_eta::enrich(&conn, &mut jobs, args.now.as_deref())?;
 
     Ok(json!({ "jobs": jobs }))
 }
@@ -3908,6 +3993,143 @@ fn load_llm_max_retry_attempts(conn: &Connection) -> Option<i64> {
     .flatten()
 }
 
+const FAILED_QUEUE_COUNT_SQL: &str = "
+    WITH ranked_jobs AS (
+        SELECT
+            pj.id,
+            pj.post_guid,
+            pj.status,
+            pj.dismissed_at,
+            ROW_NUMBER() OVER (
+                PARTITION BY pj.post_guid
+                ORDER BY pj.created_at DESC, pj.id DESC
+            ) AS rn
+        FROM processing_job pj
+    )
+    SELECT COUNT(*)
+    FROM ranked_jobs rj
+    WHERE rj.rn = 1
+      AND rj.status = 'failed'
+      AND rj.dismissed_at IS NULL
+      AND EXISTS (
+          SELECT 1
+          FROM post p
+          WHERE p.guid = rj.post_guid
+            AND p.whitelisted = 1
+      )
+";
+
+fn count_failed_jobs_queue(conn: &Connection) -> Result<i64> {
+    let count: i64 = conn.query_row(FAILED_QUEUE_COUNT_SQL, [], |row| row.get(0))?;
+    Ok(count)
+}
+
+fn render_failed_jobs_count(args: JobsStatusArgs) -> Result<Value> {
+    let conn = open_readonly_sqlite(&args.db)?;
+    let count = count_failed_jobs_queue(&conn)?;
+    Ok(json!({ "count": count }))
+}
+
+fn render_failed_jobs(args: JobsFailedArgs) -> Result<Value> {
+    let conn = open_readonly_sqlite(&args.db)?;
+    let limit = args.limit.clamp(1, 200);
+    let offset = args.offset.max(0);
+    let total = count_failed_jobs_queue(&conn)?;
+    let mut stmt = conn.prepare(
+        "WITH ranked_jobs AS (
+             SELECT
+                 pj.id,
+                 pj.post_guid,
+                 pj.status,
+                 pj.current_step,
+                 pj.step_name,
+                 pj.total_steps,
+                 pj.progress_percentage,
+                 pj.created_at,
+                 pj.started_at,
+                 pj.completed_at,
+                 pj.error_message,
+                 pj.dismissed_at,
+                 ROW_NUMBER() OVER (
+                     PARTITION BY pj.post_guid
+                     ORDER BY pj.created_at DESC, pj.id DESC
+                 ) AS rn,
+                 COUNT(*) OVER (PARTITION BY pj.post_guid) AS attempt_count
+             FROM processing_job pj
+         ),
+         queue_jobs AS (
+             SELECT
+                 rj.*,
+                 (
+                     SELECT p.id
+                     FROM post p
+                     WHERE p.guid = rj.post_guid
+                       AND p.whitelisted = 1
+                     ORDER BY p.id ASC
+                     LIMIT 1
+                 ) AS matched_post_id
+             FROM ranked_jobs rj
+             WHERE rj.rn = 1
+               AND rj.status = 'failed'
+               AND rj.dismissed_at IS NULL
+         )
+         SELECT
+             qj.id,
+             qj.post_guid,
+             p.id AS post_id,
+             p.title AS post_title,
+             p.feed_id,
+             f.title AS feed_title,
+             qj.status,
+             qj.current_step,
+             qj.step_name,
+             qj.total_steps,
+             qj.progress_percentage,
+             qj.created_at,
+             qj.started_at,
+             qj.completed_at,
+             strftime('%Y-%m-%d %H:%M:%S', COALESCE(qj.completed_at, qj.started_at, qj.created_at)) || '.' ||
+             substr(CASE WHEN instr(COALESCE(qj.completed_at, qj.started_at, qj.created_at), '.') > 0
+                 THEN substr(COALESCE(qj.completed_at, qj.started_at, qj.created_at), instr(COALESCE(qj.completed_at, qj.started_at, qj.created_at), '.') + 1)
+                 ELSE '' END || '000000', 1, 6) AS failed_at,
+             qj.error_message,
+             qj.attempt_count
+         FROM queue_jobs qj
+         INNER JOIN post p ON p.id = qj.matched_post_id
+         LEFT JOIN feed f ON f.id = p.feed_id
+         ORDER BY failed_at DESC, qj.id DESC
+         LIMIT ?1 OFFSET ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![limit, offset], |row| {
+        Ok(json!({
+            "job_id": row.get::<_, String>(0)?,
+            "post_guid": row.get::<_, String>(1)?,
+            "post_id": row.get::<_, i64>(2)?,
+            "post_title": row.get::<_, Option<String>>(3)?,
+            "feed_id": row.get::<_, Option<i64>>(4)?,
+            "feed_title": row.get::<_, Option<String>>(5)?,
+            "status": row.get::<_, String>(6)?,
+            "step": row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+            "step_name": row.get::<_, Option<String>>(8)?,
+            "total_steps": row.get::<_, Option<i64>>(9)?.unwrap_or(4),
+            "progress_percentage": row.get::<_, Option<f64>>(10)?.unwrap_or(0.0),
+            "created_at": row.get::<_, Option<String>>(11)?.map(|value| sqlite_datetime_to_iso(&value)),
+            "started_at": row.get::<_, Option<String>>(12)?.map(|value| sqlite_datetime_to_iso(&value)),
+            "completed_at": row.get::<_, Option<String>>(13)?.map(|value| sqlite_datetime_to_iso(&value)),
+            "failed_at": row.get::<_, Option<String>>(14)?.map(|value| sqlite_datetime_to_iso(&value)),
+            "error_message": row.get::<_, Option<String>>(15)?,
+            "attempt_count": row.get::<_, Option<i64>>(16)?.unwrap_or(1),
+        }))
+    })?;
+    let items: Vec<Value> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }))
+}
+
 const JOBS_MANAGER_SINGLETON_RUN_ID: &str = "jobs-manager-singleton";
 
 // Read-only equivalent of `build_run_status_snapshot` in
@@ -4063,15 +4285,13 @@ fn query_stats_post(conn: &Connection, guid: &str) -> Result<Option<StatsPostRow
 }
 
 fn query_stats_feed(conn: &Connection, feed_id: i64) -> Result<Option<StatsFeedRow>> {
-    let mut stmt = conn
-        .prepare("SELECT ad_detection_strategy, chapter_filter_strings FROM feed WHERE id = ?1")?;
+    let mut stmt = conn.prepare("SELECT ad_detection_strategy FROM feed WHERE id = ?1")?;
     let mut rows = stmt.query([feed_id])?;
     if let Some(row) = rows.next()? {
         Ok(Some(StatsFeedRow {
             ad_detection_strategy: row
                 .get::<_, Option<String>>(0)?
                 .unwrap_or_else(|| "llm".to_string()),
-            chapter_filter_strings: row.get(1)?,
         }))
     } else {
         Ok(None)
@@ -4384,7 +4604,88 @@ fn is_mixed_segment(seg_start: f64, seg_end: f64, refined_windows: &[(f64, f64)]
     })
 }
 
-fn build_stats_speaker_breakdown(segments: &[StatsTranscriptSegmentRow]) -> Vec<Value> {
+type SpeakerIdentityEntry = (Option<String>, Option<String>);
+type SpeakerIdentityRankKey = (u8, u8, i64, i64);
+type SpeakerIdentityMap = HashMap<String, SpeakerIdentityEntry>;
+
+fn voiceprint_status_rank(status: Option<&str>) -> u8 {
+    match status {
+        Some("verified") => 0,
+        Some("auto") => 1,
+        Some("review") => 2,
+        Some("unknown") => 3,
+        _ => 4,
+    }
+}
+
+fn query_stats_speaker_identities(conn: &Connection, post_id: i64) -> Result<SpeakerIdentityMap> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='speaker_voiceprint'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_table {
+        return Ok(HashMap::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT sv.id, sv.speaker_label, sv.match_status, sv.match_score, si.name
+         FROM speaker_voiceprint sv
+         LEFT JOIN speaker_identity si ON sv.identity_id = si.id
+         WHERE sv.post_id = ?1",
+    )?;
+    let rows = stmt.query_map([post_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<f64>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+
+    let mut best: HashMap<String, (SpeakerIdentityRankKey, SpeakerIdentityEntry)> = HashMap::new();
+    for row in rows {
+        let (vp_id, raw_label, raw_status, raw_score, raw_name) = row?;
+        let label = raw_label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let status = raw_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let identity_name = raw_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if identity_name.is_none() && status.is_none() {
+            continue;
+        }
+        let rank = voiceprint_status_rank(status.as_deref());
+        let score_missing = if raw_score.is_some() { 0 } else { 1 };
+        let neg_score_scaled = raw_score
+            .map(|s| -(s * 1_000_000.0).round() as i64)
+            .unwrap_or(0);
+        let sort_key = (rank, score_missing, neg_score_scaled, -vp_id);
+        let entry = best.get(label);
+        if entry.is_none_or(|(prev_key, _)| sort_key < *prev_key) {
+            best.insert(label.to_string(), (sort_key, (identity_name, status)));
+        }
+    }
+
+    Ok(best.into_iter().map(|(k, (_, v))| (k, v)).collect())
+}
+
+fn build_stats_speaker_breakdown(
+    segments: &[StatsTranscriptSegmentRow],
+    speaker_identities: &SpeakerIdentityMap,
+) -> Vec<Value> {
     let mut totals: HashMap<Option<String>, (f64, i64)> = HashMap::new();
     let mut total_time = 0.0;
     for segment in segments {
@@ -4412,12 +4713,25 @@ fn build_stats_speaker_breakdown(segments: &[StatsTranscriptSegmentRow]) -> Vec<
     entries
         .into_iter()
         .map(|(label, (time, count))| {
-            json!({
+            let mut item = json!({
                 "speaker_label": label,
                 "speaking_time_seconds": round_to(time, 1),
                 "speaking_percentage": round_to(if total_time > 0.0 { time / total_time * 100.0 } else { 0.0 }, 1),
                 "segment_count": count,
-            })
+            });
+            if let Some(ref raw_label) = label {
+                if let Some((identity_name, match_status)) = speaker_identities.get(raw_label) {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(name) = identity_name {
+                            obj.insert("speaker_identity".to_string(), json!(name));
+                        }
+                        if let Some(status) = match_status {
+                            obj.insert("speaker_identity_status".to_string(), json!(status));
+                        }
+                    }
+                }
+            }
+            item
         })
         .collect()
 }
@@ -5022,26 +5336,55 @@ fn build_stats_chapters(
         }
         return Ok(Value::Null);
     };
-    let data: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-    let kept = data
-        .get("chapters_kept")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let removed = data
-        .get("chapters_removed")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    // Mirrors post_routes._get_chapter_stats. Malformed data goes back to
+    // Python, whose handler falls through to reading chapters from the audio.
+    let Ok(data) = serde_json::from_str::<Value>(raw) else {
+        return Err(anyhow!(
+            "stats chapter_data is not JSON; falling back to Python"
+        ));
+    };
+    let labelled = |key: &str, label: &str| -> Result<Vec<Value>> {
+        let items = data
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        items
+            .into_iter()
+            .map(|item| match item {
+                Value::Object(mut chapter) => {
+                    chapter.insert("label".into(), json!(label));
+                    Ok(Value::Object(chapter))
+                }
+                _ => Err(anyhow!(
+                    "stats chapter entry is not an object; falling back to Python"
+                )),
+            })
+            .collect()
+    };
+    let mut kept = labelled("chapters_kept", "content")?;
+    let removed = labelled("chapters_removed", "ad")?;
+    // Chapter-insert posts store only the chapters written to the output file.
     if kept.is_empty() && removed.is_empty() {
-        return Ok(Value::Null);
+        kept = labelled("chapters_for_output", "content")?;
     }
+    let mut chapters: Vec<(f64, Value)> = Vec::with_capacity(kept.len() + removed.len());
+    for chapter in kept.iter().chain(removed.iter()) {
+        let Some(start) = chapter.get("start_time").and_then(Value::as_f64) else {
+            return Err(anyhow!(
+                "stats chapter has no start_time; falling back to Python"
+            ));
+        };
+        chapters.push((start, chapter.clone()));
+    }
+    // Stable, like Python's sorted().
+    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
     Ok(json!({
-        "chapters_kept": kept,
-        "chapters_removed": removed,
-        "chapters_kept_count": kept.len(),
-        "chapters_removed_count": removed.len(),
-        "filter_strings": feed.and_then(|feed| feed.chapter_filter_strings.clone()),
+        "total_chapters": kept.len() + removed.len(),
+        "chapters_kept": kept.len(),
+        "chapters_removed": removed.len(),
+        "filter_strings": data.get("filter_strings").cloned().unwrap_or_else(|| json!([])),
+        "chapters": chapters.into_iter().map(|(_, chapter)| chapter).collect::<Vec<_>>(),
     }))
 }
 
@@ -6156,7 +6499,10 @@ fn render_feed_posts(args: PostsFeedListArgs) -> Result<Value> {
                 "duration": post.duration,
                 "whitelisted": post.whitelisted,
                 "has_processed_audio": post.processed_audio_path.is_some(),
-                "has_unprocessed_audio": post.unprocessed_audio_path.is_some(),
+                "has_unprocessed_audio": post
+                    .unprocessed_audio_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_file()),
                 "download_url": post.download_url,
                 "image_url": post.image_url,
                 "download_count": post.download_count,
@@ -6756,6 +7102,7 @@ fn write_chapters(args: ChaptersWriteArgs) -> Result<OkResponse> {
         return Ok(OkResponse { ok: true });
     }
     chapters.sort_by_key(|chapter| chapter.start_time_ms);
+    let container = chapter_audio_container(&args.audio)?;
 
     // Clamp chapter end_times to the real audio duration. Some readers
     // (notably Pocket Casts) silently drop chapters whose end_time exceeds
@@ -6793,6 +7140,10 @@ fn write_chapters(args: ChaptersWriteArgs) -> Result<OkResponse> {
                 last.end_time_ms = duration_u32;
             }
         }
+    }
+
+    if container == "mp4" {
+        return write_mp4_chapters(&args.audio, &chapters);
     }
 
     let mut tag = Tag::read_from_path(&args.audio).unwrap_or_else(|_| Tag::new());
@@ -6877,6 +7228,9 @@ fn detect_chapter_ads(args: ChaptersDetectArgs) -> Result<ChaptersDetectResponse
 }
 
 fn read_chapters_from_audio(audio: &Path) -> Result<Vec<ChapterResponseItem>> {
+    if matches!(chapter_audio_container(audio), Ok("mp4")) {
+        return read_mp4_chapters(audio);
+    }
     let Ok(tag) = Tag::read_from_path(audio) else {
         return Ok(Vec::new());
     };
@@ -6903,6 +7257,141 @@ fn read_chapters_from_audio(audio: &Path) -> Result<Vec<ChapterResponseItem>> {
             }
         })
         .collect();
+    chapters.sort_by_key(|chapter| chapter.start_time_ms);
+    Ok(chapters)
+}
+
+fn chapter_audio_container(audio: &Path) -> Result<&'static str> {
+    let mut file =
+        fs::File::open(audio).with_context(|| format!("failed to open {}", audio.display()))?;
+    let mut bytes = [0u8; 16];
+    let count = file.read(&mut bytes)?;
+    if count >= 8 && &bytes[4..8] == b"ftyp" {
+        return Ok("mp4");
+    }
+    if (count >= 3 && &bytes[..3] == b"ID3")
+        || (count >= 2 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0)
+    {
+        return Ok("mp3");
+    }
+    Ok("unknown")
+}
+
+fn ffmetadata_escape(value: &str) -> String {
+    // ffmpeg's ffmetadata reader ends a value at \r even when it is escaped, and
+    // treats any newline after a backslash, escaped or not, as a continuation.
+    value
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+        .trim_end_matches('\\')
+        .replace('\\', "\\\\")
+        .replace('=', "\\=")
+        .replace(';', "\\;")
+        .replace('#', "\\#")
+}
+
+fn write_mp4_chapters(audio: &Path, chapters: &[ChapterPayload]) -> Result<OkResponse> {
+    let parent = audio.parent().unwrap_or_else(|| Path::new("."));
+    let mut metadata = tempfile::Builder::new()
+        .suffix(".ffmeta")
+        .tempfile_in(parent)?;
+    writeln!(metadata, ";FFMETADATA1")?;
+    for chapter in chapters {
+        writeln!(metadata, "[CHAPTER]")?;
+        writeln!(metadata, "TIMEBASE=1/1000")?;
+        writeln!(metadata, "START={}", chapter.start_time_ms)?;
+        writeln!(metadata, "END={}", chapter.end_time_ms)?;
+        writeln!(metadata, "title={}", ffmetadata_escape(&chapter.title))?;
+    }
+    metadata.flush()?;
+    let output = tempfile::Builder::new()
+        .suffix(".m4a")
+        .tempfile_in(parent)?;
+    let result = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(audio)
+        .arg("-i")
+        .arg(metadata.path())
+        .args([
+            "-map",
+            "0",
+            "-map",
+            "-0:d",
+            "-map_metadata",
+            "0",
+            "-map_chapters",
+            "1",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(output.path())
+        .output()
+        .context("failed to run ffmpeg")?;
+    if !result.status.success() {
+        return Err(anyhow!(
+            "ffmpeg failed to embed chapters: {}",
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    let original_permissions = fs::metadata(audio)
+        .with_context(|| format!("failed to stat {}", audio.display()))?
+        .permissions();
+    fs::set_permissions(output.path(), original_permissions)
+        .context("failed to preserve file permissions after MP4 remux")?;
+    output
+        .persist(audio)
+        .map_err(|err| err.error)
+        .context("failed to replace MP4 after chapter write")?;
+    Ok(OkResponse { ok: true })
+}
+
+fn read_mp4_chapters(audio: &Path) -> Result<Vec<ChapterResponseItem>> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-print_format", "json", "-show_chapters"])
+        .arg(audio)
+        .output()
+        .context("failed to run ffprobe")?;
+    if !output.status.success() {
+        return Err(anyhow!("ffprobe failed to read chapters"));
+    }
+    let payload: Value = serde_json::from_slice(&output.stdout)?;
+    let mut chapters = Vec::new();
+    if let Some(entries) = payload.get("chapters").and_then(Value::as_array) {
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(start) = entry
+                .get("start_time")
+                .and_then(Value::as_str)
+                .and_then(|x| x.parse::<f64>().ok())
+            else {
+                continue;
+            };
+            let Some(end) = entry
+                .get("end_time")
+                .and_then(Value::as_str)
+                .and_then(|x| x.parse::<f64>().ok())
+            else {
+                continue;
+            };
+            let element_id = format!("chp{index}");
+            let title = entry
+                .get("tags")
+                .and_then(|tags| tags.get("title"))
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&element_id)
+                .to_string();
+            chapters.push(ChapterResponseItem {
+                element_id,
+                title,
+                start_time_ms: (start * 1000.0).round() as u32,
+                end_time_ms: (end * 1000.0).round() as u32,
+            });
+        }
+    }
     chapters.sort_by_key(|chapter| chapter.start_time_ms);
     Ok(chapters)
 }
@@ -8306,6 +8795,43 @@ mod tests {
     }
 
     #[test]
+    fn posts_feed_list_checks_unprocessed_audio_file_existence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("podly.sqlite");
+        seed_posts_listing_db(&db_path);
+        let existing_orig = dir.path().join("orig.mp3");
+        std::fs::write(&existing_orig, b"audio").unwrap();
+        let missing_orig = dir.path().join("missing.mp3");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE post SET unprocessed_audio_path=?1 WHERE guid='g-3'",
+            [existing_orig.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE post SET unprocessed_audio_path=?1 WHERE guid='g-2'",
+            [missing_orig.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let payload = render_feed_posts(PostsFeedListArgs {
+            db: db_path,
+            feed_id: 1,
+            page: 1,
+            page_size: 25,
+            whitelisted_only: false,
+        })
+        .unwrap();
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items[0]["guid"], "g-3");
+        assert_eq!(items[0]["has_unprocessed_audio"], true);
+        assert_eq!(items[1]["guid"], "g-2");
+        assert_eq!(items[1]["has_unprocessed_audio"], false);
+    }
+
+    #[test]
     fn posts_feed_list_respects_pagination_and_whitelist_filter() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("podly.sqlite");
@@ -8499,6 +9025,246 @@ mod tests {
         assert_eq!(response.chapters[1].title, "Sponsor");
     }
 
+    fn mp4_top_level_box_offsets(bytes: &[u8]) -> HashMap<[u8; 4], usize> {
+        let mut offsets = HashMap::new();
+        let mut cursor = 0usize;
+        while cursor + 8 <= bytes.len() {
+            let size32 = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = bytes[cursor + 4..cursor + 8].try_into().unwrap();
+            offsets.entry(kind).or_insert(cursor);
+            let box_size = if size32 == 1 {
+                if cursor + 16 > bytes.len() {
+                    break;
+                }
+                u64::from_be_bytes(bytes[cursor + 8..cursor + 16].try_into().unwrap()) as usize
+            } else if size32 == 0 {
+                bytes.len() - cursor
+            } else {
+                size32
+            };
+            if box_size < 8 || cursor + box_size > bytes.len() {
+                break;
+            }
+            cursor += box_size;
+        }
+        offsets
+    }
+
+    #[test]
+    fn chapters_round_trip_mp4_with_mp3_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("episode.mp3");
+        let chapters_json = dir.path().join("chapters.json");
+        let removed_json = dir.path().join("removed.json");
+        fs::write(
+            &audio,
+            include_bytes!("../../src/tests/data/count_0_99_aac.mp3"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&audio, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let duration_ms = probe_audio_path(&audio).unwrap().duration_ms;
+        fs::write(
+            &chapters_json,
+            r#"[
+                {"title":"Intro","start_time_ms":1000,"end_time_ms":5000},
+                {"title":"Main","start_time_ms":5000,"end_time_ms":10000}
+            ]"#,
+        )
+        .unwrap();
+        fs::write(&removed_json, "[]").unwrap();
+        write_chapters(ChaptersWriteArgs {
+            audio: audio.clone(),
+            chapters_json,
+            removed_windows_json: removed_json,
+        })
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&audio).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+        }
+        let boxes = mp4_top_level_box_offsets(&fs::read(&audio).unwrap());
+        let moov = boxes.get(b"moov").expect("missing moov box");
+        let mdat = boxes.get(b"mdat").expect("missing mdat box");
+        assert!(moov < mdat, "expected moov ({moov}) before mdat ({mdat})");
+
+        let result = read_chapters(ChaptersReadArgs { audio }).unwrap();
+        assert_eq!(result.chapters.len(), 2);
+        assert_eq!(result.chapters[0].title, "Intro");
+        assert_eq!(result.chapters[0].start_time_ms, 0);
+        assert_eq!(result.chapters[1].title, "Main");
+        assert!(u64::from(result.chapters[1].end_time_ms).abs_diff(duration_ms) <= 50);
+    }
+
+    #[test]
+    fn chapters_rewrite_mp4_drops_stale_data_stream_and_preserves_cover_art() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp3");
+        let cover = dir.path().join("cover.jpg");
+        let initial_meta = dir.path().join("initial.ffmeta");
+        let audio = dir.path().join("episode.mp3");
+        fs::write(
+            &source,
+            include_bytes!("../../src/tests/data/count_0_99_aac.mp3"),
+        )
+        .unwrap();
+        assert!(Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=1",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&cover)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            &initial_meta,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=5000\ntitle=Old 1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=5000\nEND=10000\ntitle=Old 2\n",
+        )
+        .unwrap();
+        assert!(Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(&source)
+            .arg("-i")
+            .arg(&cover)
+            .arg("-i")
+            .arg(&initial_meta)
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-map_chapters",
+                "2",
+                "-c:a",
+                "copy",
+                "-c:v",
+                "mjpeg",
+                "-disposition:v:0",
+                "attached_pic",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ])
+            .arg(&audio)
+            .status()
+            .unwrap()
+            .success());
+
+        let chapters_json = dir.path().join("chapters.json");
+        let removed_json = dir.path().join("removed.json");
+        fs::write(&removed_json, "[]").unwrap();
+        for payload in [
+            r#"[{"title":"New 1","start_time_ms":0,"end_time_ms":4000},{"title":"New 2","start_time_ms":4000,"end_time_ms":10000}]"#,
+            r#"[{"title":"Final","start_time_ms":0,"end_time_ms":10000}]"#,
+        ] {
+            fs::write(&chapters_json, payload).unwrap();
+            write_chapters(ChaptersWriteArgs {
+                audio: audio.clone(),
+                chapters_json: chapters_json.clone(),
+                removed_windows_json: removed_json.clone(),
+            })
+            .unwrap();
+        }
+
+        let probe_output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_streams",
+                "-show_chapters",
+            ])
+            .arg(&audio)
+            .output()
+            .unwrap();
+        assert!(probe_output.status.success());
+        let probed: Value = serde_json::from_slice(&probe_output.stdout).unwrap();
+        let streams = probed["streams"].as_array().unwrap();
+        let audio_count = streams
+            .iter()
+            .filter(|s| s["codec_type"].as_str() == Some("audio"))
+            .count();
+        let data_streams: Vec<&Value> = streams
+            .iter()
+            .filter(|s| s["codec_type"].as_str() == Some("data"))
+            .collect();
+        let cover_art_count = streams
+            .iter()
+            .filter(|s| {
+                s["codec_type"].as_str() == Some("video")
+                    && s["disposition"]["attached_pic"].as_i64() == Some(1)
+            })
+            .count();
+        assert_eq!(audio_count, 1);
+        assert_eq!(data_streams.len(), 1);
+        assert_ne!(data_streams[0]["codec_tag_string"].as_str(), Some("gpmd"));
+        assert_eq!(cover_art_count, 1);
+
+        let result = read_chapters(ChaptersReadArgs { audio }).unwrap();
+        assert_eq!(result.chapters.len(), 1);
+        assert_eq!(result.chapters[0].title, "Final");
+    }
+
+    #[test]
+    fn chapters_write_unknown_falls_back_to_id3_for_padded_mp3() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("padded.mp3");
+        let chapters_json = dir.path().join("chapters.json");
+        let removed_json = dir.path().join("removed.json");
+        let original = include_bytes!("../../src/tests/data/count_0_99.mp3");
+        let body = if original.len() >= 10 && &original[..3] == b"ID3" {
+            let size = ((original[6] as usize & 0x7f) << 21)
+                | ((original[7] as usize & 0x7f) << 14)
+                | ((original[8] as usize & 0x7f) << 7)
+                | (original[9] as usize & 0x7f);
+            &original[10 + size..]
+        } else {
+            original.as_slice()
+        };
+        let mut padded = vec![0u8; 512];
+        padded.extend_from_slice(body);
+        fs::write(&audio, &padded).unwrap();
+        assert_eq!(chapter_audio_container(&audio).unwrap(), "unknown");
+        fs::write(
+            &chapters_json,
+            r#"[{"title":"Intro","start_time_ms":0,"end_time_ms":1000}]"#,
+        )
+        .unwrap();
+        fs::write(&removed_json, "[]").unwrap();
+        write_chapters(ChaptersWriteArgs {
+            audio: audio.clone(),
+            chapters_json,
+            removed_windows_json: removed_json,
+        })
+        .unwrap();
+        let result = read_chapters(ChaptersReadArgs { audio }).unwrap();
+        assert_eq!(result.chapters.len(), 1);
+        assert_eq!(result.chapters[0].title, "Intro");
+    }
+
+    #[test]
+    fn chapters_read_missing_file_returns_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.mp3");
+        let result = read_chapters(ChaptersReadArgs { audio: missing }).unwrap();
+        assert!(result.chapters.is_empty());
+    }
+
     #[test]
     fn chapters_detect_filters_titles_case_insensitively() {
         let chapters = vec![
@@ -8662,6 +9428,121 @@ mod tests {
             stats["related_logs"]["entries"].as_array().unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn stats_render_includes_speaker_cut_anomalies() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("podly.sqlite");
+        let log_path = dir.path().join("app.log");
+        fs::write(&log_path, "").unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE feed (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, ad_detection_strategy TEXT NOT NULL,
+                chapter_filter_strings TEXT
+            );
+            CREATE TABLE post (
+                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL, guid TEXT NOT NULL,
+                title TEXT NOT NULL, download_url TEXT NOT NULL, unprocessed_audio_path TEXT,
+                processed_audio_path TEXT, release_date TEXT, duration REAL, whitelisted INTEGER NOT NULL,
+                download_count INTEGER, chapter_data TEXT, bleep_windows TEXT, refined_ad_boundaries TEXT,
+                removed_ad_windows TEXT, original_duration_seconds REAL, cut_stats_source TEXT
+            );
+            CREATE TABLE model_call (
+                id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, first_segment_sequence_num INTEGER NOT NULL,
+                last_segment_sequence_num INTEGER NOT NULL, model_name TEXT NOT NULL, prompt TEXT NOT NULL,
+                response TEXT, timestamp TEXT, status TEXT NOT NULL, error_message TEXT, retry_attempts INTEGER,
+                next_retry_at TEXT, service_tier TEXT, prompt_tokens INTEGER, cached_prompt_tokens INTEGER,
+                completion_tokens INTEGER, total_tokens INTEGER
+            );
+            CREATE TABLE transcript_segment (
+                id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, sequence_num INTEGER NOT NULL,
+                start_time REAL NOT NULL, end_time REAL NOT NULL, text TEXT NOT NULL, speaker_label TEXT
+            );
+            CREATE TABLE audio_segment (
+                id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, model_call_id INTEGER,
+                label TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL NOT NULL
+            );
+            CREATE TABLE identification (
+                id INTEGER PRIMARY KEY, transcript_segment_id INTEGER NOT NULL, model_call_id INTEGER NOT NULL,
+                confidence REAL, label TEXT NOT NULL
+            );
+            CREATE TABLE processing_job (
+                id TEXT PRIMARY KEY, post_guid TEXT NOT NULL, created_at TEXT
+            );
+            CREATE TABLE speaker_identity (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+            CREATE TABLE speaker_voiceprint (
+                id INTEGER PRIMARY KEY, post_id INTEGER NOT NULL, speaker_label TEXT NOT NULL,
+                match_status TEXT, match_score REAL, identity_id INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO feed VALUES (1, 'Feed', 'llm', NULL)", [])
+            .unwrap();
+        conn.execute("INSERT INTO speaker_identity VALUES (1, 'Brad')", [])
+            .unwrap();
+        // Posts 1-6 are history (40s of 1000s cut); post 7 loses 340s of 1000s.
+        for id in 1..=7 {
+            let cut_end = if id == 7 { 340.0 } else { 40.0 };
+            conn.execute(
+                "INSERT INTO post VALUES (?1, 1, ?2, 'Episode', 'https://example.com/a.mp3',
+                    NULL, NULL, ?3, 1000.0, 1, 0, NULL, NULL, NULL, ?4, 2000.0, NULL)",
+                rusqlite::params![
+                    id,
+                    format!("guid-{id}"),
+                    format!("2026-05-{id:02} 12:00:00.000000"),
+                    format!("[[0.0, {cut_end}]]"),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transcript_segment VALUES (?1, ?1, 0, 0.0, 1000.0, 'x', 'A')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO speaker_voiceprint VALUES (?1, ?1, 'A', 'verified', NULL, 1)",
+                [id],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let try_render = |guid: &str| {
+            render_stats(StatsRenderArgs {
+                db: db_path.clone(),
+                post_guid: guid.to_string(),
+                min_confidence: 0.8,
+                min_ad_segment_separation_seconds: 60.0,
+                min_ad_segment_length_seconds: 0.0,
+                enable_boundary_refinement: true,
+                stats_debug: false,
+                log_path: log_path.clone(),
+                in_root: dir.path().join("in"),
+                srv_root: dir.path().join("srv"),
+            })
+        };
+        let render = |guid: &str| try_render(guid).unwrap();
+
+        let anomalies = &render("guid-7")["stats"]["speaker_cut_anomalies"];
+        assert_eq!(anomalies.as_array().unwrap().len(), 1);
+        assert_eq!(anomalies[0]["name"], "Brad");
+        assert_eq!(anomalies[0]["removed_seconds"], 340.0);
+        assert_eq!(anomalies[0]["cut_share"], 0.34);
+        assert_eq!(anomalies[0]["typical_share"], 0.04);
+        assert_eq!(anomalies[0]["history_episodes"], 6);
+        assert_eq!(
+            render("guid-3")["stats"]["speaker_cut_anomalies"],
+            serde_json::json!([])
+        );
+
+        // An anomaly failure fails the render, so the caller falls back to Python.
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("UPDATE post SET release_date = x'00' WHERE id = 1")
+            .unwrap();
+        assert!(try_render("guid-7").is_err());
     }
 
     #[test]
@@ -8895,9 +9776,10 @@ mod tests {
         let db_path = dir.path().join("podly.sqlite");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "CREATE TABLE feed (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+            "CREATE TABLE feed (id INTEGER PRIMARY KEY, title TEXT NOT NULL, ad_detection_strategy TEXT);
             CREATE TABLE post (
-                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL
+                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL,
+                whitelisted INTEGER DEFAULT 0, original_duration_seconds REAL, duration REAL
             );
             CREATE TABLE processing_job (
                 id TEXT PRIMARY KEY, post_guid TEXT NOT NULL, status TEXT NOT NULL,
@@ -8916,8 +9798,8 @@ mod tests {
                 error_message TEXT, retry_attempts INTEGER NOT NULL DEFAULT 0,
                 next_retry_at TEXT, service_tier TEXT
             );
-            INSERT INTO feed VALUES (1, 'Feed');
-            INSERT INTO post VALUES (1, 1, 'guid-1', 'Episode 1');
+            INSERT INTO feed VALUES (1, 'Feed', 'llm');
+            INSERT INTO post (id, feed_id, guid, title) VALUES (1, 1, 'guid-1', 'Episode 1');
             INSERT INTO processing_job VALUES
                 ('job-complete', 'guid-1', 'completed', 4, 'Done', 4, 100.0, NULL,
                     '2026-05-08 12:02:00', NULL, '2026-05-08 12:02:00',
@@ -8944,6 +9826,7 @@ mod tests {
             JobsListArgs {
                 db: db_path.clone(),
                 limit: 10,
+                now: None,
             },
             true,
         )
@@ -8972,6 +9855,7 @@ mod tests {
             JobsListArgs {
                 db: db_path,
                 limit: 10,
+                now: None,
             },
             false,
         )
@@ -9021,6 +9905,13 @@ mod tests {
                 counters_reset_at TEXT,
                 context_json TEXT
             );
+            CREATE TABLE post (
+                id INTEGER PRIMARY KEY,
+                feed_id INTEGER NOT NULL,
+                guid TEXT NOT NULL,
+                title TEXT NOT NULL,
+                whitelisted INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE processing_job (
                 id TEXT PRIMARY KEY,
                 jobs_manager_run_id TEXT,
@@ -9034,22 +9925,24 @@ mod tests {
                 completed_at TEXT,
                 error_message TEXT,
                 created_at TEXT,
-                stage_history TEXT
+                stage_history TEXT,
+                dismissed_at TEXT
             );
+            INSERT INTO post VALUES (1, 1, 'g5', 'Failed Ep', 1), (2, 1, 'g6', 'Cancelled Ep', 1);
             INSERT INTO jobs_manager_run VALUES (
                 'jobs-manager-singleton', 'running', 'manual',
                 '2026-05-08 12:00:00', NULL, '2026-05-08 12:00:30',
                 '2026-05-08 12:00:00', '{\"last_trigger\":\"manual\"}'
             );
             INSERT INTO processing_job VALUES
-                ('j1', 'jobs-manager-singleton', 'g1', 'running', 2, 'Work', 4, 50.0, '2026-05-08 12:00:00', NULL, NULL, '2026-05-08 12:00:00', NULL),
-                ('j2', 'jobs-manager-singleton', 'g2', 'pending', 0, 'Queued', 4, 0.0, NULL, NULL, NULL, '2026-05-08 12:00:10', NULL),
-                ('j3', 'jobs-manager-singleton', 'g3', 'completed', 4, 'Done', 4, 100.0, '2026-05-08 12:00:00', '2026-05-08 12:00:20', NULL, '2026-05-08 12:00:00', NULL),
-                ('j4', 'jobs-manager-singleton', 'g4', 'skipped', 4, 'Skipped', 4, 100.0, NULL, '2026-05-08 12:00:25', NULL, '2026-05-08 12:00:00', NULL),
-                ('j5', 'jobs-manager-singleton', 'g5', 'failed', 2, 'Failed', 4, 50.0, '2026-05-08 12:00:00', '2026-05-08 12:00:15', 'boom', '2026-05-08 12:00:00', NULL),
-                ('j6', 'jobs-manager-singleton', 'g6', 'cancelled', 0, 'Cancelled', 4, 0.0, NULL, '2026-05-08 12:00:18', 'stopped', '2026-05-08 12:00:00', NULL),
-                ('j7', 'other-run', 'g7', 'running', 1, 'Work', 4, 25.0, NULL, NULL, NULL, '2026-05-08 12:00:00', NULL),
-                ('j8', 'jobs-manager-singleton', 'g8', 'pending', 0, 'Queued', 4, 0.0, NULL, NULL, NULL, '2026-05-08 11:59:00', NULL);",
+                ('j1', 'jobs-manager-singleton', 'g1', 'running', 2, 'Work', 4, 50.0, '2026-05-08 12:00:00', NULL, NULL, '2026-05-08 12:00:00', NULL, NULL),
+                ('j2', 'jobs-manager-singleton', 'g2', 'pending', 0, 'Queued', 4, 0.0, NULL, NULL, NULL, '2026-05-08 12:00:10', NULL, NULL),
+                ('j3', 'jobs-manager-singleton', 'g3', 'completed', 4, 'Done', 4, 100.0, '2026-05-08 12:00:00', '2026-05-08 12:00:20', NULL, '2026-05-08 12:00:00', NULL, NULL),
+                ('j4', 'jobs-manager-singleton', 'g4', 'skipped', 4, 'Skipped', 4, 100.0, NULL, '2026-05-08 12:00:25', NULL, '2026-05-08 12:00:00', NULL, NULL),
+                ('j5', 'jobs-manager-singleton', 'g5', 'failed', 2, 'Failed', 4, 50.0, '2026-05-08 12:00:00', '2026-05-08 12:00:15', 'boom', '2026-05-08 12:00:00', NULL, NULL),
+                ('j6', 'jobs-manager-singleton', 'g6', 'cancelled', 0, 'Cancelled', 4, 0.0, NULL, '2026-05-08 12:00:18', 'stopped', '2026-05-08 12:00:00', NULL, NULL),
+                ('j7', 'other-run', 'g7', 'running', 1, 'Work', 4, 25.0, NULL, NULL, NULL, '2026-05-08 12:00:00', NULL, NULL),
+                ('j8', 'jobs-manager-singleton', 'g8', 'pending', 0, 'Queued', 4, 0.0, NULL, NULL, NULL, '2026-05-08 11:59:00', NULL, NULL);",
         )
         .unwrap();
         drop(conn);
@@ -9058,6 +9951,7 @@ mod tests {
             db: db_path.clone(),
         })
         .unwrap();
+        assert!(response.get("failed_queue_count").is_none());
         let run = response["run"].as_object().unwrap();
         assert_eq!(run["id"], "jobs-manager-singleton");
         // running > 0 → status "running"; idle override only kicks in when
@@ -9093,12 +9987,18 @@ mod tests {
                 started_at TEXT, completed_at TEXT, updated_at TEXT,
                 counters_reset_at TEXT, context_json TEXT
             );
+            CREATE TABLE post (
+                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL,
+                guid TEXT NOT NULL, title TEXT NOT NULL,
+                whitelisted INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE processing_job (
                 id TEXT PRIMARY KEY, jobs_manager_run_id TEXT,
                 post_guid TEXT NOT NULL, status TEXT NOT NULL,
                 current_step INTEGER, step_name TEXT, total_steps INTEGER,
                 progress_percentage REAL, started_at TEXT, completed_at TEXT,
-                error_message TEXT, created_at TEXT, stage_history TEXT
+                error_message TEXT, created_at TEXT, stage_history TEXT,
+                dismissed_at TEXT
             );",
         )
         .unwrap();
@@ -9106,6 +10006,7 @@ mod tests {
 
         let response = render_jobs_status(JobsStatusArgs { db: db_path }).unwrap();
         assert_eq!(response["run"], Value::Null);
+        assert!(response.get("failed_queue_count").is_none());
     }
 
     #[test]
@@ -9119,12 +10020,18 @@ mod tests {
                 started_at TEXT, completed_at TEXT, updated_at TEXT,
                 counters_reset_at TEXT, context_json TEXT
             );
+            CREATE TABLE post (
+                id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL,
+                guid TEXT NOT NULL, title TEXT NOT NULL,
+                whitelisted INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE processing_job (
                 id TEXT PRIMARY KEY, jobs_manager_run_id TEXT,
                 post_guid TEXT NOT NULL, status TEXT NOT NULL,
                 current_step INTEGER, step_name TEXT, total_steps INTEGER,
                 progress_percentage REAL, started_at TEXT, completed_at TEXT,
-                error_message TEXT, created_at TEXT, stage_history TEXT
+                error_message TEXT, created_at TEXT, stage_history TEXT,
+                dismissed_at TEXT
             );
             INSERT INTO jobs_manager_run VALUES (
                 'jobs-manager-singleton', 'running', 'manual',
@@ -9134,12 +10041,13 @@ mod tests {
             INSERT INTO processing_job VALUES
                 ('j1', 'jobs-manager-singleton', 'g1', 'completed', 4, 'Done', 4, 100.0,
                     '2026-05-08 12:00:00', '2026-05-08 12:00:20', NULL,
-                    '2026-05-08 12:00:00', NULL);",
+                    '2026-05-08 12:00:00', NULL, NULL);",
         )
         .unwrap();
         drop(conn);
 
         let response = render_jobs_status(JobsStatusArgs { db: db_path }).unwrap();
+        assert!(response.get("failed_queue_count").is_none());
         let run = response["run"].as_object().unwrap();
         // No queued/running jobs left → idle override regardless of what
         // status the run row carries.
@@ -9149,6 +10057,82 @@ mod tests {
         assert_eq!(run["running_jobs"], 0);
         // 1/1 * 100 = 100.0
         assert!((run["progress_percentage"].as_f64().unwrap() - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn jobs_failed_applies_dead_letter_queue_rules_and_paging() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("podly.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE feed (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+             CREATE TABLE post (
+                 id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL,
+                 guid TEXT NOT NULL, title TEXT NOT NULL,
+                 whitelisted INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE processing_job (
+                 id TEXT PRIMARY KEY, jobs_manager_run_id TEXT,
+                 post_guid TEXT NOT NULL, status TEXT NOT NULL,
+                 current_step INTEGER, step_name TEXT, total_steps INTEGER,
+                 progress_percentage REAL, started_at TEXT, completed_at TEXT,
+                 error_message TEXT, created_at TEXT, dismissed_at TEXT
+             );
+             INSERT INTO feed VALUES (10, 'Show A');
+             INSERT INTO post VALUES
+                 (1, 10, 'g-failed-latest', 'Ep 1', 1),
+                 (2, 10, 'g-reappeared', 'Ep 2', 1),
+                 (3, 10, 'g-dismissed', 'Ep 3', 1),
+                 (4, 10, 'g-superseded', 'Ep 4', 1),
+                 (5, 10, 'g-skipped', 'Ep 5', 1),
+                 (6, 10, 'g-cancelled', 'Ep 6', 1),
+                 (7, 10, 'g-unwhitelisted', 'Ep 7', 0);
+             INSERT INTO processing_job VALUES
+                 ('j-old-1', NULL, 'g-failed-latest', 'failed', 1, 'Download', 4, 25.0, '2026-05-08 10:00:00', '2026-05-08 10:01:00', 'old err', '2026-05-08 10:00:00', NULL),
+                 ('j-new-1', NULL, 'g-failed-latest', 'failed', 2, 'Transcribing', 4, 50.0, '2026-05-08 11:00:00', '2026-05-08 11:02:00', 'timeout', '2026-05-08 11:00:00', NULL),
+                 ('j-old-2', NULL, 'g-reappeared', 'failed', 2, 'Transcribing', 4, 50.0, '2026-05-08 10:00:00', '2026-05-08 10:05:00', 'first', '2026-05-08 10:00:00', '2026-05-08 10:10:00'),
+                 ('j-new-2', NULL, 'g-reappeared', 'failed', 3, 'Classifying', 4, 75.0, '2026-05-08 12:00:00', '2026-05-08 12:05:00', 'second', '2026-05-08 12:00:00', NULL),
+                 ('j-dis', NULL, 'g-dismissed', 'failed', 2, 'Transcribing', 4, 50.0, '2026-05-08 11:00:00', '2026-05-08 11:05:00', 'ignored', '2026-05-08 11:00:00', '2026-05-08 11:06:00'),
+                 ('j-sup-1', NULL, 'g-superseded', 'failed', 2, 'Transcribing', 4, 50.0, '2026-05-08 10:00:00', '2026-05-08 10:05:00', 'err', '2026-05-08 10:00:00', NULL),
+                 ('j-sup-2', NULL, 'g-superseded', 'completed', 4, 'Done', 4, 100.0, '2026-05-08 11:00:00', '2026-05-08 11:05:00', NULL, '2026-05-08 11:00:00', NULL),
+                 ('j-skip', NULL, 'g-skipped', 'skipped', 4, 'Skipped', 4, 100.0, NULL, '2026-05-08 11:05:00', NULL, '2026-05-08 11:00:00', NULL),
+                 ('j-cancel', NULL, 'g-cancelled', 'cancelled', 0, 'Cancelled', 4, 0.0, NULL, '2026-05-08 11:05:00', 'cancelled', '2026-05-08 11:00:00', NULL),
+                 ('j-unwl', NULL, 'g-unwhitelisted', 'failed', 1, 'Download', 4, 25.0, '2026-05-08 12:30:00', '2026-05-08 12:31:00', 'nope', '2026-05-08 12:30:00', NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let page1 = render_failed_jobs(JobsFailedArgs {
+            db: db_path.clone(),
+            limit: 1,
+            offset: 0,
+        })
+        .unwrap();
+        assert_eq!(page1["total"], 2);
+        assert_eq!(page1["limit"], 1);
+        assert_eq!(page1["offset"], 0);
+        let items1 = page1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 1);
+        assert_eq!(items1[0]["job_id"], "j-new-2");
+        assert_eq!(items1[0]["feed_id"], 10);
+        assert_eq!(items1[0]["feed_title"], "Show A");
+        assert_eq!(items1[0]["attempt_count"], 2);
+        assert_eq!(items1[0]["failed_at"], "2026-05-08T12:05:00");
+
+        let page2 = render_failed_jobs(JobsFailedArgs {
+            db: db_path.clone(),
+            limit: 1,
+            offset: 1,
+        })
+        .unwrap();
+        assert_eq!(page2["total"], 2);
+        let items2 = page2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 1);
+        assert_eq!(items2[0]["job_id"], "j-new-1");
+        assert_eq!(items2[0]["attempt_count"], 2);
+
+        let count_resp = render_failed_jobs_count(JobsStatusArgs { db: db_path }).unwrap();
+        assert_eq!(count_resp, json!({ "count": 2 }));
     }
 
     fn seg(seq: i64, start: f64, end: f64) -> StatsTranscriptSegmentRow {
@@ -10725,5 +11709,15 @@ mod tests {
         ];
         let candidates = find_repeat_ad_candidates(&segments, 1, 1, &[], 0.85);
         assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn ffmetadata_escape_flattens_line_breaks_and_strips_trailing_backslashes() {
+        assert_eq!(
+            ffmetadata_escape("One\r\nTwo\rThree\nFour"),
+            "One Two Three Four"
+        );
+        assert_eq!(ffmetadata_escape("Ends in\\\\"), "Ends in");
+        assert_eq!(ffmetadata_escape("a=b;c#d\\e"), "a\\=b\\;c\\#d\\\\e");
     }
 }

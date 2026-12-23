@@ -304,6 +304,29 @@ Small moments of warmth that make the control room feel alive without making it 
 ### Live Timer Digits
 Each digit that changes re-enters with `digit-tick`, a 350ms blur-and-rise with slight overshoot. It is the motion reference for Touches of Life.
 
+## Copy
+
+UI text is short, plain and literal, like the rest of the app ("No jobs to display.", "Error loading feeds.", "Joined feed", "Removed from your feeds").
+
+- **Labels and fragments, not sentences.** "Not playable", "Same person", "Skip these episodes". A full sentence only when a fragment would be unclear.
+- **No narrator.** Don't make Podly or the data the subject ("Podly has identified…", "Podly cut 34%…"). State the fact: "34% of speech cut".
+- **No coaching.** Leave out instructions people don't need ("Play each voice before you decide", "Add a word to narrow it down").
+- **No placeholder that repeats the label.** Use none, or a concrete example after "e.g.".
+- **Counts as data.** "7 matches in 5 episodes", "Voice data for 219 of 248 processed episodes."
+- **Empty states and errors:** "No matches.", "No speakers identified yet.", "Model call failed." Name the problem in a few words; no "Please", no apology.
+- **Toasts:** past-tense verb plus object: "Removed Manny from SPEAKER_03".
+- **Reasons go where there's room.** A short state in the control ("Not playable"), with the reason in the metadata line ("· ad cuts unverified").
+
+Before and after, from the People and Voices pages:
+
+| Before | After |
+|---|---|
+| Search what they said / "A word or phrase, across every episode" | Search transcripts |
+| Podly has voice data for 219 of 248 processed episodes. These numbers leave out the other 29. | Voice data for 219 of 248 processed episodes. |
+| Podly cut 34% of Brad's speech from this episode. In 12 earlier episodes it cut about 4%. | Brad Shoemaker: 34% of speech cut (usually 4% over 12 episodes). |
+| These episodes would have more than one Manny. Play each voice before you decide. | Manny would have more than one voice in these episodes. |
+| Took Manny off SPEAKER_03 in …. It's waiting under Needs a name. | Removed Manny from SPEAKER_03 |
+
 ## Do's and Don'ts
 
 ### Do:

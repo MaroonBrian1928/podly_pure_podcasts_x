@@ -653,3 +653,360 @@ def test_split_uses_the_probed_track_when_the_source_has_several(
         for path, _offset in chunks:
             assert path.suffix == ".flac"
             assert audio._probe_audio_codec(path) == "flac"
+
+
+@pytest.mark.parametrize(
+    "chapter_data",
+    [
+        # Chapter-insert posts store only the chapters written to the file.
+        {
+            "chapter_source": "embedded",
+            "chapters_for_output": [
+                {"title": "Intro", "start_time": 10.2, "end_time": 91.1},
+                {"title": "Note", "start_time": 0.0, "end_time": 10.2},
+            ],
+        },
+        {
+            "chapters_kept": [
+                {"title": "Story", "start_time": 60.0, "end_time": 900.0}
+            ],
+            "chapters_removed": [
+                {"title": "Sponsor", "start_time": 0.0, "end_time": 60.0}
+            ],
+            "filter_strings": ["sponsor"],
+        },
+    ],
+)
+def test_rust_stats_chapters_match_python(
+    app,
+    tmp_path: Path,
+    rust_bin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chapter_data: dict,
+) -> None:
+    from app.models import Feed, Post
+    from app.routes.post_routes import _get_chapter_stats
+    from shared import rust_sidecar
+
+    guid = "parity-chapters"
+    _seed_merge_fixture(
+        tmp_path / "parity.sqlite",
+        guid=guid,
+        post_duration=900.0,
+        transcript=[(0.0, 900.0)],
+        ad_idx=[],
+    )
+    conn = sqlite3.connect(tmp_path / "parity.sqlite")
+    conn.execute("UPDATE feed SET ad_detection_strategy = 'chapter_insert'")
+    conn.execute("UPDATE post SET chapter_data = ?", (json.dumps(chapter_data),))
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("PODLY_RUST_TOOLS_BIN", str(rust_bin))
+    monkeypatch.setenv("PODLY_RUST_STATS_ENABLED", "true")
+    log_path = tmp_path / "app.log"
+    log_path.write_text("")
+    rust_stats = rust_sidecar.try_render_post_stats(
+        db_path=tmp_path / "parity.sqlite",
+        post_guid=guid,
+        min_confidence=0.8,
+        min_ad_segment_separation_seconds=60.0,
+        min_ad_segment_length_seconds=10.0,
+        enable_boundary_refinement=False,
+        stats_debug=False,
+        log_path=log_path,
+        in_root=tmp_path / "in",
+        srv_root=tmp_path / "srv",
+    )
+    assert isinstance(rust_stats, dict), "Rust stats render fell back to Python"
+
+    with app.app_context():
+        python_chapters = _get_chapter_stats(
+            Post(chapter_data=json.dumps(chapter_data)),
+            Feed(title="F", rss_url="https://example.com/f.xml"),
+        )
+
+    assert rust_stats["chapters"] == python_chapters
+
+
+def test_feed_render_accepts_token_and_guid_values_starting_with_dash(
+    tmp_path: Path, rust_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """URL-safe feed tokens can start with "-"; clap must not read them as flags.
+
+    Passed as "--feed-token <value>", a token like "-U..." made podly_tools
+    exit 2 ("unexpected argument '-U' found") and every render of that feed
+    fell back to Python.
+    """
+    from flask import Flask
+
+    from app.extensions import db
+    from app.models import Feed, Post
+    from shared import rust_sidecar
+
+    db_path = tmp_path / "dash-token.sqlite"
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_path}"
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    with app.app_context():
+        db.init_app(app)
+        db.create_all()
+        feed = Feed(title="Dash Feed", rss_url="https://example.com/dash.xml")
+        db.session.add(feed)
+        db.session.flush()
+        db.session.add(
+            Post(
+                feed_id=feed.id,
+                guid="-guid-starting-with-dash",
+                title="Episode",
+                download_url="https://example.com/episode.mp3",
+                whitelisted=True,
+                processed_audio_path="/srv/processed.mp3",
+            )
+        )
+        db.session.commit()
+        feed_id = feed.id
+
+    fallbacks: list[tuple[str, str]] = []
+    monkeypatch.setattr(rust_sidecar, "rust_tools_bin", lambda: rust_bin)
+    monkeypatch.setattr(
+        rust_sidecar, "_notify_rust_fallback", lambda *a: fallbacks.append(a)
+    )
+    monkeypatch.setenv(rust_sidecar.RUST_FEED_XML_ENABLED_ENV, "true")
+
+    xml = rust_sidecar.try_render_feed_xml(
+        db_path=db_path,
+        feed_id=feed_id,
+        base_url="https://podly.example",
+        include_unprocessed=False,
+        feed_token="-Utoken",
+        feed_secret="-Ssecret",
+    )
+
+    assert fallbacks == []
+    assert xml is not None
+    assert b"-Utoken" in xml
+
+
+def test_wb_resolve_accepts_guid_and_phrases_starting_with_dash(
+    tmp_path: Path, rust_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from flask import Flask
+
+    from app.extensions import db
+    from app.models import Feed, Post, TranscriptSegment
+    from shared import rust_sidecar
+
+    db_path = tmp_path / "dash-guid.sqlite"
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_path}"
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    guid = "-guid-starting-with-dash"
+    with app.app_context():
+        db.init_app(app)
+        db.create_all()
+        feed = Feed(title="Dash Feed", rss_url="https://example.com/dash.xml")
+        db.session.add(feed)
+        db.session.flush()
+        post = Post(
+            feed_id=feed.id,
+            guid=guid,
+            title="Episode",
+            download_url="https://example.com/episode.mp3",
+            whitelisted=True,
+        )
+        db.session.add(post)
+        db.session.flush()
+        db.session.add_all(
+            [
+                TranscriptSegment(
+                    post_id=post.id,
+                    sequence_num=index,
+                    start_time=index * 10.0,
+                    end_time=(index + 1) * 10.0,
+                    text=text,
+                )
+                for index, text in enumerate(
+                    (
+                        "welcome back to the show this week brought to you by acme",
+                        "use code podcast for ten percent off now back to it",
+                    )
+                )
+            ]
+        )
+        db.session.commit()
+
+    fallbacks: list[tuple[str, str]] = []
+    monkeypatch.setattr(rust_sidecar, "rust_tools_bin", lambda: rust_bin)
+    monkeypatch.setattr(
+        rust_sidecar, "_notify_rust_fallback", lambda *a: fallbacks.append(a)
+    )
+    monkeypatch.setenv(rust_sidecar.RUST_WORD_BOUNDARY_ENABLED_ENV, "true")
+
+    payload = rust_sidecar.try_wb_resolve(
+        db_path=db_path,
+        post_guid=guid,
+        orig_ad_start=0.0,
+        orig_ad_end=20.0,
+        first_seq=0,
+        last_seq=1,
+        start_segment_seq=0,
+        start_phrase="-brought to you by",
+        start_word="-brought",
+        start_occurrence="-first",
+        start_word_index=None,
+        end_segment_seq=1,
+        end_phrase="-ten percent off",
+    )
+
+    assert fallbacks == []
+    assert payload is not None
+    # Both boundaries move only if the segments were found under this guid.
+    assert payload["start_changed"] is True
+    assert payload["end_changed"] is True
+
+
+def test_rust_job_estimates_match_python_on_same_database(
+    tmp_path: Path, rust_bin: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    from flask import Flask
+
+    from app.extensions import db
+    from app.job_eta import clear_stage_rate_cache, enrich_jobs_with_estimates
+    from app.models import Feed, Post, ProcessingJob
+
+    db_path = tmp_path / "estimate-parity.sqlite"
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_path}"
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0)
+    with app.app_context():
+        db.init_app(app)
+        db.create_all()
+        feed = Feed(
+            title="Parity Feed",
+            rss_url="https://example.com/parity.xml",
+            ad_detection_strategy="llm",
+        )
+        db.session.add(feed)
+        db.session.flush()
+        db.session.add(
+            Post(
+                feed_id=feed.id,
+                guid="shared-guid",
+                title="Episode",
+                download_url="https://example.com/episode.mp3",
+                duration=3600,
+                whitelisted=True,
+            )
+        )
+        completed_start = fixed_now - timedelta(hours=1)
+        db.session.add_all(
+            [
+                ProcessingJob(
+                    id="completed-sample",
+                    post_guid="shared-guid",
+                    status="completed",
+                    created_at=completed_start,
+                    completed_at=completed_start + timedelta(seconds=300),
+                    stage_history=[
+                        {
+                            "step": 1,
+                            "step_name": "Downloading episode",
+                            "started_at": completed_start.isoformat(),
+                        },
+                        {
+                            "step": 2,
+                            "step_name": "Transcribing audio",
+                            "started_at": (
+                                completed_start + timedelta(seconds=30)
+                            ).isoformat(),
+                        },
+                        {
+                            "step": 3,
+                            "step_name": "Identifying ads",
+                            "started_at": (
+                                completed_start + timedelta(seconds=210)
+                            ).isoformat(),
+                        },
+                        {
+                            "step": 4,
+                            "step_name": "Processing audio",
+                            "started_at": (
+                                completed_start + timedelta(seconds=270)
+                            ).isoformat(),
+                        },
+                    ],
+                ),
+                ProcessingJob(
+                    id="running-parity",
+                    post_guid="shared-guid",
+                    status="running",
+                    current_step=2,
+                    total_steps=4,
+                    created_at=fixed_now - timedelta(minutes=3),
+                    started_at=fixed_now - timedelta(seconds=90),
+                    stage_history=[
+                        {
+                            "step": 2,
+                            "step_name": "Transcribing audio",
+                            "started_at": (
+                                fixed_now - timedelta(seconds=90)
+                            ).isoformat(),
+                        }
+                    ],
+                ),
+                ProcessingJob(
+                    id="pending-parity",
+                    post_guid="shared-guid",
+                    status="pending",
+                    current_step=0,
+                    total_steps=4,
+                    created_at=fixed_now - timedelta(minutes=1),
+                ),
+            ]
+        )
+        db.session.commit()
+        clear_stage_rate_cache()
+        rust_jobs = _run_rust(
+            rust_bin,
+            [
+                "jobs",
+                "all",
+                "--db",
+                str(db_path),
+                "--limit",
+                "10",
+                "--now",
+                fixed_now.isoformat(),
+            ],
+        )["jobs"]
+        python_jobs = enrich_jobs_with_estimates(
+            [
+                {
+                    "job_id": row["job_id"],
+                    "status": row["status"],
+                    "feed_title": row["feed_title"],
+                }
+                for row in rust_jobs
+            ],
+            db.session,
+            now=fixed_now,
+        )
+        fields = (
+            "estimated_total_seconds",
+            "estimated_remaining_seconds",
+            "eta_at",
+            "estimate_basis",
+            "is_overrun",
+        )
+        assert {
+            row["job_id"]: {field: row[field] for field in fields} for row in rust_jobs
+        } == {
+            row["job_id"]: {field: row[field] for field in fields}
+            for row in python_jobs
+        }
+        db.session.remove()
+        db.drop_all()

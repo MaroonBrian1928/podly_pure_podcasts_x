@@ -7,6 +7,7 @@ import type {
   Job,
   JobManagerStatus,
   JobStageEvent,
+  FailedJobsResponse,
   CleanupPreview,
   CleanupRunResult,
   CombinedConfig,
@@ -27,7 +28,7 @@ import type {
 
 const API_BASE_URL = '';
 
-const api = axios.create({
+export const api = axios.create({
   baseURL: API_BASE_URL,
   withCredentials: true,
 });
@@ -354,6 +355,8 @@ export const feedsApi = {
       }>;
       speaker_breakdown?: Array<{
         speaker_label: string | null;
+        speaker_identity?: string | null;
+        speaker_identity_status?: string | null;
         speaking_time_seconds: number;
         speaking_percentage: number;
         segment_count: number;
@@ -361,6 +364,16 @@ export const feedsApi = {
       model_call_statuses: Record<string, number>;
       model_types: Record<string, number>;
     };
+    speaker_cut_anomalies?: Array<{
+      identity_id: number;
+      name: string;
+      speaker_labels: string[];
+      speech_seconds: number;
+      removed_seconds: number;
+      cut_share: number;
+      typical_share: number;
+      history_episodes: number;
+    }>;
     model_calls: Array<{
       id: number;
       model_name: string;
@@ -387,6 +400,8 @@ export const feedsApi = {
       start_time: number;
       end_time: number;
       speaker_label?: string | null;
+      speaker_identity?: string | null;
+      speaker_identity_status?: string | null;
       text: string;
       primary_label: 'ad' | 'content';
       mixed: boolean;
@@ -584,6 +599,8 @@ export const feedsApi = {
       }>;
       speaker_breakdown?: Array<{
         speaker_label: string | null;
+        speaker_identity?: string | null;
+        speaker_identity_status?: string | null;
         speaking_time_seconds: number;
         speaking_percentage: number;
         segment_count: number;
@@ -591,6 +608,16 @@ export const feedsApi = {
       model_call_statuses: Record<string, number>;
       model_types: Record<string, number>;
     };
+    speaker_cut_anomalies?: Array<{
+      identity_id: number;
+      name: string;
+      speaker_labels: string[];
+      speech_seconds: number;
+      removed_seconds: number;
+      cut_share: number;
+      typical_share: number;
+      history_episodes: number;
+    }>;
     model_calls: Array<{
       id: number;
       model_name: string;
@@ -617,6 +644,8 @@ export const feedsApi = {
       start_time: number;
       end_time: number;
       speaker_label?: string | null;
+      speaker_identity?: string | null;
+      speaker_identity_status?: string | null;
       text: string;
       primary_label: 'ad' | 'content';
       mixed: boolean;
@@ -937,6 +966,55 @@ export const jobsApi = {
     const response = await api.get('/api/jobs/all', { params: { limit } });
     return response.data;
   },
+  getFailedJobs: async (limit: number = 50, offset: number = 0): Promise<FailedJobsResponse> => {
+    const response = await api.get('/api/jobs/failed', { params: { limit, offset } });
+    return response.data;
+  },
+  getFailedJobsCount: async (): Promise<{ count: number }> => {
+    const response = await api.get('/api/jobs/failed/count');
+    return response.data;
+  },
+  dismissJob: async (
+    jobId: string
+  ): Promise<{ status: string; job_id: string; already_dismissed?: boolean; message: string }> => {
+    const response = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/dismiss`);
+    return response.data;
+  },
+  retryFailedJob: async (
+    jobId: string
+  ): Promise<{ status: string; job_id?: string | null; message?: string }> => {
+    const response = await api.post(`/api/jobs/${encodeURIComponent(jobId)}/retry`);
+    return response.data;
+  },
+  dismissAllFailedJobs: async (cutoff?: {
+    before_at?: string | null;
+    before_job_id?: string | null;
+  }): Promise<{
+    status: string;
+    dismissed_count: number;
+    message: string;
+  }> => {
+    const response = await api.post('/api/jobs/failed/dismiss-all', cutoff ?? {});
+    return response.data;
+  },
+  retryAllFailedJobs: async (options?: {
+    before_at?: string | null;
+    before_job_id?: string | null;
+    limit?: number;
+  }): Promise<{
+    status: string;
+    retried_count: number;
+    skipped_count: number;
+    failed_count: number;
+    could_not_start: { post_guid: string; reason: string }[];
+    could_not_start_count: number;
+    remaining_count: number;
+    job_ids: string[];
+    message: string;
+  }> => {
+    const response = await api.post('/api/jobs/failed/retry-all', options ?? {});
+    return response.data;
+  },
   cancelJob: async (jobId: string): Promise<{ status: string; job_id: string; message: string }> => {
     const response = await api.post(`/api/jobs/${jobId}/cancel`);
     return response.data;
@@ -957,4 +1035,290 @@ export const jobsApi = {
     const response = await api.post('/api/jobs/cleanup/run');
     return response.data;
   }
+};
+
+export interface VoiceAppearance {
+  voiceprint_id: number;
+  post_id: number;
+  post_guid: string;
+  post_title: string;
+  release_date: string | null;
+  feed_id: number;
+  feed_title: string;
+  speaker_label: string;
+  talk_seconds: number;
+  match_score: number | null;
+  match_status: string | null;
+  source: string;
+  model: string;
+  space: string;
+}
+
+export interface VoiceIdentityEntry {
+  id: number;
+  name: string;
+  created_at: string | null;
+  appearance_count: number;
+  feed_count: number;
+  total_talk_seconds: number;
+  appearances: VoiceAppearance[];
+}
+
+export interface VoiceFeedSummary {
+  id: number;
+  title: string;
+  voice_count: number;
+  appearance_count: number;
+}
+
+export interface VoicesCatalogueResponse {
+  identities: VoiceIdentityEntry[];
+  feeds: VoiceFeedSummary[];
+  summary: {
+    identity_count: number;
+    review_count: number;
+    held_count: number;
+    unknown_group_count: number;
+    unknown_voiceprint_count: number;
+  };
+}
+
+export interface VoiceClip {
+  post_id: number;
+  post_guid: string;
+  post_title: string;
+  feed_title: string;
+  speaker_label: string;
+  original_start: number;
+  original_end: number;
+  processed_start: number;
+  processed_end: number;
+  duration_seconds: number;
+  text: string;
+  audio_url: string;
+  audio_available: boolean;
+}
+
+export interface VoiceReviewCard {
+  card_id: string;
+  kind: 'review';
+  voiceprint_ids: number[];
+  suggested_identity_id: number | null;
+  suggested_identity_name: string | null;
+  match_score: number | null;
+  space: string;
+  episode_count: number;
+  feed_count: number;
+  appearances: VoiceAppearance[];
+  clips: VoiceClip[] | null;
+}
+
+export interface VoiceHeldCard {
+  card_id: string;
+  kind: 'held';
+  voiceprint_ids: number[];
+  space: string;
+  episode_count: number;
+  feed_count: number;
+  appearances: VoiceAppearance[];
+  clips: VoiceClip[] | null;
+}
+
+export interface SamePostConflictVoiceprint extends VoiceAppearance {
+  identity_name: string | null;
+  requested: boolean;
+}
+
+export interface SamePostConflict {
+  post_id: number;
+  post_title: string;
+  feed_title: string;
+  release_date: string | null;
+  voiceprints: SamePostConflictVoiceprint[];
+}
+
+/** The episodes a name would be given to twice, or null for any other error. */
+export function samePostConflicts(err: unknown): SamePostConflict[] | null {
+  if (
+    axios.isAxiosError(err) &&
+    err.response?.status === 409 &&
+    err.response.data?.error === 'same_post_conflict' &&
+    Array.isArray(err.response.data.conflicts)
+  ) {
+    return err.response.data.conflicts as SamePostConflict[];
+  }
+  return null;
+}
+
+export interface VoiceUnknownGroupCard {
+  card_id: string;
+  group_number: number;
+  kind: 'unknown_group';
+  voiceprint_ids: number[];
+  space: string;
+  episode_count: number;
+  feed_count: number;
+  appearances: VoiceAppearance[];
+  clips: VoiceClip[] | null;
+}
+
+export interface VoicesReviewQueueResponse {
+  summary: VoicesCatalogueResponse['summary'];
+  review_cards: VoiceReviewCard[];
+  held_cards?: VoiceHeldCard[];
+  unknown_groups: VoiceUnknownGroupCard[];
+  identities: Array<{ id: number; name: string }>;
+  threshold: number;
+}
+
+export type VoiceQueueSection =
+  | 'suggestions'
+  | 'low_confidence'
+  | 'held'
+  | 'recurring'
+  | 'guests'
+  | 'short';
+
+export type SuggestionSort = 'score' | 'newest';
+
+export interface VoicesQueueSectionResponse {
+  section: VoiceQueueSection;
+  cards: Array<VoiceReviewCard | VoiceHeldCard | VoiceUnknownGroupCard>;
+  counts: Record<VoiceQueueSection, number>;
+  summary: VoicesCatalogueResponse['summary'];
+  feeds: Array<{ id: number; title: string }>;
+  identities: Array<{ id: number; name: string }>;
+  threshold: number;
+}
+
+export interface UnmatchedEpisode {
+  post_id: number;
+  post_guid: string;
+  title: string;
+  feed_id: number;
+  feed_title: string;
+  reason: string;
+}
+
+export const voicesApi = {
+  getBackfillStatus: async (): Promise<{
+    running: boolean;
+    total?: number;
+    done: number;
+    skipped: Record<string, number>;
+    failed: number;
+    current_post?: number | null;
+    unmatched?: UnmatchedEpisode[];
+  }> => {
+    const response = await api.get('/api/voices/backfill');
+    return response.data;
+  },
+  startBackfill: async (): Promise<{ started: boolean }> => {
+    const response = await api.post('/api/voices/backfill');
+    return response.data;
+  },
+  getCatalogue: async (params?: {
+    feed_id?: number;
+    identity_id?: number;
+  }): Promise<VoicesCatalogueResponse> => {
+    const response = await api.get('/api/voices', { params });
+    return response.data;
+  },
+  getReviewQueue: async (params?: {
+    limit?: number;
+    offset?: number;
+    threshold?: number;
+  }): Promise<VoicesReviewQueueResponse> => {
+    const response = await api.get('/api/voices/review-queue', { params });
+    return response.data;
+  },
+  getReviewQueueSection: async (params: {
+    section: VoiceQueueSection;
+    limit?: number;
+    offset?: number;
+    feed_id?: number;
+    sort?: SuggestionSort;
+  }): Promise<VoicesQueueSectionResponse> => {
+    const response = await api.get('/api/voices/review-queue', { params });
+    return response.data;
+  },
+  assignIdentity: async (payload: {
+    voiceprint_ids: number[];
+    name: string;
+    allow_same_post_ids?: number[];
+  }): Promise<{
+    identity_id: number;
+    identity_name: string;
+    updated: number;
+    match_summary: { matched: number; auto: number; review: number; unknown: number };
+  }> => {
+    const response = await api.post('/api/voices/assign', payload);
+    return response.data;
+  },
+  rejectSuggestion: async (payload: {
+    voiceprint_ids: number[];
+  }): Promise<{ updated: number }> => {
+    const response = await api.post('/api/voices/reject', payload);
+    return response.data;
+  },
+  holdVoiceprints: async (payload: {
+    voiceprint_ids: number[];
+  }): Promise<{ held: number }> => {
+    const response = await api.post('/api/voices/hold', payload);
+    return response.data;
+  },
+  runMatch: async (all: boolean = false): Promise<{
+    matched: number;
+    auto: number;
+    review: number;
+    unknown: number;
+    updated: number;
+  }> => {
+    const response = await api.post('/api/voices/match', { all });
+    return response.data;
+  },
+  getVoiceprintClips: async (
+    voiceprintId: number
+  ): Promise<{ voiceprint_id: number; clips: VoiceClip[] }> => {
+    const response = await api.get(`/api/voices/voiceprints/${voiceprintId}/clips`);
+    return response.data;
+  },
+  guessName: async (payload: {
+    voiceprint_ids: number[];
+  }): Promise<{
+    name: string | null;
+    confidence: 'high' | 'medium' | 'low';
+    evidence: string;
+    identity_id: number | null;
+    agreeing: number;
+    votes: Array<{
+      episode: string;
+      name: string | null;
+      confidence: 'high' | 'medium' | 'low';
+      evidence: string;
+    }>;
+  }> => {
+    const response = await api.post('/api/voices/guess-name', payload);
+    return response.data;
+  },
+  renameIdentity: async (
+    identityId: number,
+    name: string
+  ): Promise<{ identity_id: number; name: string }> => {
+    const response = await api.patch(`/api/voices/identities/${identityId}`, { name });
+    return response.data;
+  },
+  mergeIdentities: async (payload: {
+    source_identity_id: number;
+    target_identity_id: number;
+    allow_same_post_ids?: number[];
+  }): Promise<{
+    source_identity_id: number;
+    target_identity_id: number;
+    reassigned: number;
+    match_summary: { matched: number; auto: number; review: number; unknown: number };
+  }> => {
+    const response = await api.post('/api/voices/identities/merge', payload);
+    return response.data;
+  },
 };

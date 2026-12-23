@@ -1,5 +1,5 @@
 {
-  "revision": "abd0c65c51a8",
+  "revision": "3e8824409905",
   "tables": {
     "app_settings": {
       "id": {
@@ -26,6 +26,13 @@
       "post_cleanup_retention_days": {
         "type": "INTEGER",
         "nullable": true,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": false
+      },
+      "original_audio_retention_days": {
+        "type": "INTEGER",
+        "nullable": false,
         "primary_key": false,
         "python_default": true,
         "server_default": false
@@ -327,6 +334,13 @@
       },
       "ad_detection_hint": {
         "type": "TEXT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "voiceprints_enabled": {
+        "type": "BOOLEAN",
         "nullable": true,
         "primary_key": false,
         "python_default": false,
@@ -1289,6 +1303,13 @@
         "primary_key": false,
         "python_default": true,
         "server_default": false
+      },
+      "dismissed_at": {
+        "type": "DATETIME",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
       }
     },
     "processing_settings": {
@@ -1339,6 +1360,138 @@
         "nullable": false,
         "primary_key": false,
         "python_default": true,
+        "server_default": false
+      }
+    },
+    "speaker_identity": {
+      "id": {
+        "type": "INTEGER",
+        "nullable": false,
+        "primary_key": true,
+        "python_default": false,
+        "server_default": false
+      },
+      "name": {
+        "type": "TEXT",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "created_at": {
+        "type": "DATETIME",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": false
+      }
+    },
+    "speaker_voiceprint": {
+      "id": {
+        "type": "INTEGER",
+        "nullable": false,
+        "primary_key": true,
+        "python_default": false,
+        "server_default": false
+      },
+      "post_id": {
+        "type": "INTEGER",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "speaker_label": {
+        "type": "TEXT",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "model": {
+        "type": "TEXT",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "space": {
+        "type": "TEXT",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "dim": {
+        "type": "INTEGER",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "embedding": {
+        "type": "BLOB",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "clean_seconds": {
+        "type": "FLOAT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "source": {
+        "type": "VARCHAR(16)",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": false
+      },
+      "identity_id": {
+        "type": "INTEGER",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "match_score": {
+        "type": "FLOAT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "match_status": {
+        "type": "VARCHAR(16)",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "created_at": {
+        "type": "DATETIME",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": false
+      }
+    },
+    "speaker_voiceprint_rejection": {
+      "voiceprint_id": {
+        "type": "INTEGER",
+        "nullable": false,
+        "primary_key": true,
+        "python_default": false,
+        "server_default": false
+      },
+      "identity_id": {
+        "type": "INTEGER",
+        "nullable": false,
+        "primary_key": true,
+        "python_default": false,
         "server_default": false
       }
     },

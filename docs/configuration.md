@@ -84,6 +84,107 @@ WHISPER_REMOTE_SPEAKER_EMBEDDINGS=false
 `WHISPER_REMOTE_SPEAKER_EMBEDDINGS=true` adds speaker embeddings and needs
 diarization on.
 
+### Speaker voiceprints
+
+When both `WHISPER_REMOTE_DIARIZE=true` and `WHISPER_REMOTE_SPEAKER_EMBEDDINGS=true`
+are enabled with a backend that returns per-speaker embeddings (such as
+[ParakeetX](https://github.com/MaroonBrian1928/parakeetX) PR #23+), Podly stores
+each episode's L2-normalised float32 embeddings in `speaker_voiceprint` and
+automatically matches them against named `speaker_identity` profiles in the same
+embedding space (WeSpeaker ResNet34-LM variants such as pyannote 3.1,
+`community-1`, and `speakrs` all map to the canonical `wespeaker-resnet34-lm`
+space). Older servers that omit `speaker_embeddings` continue to work without
+error.
+
+Matching thresholds can be overridden via environment variables:
+
+```env
+VOICEPRINT_AUTO_THRESHOLD=0.80
+VOICEPRINT_REVIEW_THRESHOLD=0.60
+VOICEPRINT_MIN_MARGIN=0.10
+VOICEPRINT_UNKNOWN_GROUP_THRESHOLD=0.80
+VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR=0.75
+VOICEPRINT_SUGGESTION_MIN_SCORE=0.70
+VOICEPRINT_SUGGESTION_MIN_LEAD=0.10
+VOICEPRINT_REVIEW_MIN_TALK_SECONDS=60
+```
+
+Automatic matching assigns a person to at most one speaker label per episode.
+If several labels match the same person, the strongest match is kept and the
+others become review suggestions.
+
+Voiceprints can be limited to particular shows. `WHISPER_REMOTE_SPEAKER_EMBEDDINGS`
+is the default for every feed, and each feed's **Feed Settings → Speaker
+voiceprints** can override it with *On* or *Off*. Leave the global setting off
+and turn feeds on for an allow list, or turn it on and switch feeds off for a
+block list. Feeds that don't collect voiceprints don't request embeddings
+during transcription and are skipped by backfill. Embeddings need
+`WHISPER_REMOTE_DIARIZE=true`.
+
+Admins can also manage speakers in the web UI at **`/voices`** (the **Voices**
+nav tab):
+
+- **Review Queue:** a **Show** filter and three sections: **Suggestions**,
+  **Needs a name** and **Recurring voices** (unknown voices seen in 2 or more
+  episodes). A suggestion needs a match score of at least
+  `VOICEPRINT_SUGGESTION_MIN_SCORE` (default `0.70`) and a lead of at least
+  `VOICEPRINT_SUGGESTION_MIN_LEAD` (default `0.10`): its similarity to the
+  suggested person's average voice minus its similarity to the closest other
+  person's. Voices with less than `VOICEPRINT_REVIEW_MIN_TALK_SECONDS`
+  (default `60`) of talk in total stay out of the default view. Three
+  collapsed sections hold everything else: **Low-confidence suggestions**,
+  **Guests, one episode** (5 minutes of talk or more) and **Short voices**.
+  Nothing is deleted. `unknown` voices are
+  grouped by similarity. Each row plays a 6–10s clip from the
+  processed audio. Naming a group verifies it and re-runs matching.
+  Groups merge on the most similar pairs first, and only when the pair is at
+  least `VOICEPRINT_UNKNOWN_GROUP_THRESHOLD` (default `0.80`), the groups
+  share no episode, and their average voices are at least
+  `VOICEPRINT_UNKNOWN_GROUP_CENTROID_FLOOR` (default `0.75`) similar.
+- **Catalogue:** browse every speaker identity by identity or by show, inspect
+  appearances (show, episode, date, speaker label, talk time, match score and
+  status), and rename or merge identities. *Not this person* removes the name
+  from any appearance, including verified ones, and moves it to **Needs a
+  name**. Matching skips those until they're named.
+- Naming, confirming or merging fails if one person would end up on two speaker
+  labels in the same episode. The conflicting episodes are listed; mark *Same
+  person* for a diarization split, or skip those episodes.
+
+Use the `voiceprints` Flask CLI group to manage identities and backfill
+historical embeddings:
+
+```bash
+flask --app app voiceprints import backfills.jsonl
+flask --app app voiceprints name <post_id> SPEAKER_00 "Host Name"
+flask --app app voiceprints match [--all]
+flask --app app voiceprints list [--identity "Host Name"]
+```
+
+Each line of the JSONL import file has the shape:
+
+```json
+{"post_id": 42, "speaker_label": "SPEAKER_00", "model": "pyannote/speaker-diarization-3.1:speaker-embeddings", "embedding": [0.1, -0.2, "..."], "clean_seconds": 38.5, "identity": "Host Name", "status": "verified", "removed_ad_windows": [[12.5, 48.0]]}
+```
+
+`post_guid` may be supplied instead of `post_id`; `clean_seconds`, `identity`,
+`status` (`"verified"`, `"auto"`, or `"review"`), and `removed_ad_windows` are
+optional. Importing with `"status": "review"` and an `"identity"` creates the
+identity and stores the voiceprint as a review suggestion (excluded from
+matching centroids) so it appears in the Voices review queue for confirmation.
+When `removed_ad_windows` is provided and the post has no stored cut windows
+yet, Podly stores it on the post with `cut_stats_source="backfill"`. After
+importing backfill rows, Podly automatically runs matching for rows without an
+assigned identity.
+
+Episodes processed before speaker embeddings were enabled can also be
+backfilled from the remote server: the **Backfill missing voices** button on
+the Voices page, or `flask --app app voiceprints backfill [--feed ID] [--post ID]
+[--limit N] [--dry-run]`. It waits until no processing jobs are queued, sends
+each episode's stored audio (the kept original, or the processed file with
+times mapped across the ad cuts) to ParakeetX's `/v1/audio/diarization`
+route, and falls back to a diarized transcription on servers without that
+route. It never re-downloads episodes and doesn't change transcripts or audio.
+
 ### INA audio segmentation
 
 A transcript holds only words, so the LLM can't hear the music stings and
@@ -128,6 +229,30 @@ episode's show notes (sponsor sections, promo codes and links).
 
 Turn on profanity bleeping per feed in the feed's settings. The Output section
 of the Config page sets how much padding goes around each bleep.
+
+## Original audio retention
+
+By default Podly deletes the downloaded original audio immediately after
+processing finishes (`ORIGINAL_AUDIO_RETENTION_DAYS=0`). Set
+`ORIGINAL_AUDIO_RETENTION_DAYS` (or **Settings > Advanced > General > Original
+audio retention (days)**) to a positive number of days `N` to keep the original
+download for `N` days after processing completes:
+
+```env
+ORIGINAL_AUDIO_RETENTION_DAYS=0
+```
+
+- While the original is retained, reprocessing an episode reuses the kept file
+  instead of re-downloading (preserving byte-for-byte alignment with existing
+  transcripts on dynamic-ad-insertion feeds), and the UI shows a **Download
+  original** button next to each episode's **Download** button.
+- The daily cleanup job removes originals older than `N` days and clears their
+  paths without re-queueing the episode. Episode expiry (`Retention (days)`)
+  still deletes both files, so whichever retention window is shorter applies.
+- Setting `N` back to `0` makes the next daily cleanup remove the originals of
+  completed episodes that are still kept.
+- Setting `ORIGINAL_AUDIO_RETENTION_DAYS` in the environment makes the field
+  read-only in the web UI.
 
 ## UI flags
 

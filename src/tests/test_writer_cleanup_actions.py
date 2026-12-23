@@ -1,4 +1,7 @@
 from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
 
 from app.extensions import db
 from app.models import (
@@ -8,9 +11,13 @@ from app.models import (
     ModelCall,
     Post,
     ProcessingJob,
+    SpeakerIdentity,
+    SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
     TranscriptSegment,
 )
 from app.writer.actions.cleanup import (
+    cleanup_original_audio_only_action,
     clear_post_processing_data_action,
     clear_post_processing_data_keep_transcript_action,
 )
@@ -127,6 +134,26 @@ def test_clear_post_processing_data_keep_transcript_preserves_transcript(app) ->
             text="hello",
         )
         db.session.add(seg)
+        identity = SpeakerIdentity(name="Verified Host")
+        voiceprint = SpeakerVoiceprint(
+            post_id=post.id,
+            speaker_label="SPEAKER_00",
+            model="test",
+            space="test",
+            dim=1,
+            embedding=b"\x00\x00\x80?",
+            source="server",
+            match_status="verified",
+            identity=identity,
+        )
+        db.session.add_all([identity, voiceprint])
+        db.session.flush()
+        db.session.add(
+            SpeakerVoiceprintRejection(
+                voiceprint_id=voiceprint.id,
+                identity_id=identity.id,
+            )
+        )
         db.session.commit()
 
         whisper_call = ModelCall(
@@ -192,6 +219,13 @@ def test_clear_post_processing_data_keep_transcript_preserves_transcript(app) ->
         assert post.refined_ad_boundaries_updated_at is None
 
         assert TranscriptSegment.query.filter_by(post_id=post.id).count() == 1
+        assert SpeakerVoiceprint.query.filter_by(post_id=post.id).count() == 1
+        assert (
+            SpeakerVoiceprintRejection.query.filter_by(
+                voiceprint_id=voiceprint.id
+            ).count()
+            == 1
+        )
         assert AudioSegment.query.filter_by(post_id=post.id).count() == 0
         assert (
             ModelCall.query.filter_by(
@@ -249,3 +283,106 @@ def test_prepare_post_for_auto_retry_clears_cut_stats(app) -> None:
         assert post.removed_ad_windows is None
         assert post.original_duration_seconds is None
         assert post.cut_stats_source is None
+
+
+def test_full_cleanup_removes_voiceprints_of_every_source(app) -> None:
+    with app.app_context():
+        feed = Feed(title="F", rss_url="https://example.com/full-cleanup.xml")
+        db.session.add(feed)
+        db.session.commit()
+        post = Post(
+            guid="full-cleanup-voiceprints",
+            title="Episode",
+            download_url="https://example.com/ep.mp3",
+            feed_id=feed.id,
+        )
+        db.session.add(post)
+        db.session.commit()
+        identity = SpeakerIdentity(name="Host")
+        db.session.add(identity)
+        db.session.flush()
+        voiceprints = [
+            SpeakerVoiceprint(
+                post_id=post.id,
+                speaker_label="SPEAKER_00",
+                model=model,
+                space="test",
+                dim=1,
+                embedding=b"\x00\x00\x80?",
+                source=source,
+                match_status="verified",
+                identity_id=identity.id,
+            )
+            for model, source in (
+                ("server-model", "server"),
+                ("backfill-model", "backfill"),
+            )
+        ]
+        db.session.add_all(voiceprints)
+        db.session.flush()
+        db.session.add(
+            SpeakerVoiceprintRejection(
+                voiceprint_id=voiceprints[1].id, identity_id=identity.id
+            )
+        )
+        db.session.commit()
+
+        clear_post_processing_data_action({"post_id": post.id})
+        db.session.commit()
+
+        assert SpeakerVoiceprint.query.filter_by(post_id=post.id).count() == 0
+        assert SpeakerVoiceprintRejection.query.count() == 0
+
+
+def _post_with_original(path: str) -> Post:
+    feed = Feed(title="F", rss_url="https://example.com/original.xml")
+    db.session.add(feed)
+    db.session.flush()
+    post = Post(
+        feed_id=feed.id,
+        guid="original",
+        download_url="https://example.com/original.mp3",
+        title="Original",
+        unprocessed_audio_path=path,
+    )
+    db.session.add(post)
+    db.session.add(
+        ProcessingJob(id="job-original", post_guid="original", status="completed")
+    )
+    db.session.commit()
+    return post
+
+
+def test_cleanup_original_audio_keeps_the_path_until_the_file_is_deleted(
+    app, tmp_path, monkeypatch
+) -> None:
+    original = tmp_path / "original.mp3"
+    original.write_text("orig")
+    unlink = Path.unlink
+
+    def denied(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    with app.app_context():
+        post = _post_with_original(str(original))
+        monkeypatch.setattr(Path, "unlink", denied)
+        with pytest.raises(PermissionError):
+            cleanup_original_audio_only_action({"post_id": post.id})
+        db.session.rollback()
+        assert post.unprocessed_audio_path == str(original)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        cleanup_original_audio_only_action({"post_id": post.id})
+        assert not original.exists()
+        assert post.unprocessed_audio_path is None
+
+
+@pytest.mark.parametrize("gone", ["missing.mp3", "file.txt/original.mp3"])
+def test_cleanup_original_audio_clears_the_path_of_a_missing_file(
+    app, tmp_path, gone: str
+) -> None:
+    (tmp_path / "file.txt").write_text("not a directory")
+    with app.app_context():
+        post = _post_with_original(str(tmp_path / gone))
+        cleanup_original_audio_only_action({"post_id": post.id})
+        assert post.unprocessed_audio_path is None

@@ -30,6 +30,10 @@ from .transcribe import (
     merge_segments_with_saved_word_timestamps,
     serialize_segment_word_timestamps,
 )
+from .voiceprints import (
+    feed_voiceprints_enabled,
+    persist_and_match_server_voiceprints,
+)
 
 
 class TranscriptionManager:
@@ -47,6 +51,13 @@ class TranscriptionManager:
         self.logger = logger
         self.config = config
         self.transcriber = transcriber or self._create_transcriber()
+        # The configured remote settings; each post's request starts from these
+        # so one show's voiceprint setting never carries over to the next.
+        self._base_remote_config = (
+            self.transcriber.config
+            if isinstance(self.transcriber, OpenAIWhisperTranscriber)
+            else None
+        )
         self._model_call_query_provided = model_call_query is not None
         self.model_call_query = model_call_query or ModelCall.query
         self._segment_query_provided = segment_query is not None
@@ -273,6 +284,55 @@ class TranscriptionManager:
         if artifact_path is not None:
             self._remove_transcript_word_timestamps_artifact(artifact_path)
 
+    def _voiceprints_enabled_for(self, post: Post) -> bool:
+        base = self._base_remote_config
+        if base is None or not base.diarize:
+            return False
+        return feed_voiceprints_enabled(
+            getattr(post, "feed", None), bool(base.speaker_embeddings)
+        )
+
+    def _apply_feed_voiceprint_setting(self, post: Post) -> None:
+        """Request speaker embeddings only for shows that collect voiceprints."""
+        base = self._base_remote_config
+        if base is None or not isinstance(self.transcriber, OpenAIWhisperTranscriber):
+            return
+        enabled = self._voiceprints_enabled_for(post)
+        self.transcriber.config = base.model_copy(
+            update={"speaker_embeddings": enabled}
+        )
+
+    def _persist_and_match_speaker_voiceprints(self, post: Post) -> None:
+        """Persist and match speaker voiceprints if the transcriber produced them.
+
+        Voiceprint persistence/matching is best-effort and must never fail
+        episode processing.
+        """
+        if self._base_remote_config is not None and not self._voiceprints_enabled_for(
+            post
+        ):
+            return
+        payload = getattr(self.transcriber, "last_speaker_embeddings", None)
+        if payload is None:
+            return
+        model = getattr(payload, "model", None)
+        embeddings = getattr(payload, "embeddings", None)
+        if not model or not embeddings:
+            return
+        try:
+            persist_and_match_server_voiceprints(
+                post_id=post.id,
+                model=model,
+                embeddings=embeddings,
+                logger=self.logger,
+            )
+        except Exception:
+            self.logger.warning(
+                "[VOICEPRINTS] Failed to persist or match speaker voiceprints for post %s; continuing episode processing",
+                post.id,
+                exc_info=True,
+            )
+
     def _remove_transcript_word_timestamps_artifact(self, artifact_path: Path) -> None:
         """Drop the hand-off file once the writer has committed its contents.
 
@@ -351,6 +411,9 @@ class TranscriptionManager:
             f"Starting transcription process for post {post.id} using {self.transcriber.model_name}"
         )
 
+        # Before any transcription call, including the word-timestamp recovery
+        # below, so a show's voiceprint setting decides every request.
+        self._apply_feed_voiceprint_setting(post)
         existing_segments = self.get_reusable_transcription(post)
         if existing_segments is not None:
             rich_segments = None
@@ -423,6 +486,7 @@ class TranscriptionManager:
                     pydantic_segments
                 ),
             )
+            self._persist_and_match_speaker_voiceprints(post)
 
             segment_query = (
                 self.segment_query

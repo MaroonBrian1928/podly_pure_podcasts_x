@@ -71,6 +71,7 @@ class ProcessingStatusManager:
         step_name: str,
         progress: float | None = None,
         total_steps: int | None = None,
+        error_message: str | None = None,
     ) -> None:
         """Update job status in database.
 
@@ -96,16 +97,20 @@ class ProcessingStatusManager:
         if progress is None:
             progress = (step / total_steps) * 100.0
 
+        params: dict[str, object] = {
+            "job_id": job_id,
+            "status": status,
+            "step": step,
+            "step_name": step_name,
+            "progress": progress,
+            "total_steps": total_steps,
+        }
+        if error_message is not None:
+            params["error_message"] = error_message
+
         writer_client.action(
             "update_job_status",
-            {
-                "job_id": job_id,
-                "status": status,
-                "step": step,
-                "step_name": step_name,
-                "progress": progress,
-                "total_steps": total_steps,
-            },
+            params,
             wait=True,
         )
 

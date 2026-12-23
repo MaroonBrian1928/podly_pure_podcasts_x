@@ -1,5 +1,6 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { authApi } from '../services/api';
 import type { AuthUser } from '../types';
 
@@ -39,6 +40,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     showDiscordIntegration: true,
     showReportIssueButton: true,
   });
+  const queryClient = useQueryClient();
+  const userIdRef = useRef<number | null>(null);
+
+  // Cached responses belong to the account that fetched them.
+  const clearCacheForUser = useCallback(
+    (user: AuthUser | null) => {
+      userIdRef.current = user?.id ?? null;
+      queryClient.clear();
+    },
+    [queryClient],
+  );
 
   const bootstrapAuth = useCallback(async () => {
     try {
@@ -64,6 +76,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       try {
         const me = await authApi.getCurrentUser();
+        userIdRef.current = me.user.id;
         setState({
           status: 'ready',
           requireAuth: true,
@@ -106,6 +119,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     const response = await authApi.login(trimmedUsername, password);
+    clearCacheForUser(response.user);
     setState((prev) => ({
       status: 'ready',
       requireAuth: true,
@@ -114,12 +128,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       showDiscordIntegration: prev.showDiscordIntegration,
       showReportIssueButton: prev.showReportIssueButton,
     }));
-  }, []);
+  }, [clearCacheForUser]);
 
   const logout = useCallback(() => {
     void authApi.logout().catch((error) => {
       console.warn('Failed to log out cleanly', error);
     });
+    clearCacheForUser(null);
     setState((prev) => ({
       status: 'ready',
       requireAuth: prev.requireAuth,
@@ -128,7 +143,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       showDiscordIntegration: prev.showDiscordIntegration,
       showReportIssueButton: prev.showReportIssueButton,
     }));
-  }, []);
+  }, [clearCacheForUser]);
 
   const changePassword = useCallback(
     async (currentPassword: string, newPassword: string) => {
@@ -146,18 +161,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     try {
       const me = await authApi.getCurrentUser();
+      if (me.user.id !== userIdRef.current) clearCacheForUser(me.user);
       setState((prev) => ({
         ...prev,
         user: me.user,
       }));
     } catch (error) {
       console.warn('Session expired while refreshing user', error);
+      clearCacheForUser(null);
       setState((prev) => ({
         ...prev,
         user: null,
       }));
     }
-  }, [state.requireAuth]);
+  }, [clearCacheForUser, state.requireAuth]);
 
   const value = useMemo<AuthContextValue>(() => {
     const isAuthenticated = !state.requireAuth || Boolean(state.user);

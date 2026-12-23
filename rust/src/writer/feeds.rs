@@ -114,6 +114,23 @@ fn refresh_feed(transaction: &Transaction<'_>, params: &Map<String, Value>) -> R
         let mut changed = false;
         for field in ["guid", "title", "description", "image_url", "duration"] {
             if let Some(value) = update.get(field) {
+                if field == "guid" {
+                    // Jobs reference posts by guid; repoint them so the
+                    // repaired post keeps its job history. Skipped while
+                    // another feed's post has the old or the new guid.
+                    transaction
+                        .execute(
+                            "UPDATE processing_job SET post_guid=?1
+                              WHERE post_guid=(SELECT guid FROM post WHERE id=?2)
+                                AND post_guid<>?1
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM post other
+                                     WHERE other.guid IN (processing_job.post_guid, ?1)
+                                       AND other.id<>?2)",
+                            rusqlite::params![sql_scalar(value)?, post_id],
+                        )
+                        .map_err(database_error)?;
+                }
                 update_post_column(transaction, post_id, field, value)?;
                 changed = true;
             }
@@ -441,6 +458,19 @@ fn delete_feed_cascade(
         )
         .map_err(database_error)?;
     transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN
+             (SELECT id FROM speaker_voiceprint WHERE post_id IN (SELECT id FROM post WHERE feed_id=?1))",
+            [feed_id],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint WHERE post_id IN (SELECT id FROM post WHERE feed_id=?1)",
+            [feed_id],
+        )
+        .map_err(database_error)?;
+    transaction
         .execute("DELETE FROM post WHERE feed_id=?1", [feed_id])
         .map_err(database_error)?;
     transaction
@@ -581,6 +611,7 @@ fn insert_feed(transaction: &Transaction<'_>, data: &Map<String, Value>) -> Resu
                 | "self_promo_action"
                 | "cross_promo_action"
                 | "ad_detection_hint"
+                | "voiceprints_enabled"
                 | "auto_whitelist_new_episodes_override"
                 | "enable_profanity_bleeping"
                 | "confirm_whisperx_endpoint"
@@ -839,6 +870,7 @@ fn update_feed_column(
             | "self_promo_action"
             | "cross_promo_action"
             | "ad_detection_hint"
+            | "voiceprints_enabled"
             | "auto_whitelist_new_episodes_override"
             | "enable_profanity_bleeping"
             | "confirm_whisperx_endpoint"
@@ -1053,7 +1085,10 @@ fn new_secret() -> String {
 }
 
 fn hash_token(secret: &str) -> String {
-    format!("{:x}", Sha256::digest(secret.as_bytes()))
+    Sha256::digest(secret.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn database_now() -> String {
@@ -1078,6 +1113,14 @@ fn database_error(_error: rusqlite::Error) -> RpcError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_hash_is_the_lowercase_sha256_hex_that_python_stores() {
+        assert_eq!(
+            super::hash_token("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     #[test]
     fn post_word_timestamps_are_stored_like_the_python_orm() {
         use rusqlite::types::Value as SqlValue;
@@ -1121,6 +1164,7 @@ mod tests {
                     ad_detection_strategy TEXT NOT NULL,chapter_filter_strings TEXT,
                     enable_llm_chapter_fallback_tagging BOOLEAN,chapter_full_block_text BOOLEAN,
                     self_promo_action TEXT,cross_promo_action TEXT,ad_detection_hint TEXT,
+                    voiceprints_enabled BOOLEAN,
                     auto_whitelist_new_episodes_override BOOLEAN,
                     enable_profanity_bleeping BOOLEAN NOT NULL,
                     confirm_whisperx_endpoint BOOLEAN NOT NULL,last_changed_at DATETIME NOT NULL
@@ -1165,6 +1209,10 @@ mod tests {
                  CREATE TABLE identification(id INTEGER PRIMARY KEY,transcript_segment_id INTEGER NOT NULL);
                  CREATE TABLE model_call(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL);
                  CREATE TABLE audio_segment(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL,model_call_id INTEGER);
+                 CREATE TABLE speaker_voiceprint(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL);
+                 CREATE TABLE speaker_voiceprint_rejection(
+                    voiceprint_id INTEGER NOT NULL, identity_id INTEGER NOT NULL,
+                    PRIMARY KEY(voiceprint_id, identity_id));
                 ",
             )
             .unwrap();

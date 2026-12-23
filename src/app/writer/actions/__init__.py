@@ -3,6 +3,9 @@
 from .cleanup import (
     cleanup_missing_audio_paths_action as cleanup_missing_audio_paths_action,
 )
+from .cleanup import (
+    cleanup_original_audio_only_action as cleanup_original_audio_only_action,
+)
 from .cleanup import cleanup_processed_post_action as cleanup_processed_post_action
 from .cleanup import (
     cleanup_processed_post_files_only_action as cleanup_processed_post_files_only_action,
@@ -44,6 +47,8 @@ from .jobs import clear_all_jobs_action as clear_all_jobs_action
 from .jobs import create_job_action as create_job_action
 from .jobs import create_job_if_missing_action as create_job_if_missing_action
 from .jobs import dequeue_job_action as dequeue_job_action
+from .jobs import dismiss_all_failed_jobs_action as dismiss_all_failed_jobs_action
+from .jobs import dismiss_failed_job_action as dismiss_failed_job_action
 from .jobs import mark_auto_retry_attempted_action as mark_auto_retry_attempted_action
 from .jobs import mark_cancelled_action as mark_cancelled_action
 from .jobs import (
@@ -94,3 +99,33 @@ from .users import set_user_role_action as set_user_role_action
 from .users import update_user_last_active_action as update_user_last_active_action
 from .users import update_user_password_action as update_user_password_action
 from .users import upsert_discord_user_action as upsert_discord_user_action
+from .voiceprints import (
+    assign_voiceprints_identity_action as assign_voiceprints_identity_action,
+)
+from .voiceprints import (
+    delete_feed_voiceprints_action as delete_feed_voiceprints_action,
+)
+from .voiceprints import (
+    hold_voiceprints_action as hold_voiceprints_action,
+)
+from .voiceprints import (
+    merge_speaker_identities_action as merge_speaker_identities_action,
+)
+from .voiceprints import (
+    name_speaker_voiceprint_action as name_speaker_voiceprint_action,
+)
+from .voiceprints import (
+    reject_voiceprint_suggestion_action as reject_voiceprint_suggestion_action,
+)
+from .voiceprints import (
+    rename_speaker_identity_action as rename_speaker_identity_action,
+)
+from .voiceprints import (
+    replace_server_voiceprints_action as replace_server_voiceprints_action,
+)
+from .voiceprints import (
+    update_voiceprint_matches_action as update_voiceprint_matches_action,
+)
+from .voiceprints import (
+    upsert_voiceprints_backfill_action as upsert_voiceprints_backfill_action,
+)

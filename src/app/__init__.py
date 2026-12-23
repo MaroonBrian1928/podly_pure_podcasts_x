@@ -246,8 +246,10 @@ def _create_configured_app(
     app.config["developer_mode"] = config.developer_mode
 
     from app.cut_stats import register_cli
+    from app.voiceprints_cli import register_cli as register_voiceprints_cli
 
     register_cli(app)
+    register_voiceprints_cli(app)
 
     with app.app_context():
         if run_startup:
@@ -686,7 +688,7 @@ def _start_scheduler_and_jobs(app: Flask) -> None:
         if config.background_update_interval_minute is None
         else int(config.background_update_interval_minute)
     )
-    schedule_cleanup_job(getattr(config, "post_cleanup_retention_days", None))
+    schedule_cleanup_job()
     schedule_memory_trim_job()
     schedule_cut_window_backfill_job()
     schedule_word_timestamp_compression_job()

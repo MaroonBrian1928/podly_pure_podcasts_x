@@ -8,7 +8,7 @@ import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import HomePage from './pages/HomePage';
 import LoginPage from './pages/LoginPage';
 import AudioPlayer from './components/AudioPlayer';
-import { billingApi } from './services/api';
+import { billingApi, jobsApi } from './services/api';
 import { DiagnosticsProvider, useDiagnostics } from './contexts/DiagnosticsContext';
 import ThemeToggle from './components/ThemeToggle';
 import PageTransitionFrame from './components/PageTransitionFrame';
@@ -22,14 +22,20 @@ const loadConfigPage = () => import('./pages/ConfigPage');
 const loadBillingPage = () => import('./pages/BillingPage');
 const loadLandingPage = () => import('./pages/LandingPage');
 const loadDiagnosticsModal = () => import('./components/DiagnosticsModal');
+const loadVoicesPage = () => import('./pages/VoicesPage');
 const loadWrappedPage = () => import('./pages/WrappedPage');
+const loadPeoplePage = () => import('./pages/PeoplePage');
+const loadPersonPage = () => import('./pages/PersonPage');
 
 const JobsPage = lazy(loadJobsPage);
 const ConfigPage = lazy(loadConfigPage);
 const BillingPage = lazy(loadBillingPage);
 const LandingPage = lazy(loadLandingPage);
 const DiagnosticsModal = lazy(loadDiagnosticsModal);
+const VoicesPage = lazy(loadVoicesPage);
 const WrappedPage = lazy(loadWrappedPage);
+const PeoplePage = lazy(loadPeoplePage);
+const PersonPage = lazy(loadPersonPage);
 
 const navItemBase = 'rounded-md px-3 py-1.5 text-sm font-medium';
 const navItemInactive = 'text-gray-700 hover:text-gray-900 hover:bg-gray-50';
@@ -82,6 +88,7 @@ function AppShell() {
       void loadJobsPage();
       void loadConfigPage();
       void loadBillingPage();
+      void loadVoicesPage();
       void loadDiagnosticsModal();
     };
     // Prefetch keeps the first navigation from waiting on a chunk fetch. It
@@ -105,12 +112,22 @@ function AppShell() {
   const desktopNavRef = useRef<HTMLElement>(null);
   const location = useLocation();
   const previousPathnameRef = useRef<string | null>(null);
+  const isAdmin = !requireAuth || user?.role === 'admin';
+  const showJobsNavQuery = status === 'ready' && (!requireAuth || (isAuthenticated && isAdmin));
   const { data: billingSummary } = useQuery({
     queryKey: ['billing', 'summary'],
     queryFn: billingApi.getSummary,
     enabled: !!user && requireAuth && isAuthenticated,
     retry: false,
   });
+  const { data: failedJobsCountData } = useQuery({
+    queryKey: ['jobs', 'failed-count'],
+    queryFn: jobsApi.getFailedJobsCount,
+    enabled: showJobsNavQuery,
+    refetchInterval: 30_000,
+    retry: false,
+  });
+  const failedQueueCount = failedJobsCountData?.count ?? 0;
 
   // Close mobile menu on route change
   useEffect(() => {
@@ -163,14 +180,14 @@ function AppShell() {
     );
   }
 
-  const isAdmin = !requireAuth || user?.role === 'admin';
   const showConfigLink = !requireAuth || isAdmin;
   const showJobsLink = !requireAuth || isAdmin;
+  const showVoicesLink = !requireAuth || isAdmin;
   const showBillingLink = requireAuth && !isAdmin;
   const previousPathname = previousPathnameRef.current;
   const locationState = location.state as { fromPath?: string } | null;
   const homeNavigationState = { fromPath: location.pathname };
-  const homeTransitionSources = ['/login', '/jobs', '/config', '/billing', '/wrapped'];
+  const homeTransitionSources = ['/login', '/jobs', '/voices', '/people', '/config', '/billing', '/wrapped'];
   const homeTransitionSource = locationState?.fromPath ?? previousPathname;
   const shouldAnimateHomePage =
     isHomeRoute(location.pathname) &&
@@ -227,7 +244,26 @@ function AppShell() {
               )}
               {showJobsLink && (
                 <NavLink to="/jobs" className={deskItemClass}>
-                  Jobs
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Jobs</span>
+                    {failedQueueCount > 0 && (
+                      <span
+                        data-testid="jobs-nav-failed-badge"
+                        aria-label={`${failedQueueCount} failed job${failedQueueCount === 1 ? '' : 's'} needing attention`}
+                        className="inline-flex min-w-[1.25rem] items-center justify-center rounded-full bg-danger px-1.5 py-0.5 text-[11px] font-semibold leading-none text-white tabular-nums"
+                      >
+                        {failedQueueCount > 99 ? '99+' : failedQueueCount}
+                      </span>
+                    )}
+                  </span>
+                </NavLink>
+              )}
+              <NavLink to="/people" className={deskItemClass}>
+                People
+              </NavLink>
+              {showVoicesLink && (
+                <NavLink to="/voices" className={deskItemClass}>
+                  Voices
                 </NavLink>
               )}
               {showConfigLink && (
@@ -317,7 +353,26 @@ function AppShell() {
                     )}
                     {showJobsLink && (
                       <NavLink to="/jobs" className={({ isActive }) => `block ${navItemClass({ isActive })}`}>
-                        Jobs
+                        <span className="inline-flex items-center justify-between gap-2 w-full">
+                          <span>Jobs</span>
+                          {failedQueueCount > 0 && (
+                            <span
+                              data-testid="jobs-mobile-nav-failed-badge"
+                              aria-label={`${failedQueueCount} failed job${failedQueueCount === 1 ? '' : 's'} needing attention`}
+                              className="inline-flex min-w-[1.25rem] items-center justify-center rounded-full bg-danger px-1.5 py-0.5 text-[11px] font-semibold leading-none text-white tabular-nums"
+                            >
+                              {failedQueueCount > 99 ? '99+' : failedQueueCount}
+                            </span>
+                          )}
+                        </span>
+                      </NavLink>
+                    )}
+                    <NavLink to="/people" className={({ isActive }) => `block ${navItemClass({ isActive })}`}>
+                      People
+                    </NavLink>
+                    {showVoicesLink && (
+                      <NavLink to="/voices" className={({ isActive }) => `block ${navItemClass({ isActive })}`}>
+                        Voices
                       </NavLink>
                     )}
                     {showConfigLink && (
@@ -400,6 +455,38 @@ function AppShell() {
               }
             />
           )}
+          {showVoicesLink && (
+            <Route
+              path="/voices"
+              element={
+                <PageTransitionFrame key="voices" transitionKey="voices">
+                  <Suspense fallback={null}>
+                    <VoicesPage />
+                  </Suspense>
+                </PageTransitionFrame>
+              }
+            />
+          )}
+          <Route
+            path="/people"
+            element={
+              <PageTransitionFrame key="people" transitionKey="people">
+                <Suspense fallback={null}>
+                  <PeoplePage />
+                </Suspense>
+              </PageTransitionFrame>
+            }
+          />
+          <Route
+            path="/people/:identityId"
+            element={
+              <PageTransitionFrame key="person" transitionKey="person">
+                <Suspense fallback={null}>
+                  <PersonPage />
+                </Suspense>
+              </PageTransitionFrame>
+            }
+          />
           {showConfigLink && (
             <Route
               path="/config"

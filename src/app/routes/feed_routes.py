@@ -284,6 +284,7 @@ def _build_feed_settings_updates(
         ("enable_llm_chapter_fallback_tagging", True),
         ("chapter_full_block_text", True),
         ("auto_whitelist_new_episodes_override", True),
+        ("voiceprints_enabled", True),
         ("enable_profanity_bleeping", False),
         ("confirm_whisperx_endpoint", False),
     ):
@@ -1355,6 +1356,7 @@ def _serialize_feed(
         "self_promo_action": getattr(feed, "self_promo_action", None),
         "cross_promo_action": getattr(feed, "cross_promo_action", None),
         "ad_detection_hint": getattr(feed, "ad_detection_hint", None),
+        "voiceprints_enabled": getattr(feed, "voiceprints_enabled", None),
         "enable_profanity_bleeping": bool(
             getattr(feed, "enable_profanity_bleeping", False)
         ),

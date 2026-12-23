@@ -22,6 +22,24 @@ WRITER_DIFFERENTIAL_CASES = (
         "semantics": "path_recovery_and_requeue",
     },
     {
+        "case_id": "cleanup_missing_audio_paths_clears_dismissed_at",
+        "operation": "action",
+        "action": "cleanup_missing_audio_paths",
+        "owner": "cleanup_missing_audio_paths",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_missing_audio_paths_action",
+        "semantics": "reset_in_place_clears_dismissed_at",
+    },
+    {
+        "case_id": "cleanup_missing_audio_paths_lost_original_keeps_finished_job",
+        "operation": "action",
+        "action": "cleanup_missing_audio_paths",
+        "owner": "cleanup_missing_audio_paths",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_missing_audio_paths_action",
+        "semantics": "lost_original_does_not_requeue_finished_episode",
+    },
+    {
         "case_id": "cleanup_missing_audio_paths_legacy_title_candidate",
         "operation": "action",
         "action": "cleanup_missing_audio_paths",
@@ -84,6 +102,15 @@ WRITER_DIFFERENTIAL_CASES = (
         "source": "src/app/writer/actions/cleanup.py:clear_post_processing_data_action",
     },
     {
+        "case_id": "cleanup_clear_all_processing_data_preserve_unprocessed",
+        "operation": "action",
+        "action": "clear_post_processing_data",
+        "owner": "clear_post_processing_data",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:clear_post_processing_data_action",
+        "semantics": "preserve_unprocessed_audio_path_on_reprocess",
+    },
+    {
         "case_id": "cleanup_clear_all_missing_post",
         "operation": "action",
         "action": "clear_post_processing_data",
@@ -101,6 +128,15 @@ WRITER_DIFFERENTIAL_CASES = (
         "owner": "clear_post_processing_data_keep_transcript",
         "owner_group": "cleanup",
         "source": "src/app/writer/actions/cleanup.py:clear_post_processing_data_keep_transcript_action",
+    },
+    {
+        "case_id": "cleanup_clear_outputs_keep_transcript_preserve_unprocessed",
+        "operation": "action",
+        "action": "clear_post_processing_data_keep_transcript",
+        "owner": "clear_post_processing_data_keep_transcript",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:clear_post_processing_data_keep_transcript_action",
+        "semantics": "preserve_unprocessed_audio_path_on_keep_transcript_reprocess",
     },
     {
         "case_id": "cleanup_clear_outputs_keep_transcript_missing_post",
@@ -212,6 +248,63 @@ WRITER_DIFFERENTIAL_CASES = (
         "source": "src/app/writer/actions/cleanup.py:prepare_post_for_auto_retry_action",
         "semantics": "directory_candidates_are_not_unlinked",
     },
+    {
+        "case_id": "cleanup_original_audio_only",
+        "operation": "action",
+        "action": "cleanup_original_audio_only",
+        "owner": "cleanup_original_audio_only",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_original_audio_only_action",
+        "semantics": "unlink_original_audio_keep_processed_and_metadata",
+    },
+    {
+        "case_id": "cleanup_original_audio_only_skips_failed_job",
+        "operation": "action",
+        "action": "cleanup_original_audio_only",
+        "owner": "cleanup_original_audio_only",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_original_audio_only_action",
+        "semantics": "non_completed_latest_job_is_untouched",
+    },
+    {
+        "case_id": "cleanup_original_audio_only_ignores_later_skipped_job",
+        "operation": "action",
+        "action": "cleanup_original_audio_only",
+        "owner": "cleanup_original_audio_only",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_original_audio_only_action",
+        "semantics": "later_skipped_job_does_not_protect_completed_original",
+    },
+    {
+        "case_id": "cleanup_original_audio_only_keeps_failed_before_skipped_job",
+        "operation": "action",
+        "action": "cleanup_original_audio_only",
+        "owner": "cleanup_original_audio_only",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_original_audio_only_action",
+        "semantics": "failed_job_before_skipped_job_is_untouched",
+    },
+    {
+        "case_id": "cleanup_original_audio_only_undeletable_path",
+        "operation": "action",
+        "action": "cleanup_original_audio_only",
+        "owner": "cleanup_original_audio_only",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_original_audio_only_action",
+        "semantics": "failed_delete_keeps_the_path",
+        "expect_success": False,
+    },
+    {
+        "case_id": "cleanup_original_audio_only_missing_post",
+        "operation": "action",
+        "action": "cleanup_original_audio_only",
+        "owner": "cleanup_original_audio_only",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_original_audio_only_action",
+        "semantics": "missing_post_rejected_without_effects",
+        "expect_success": False,
+        "missing_record": True,
+    },
 )
 
 _POST_ID = 301
@@ -281,6 +374,7 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
     stale_processed = backend.data_srv / "intentionally-missing-processed.mp3"
     if case_id in {
         "cleanup_missing_audio_paths_recover_and_requeue",
+        "cleanup_missing_audio_paths_clears_dismissed_at",
         "cleanup_missing_audio_paths_llm_feed_ignores_unrecorded_file",
     }:
         # Rust and Python both search the sanitized feed directory for a
@@ -289,6 +383,9 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
         derived_path.write_bytes(b"recoverable derived processed audio\n")
         input_value = str(missing_input)
         processed_value = str(stale_processed)
+    elif case_id == "cleanup_missing_audio_paths_lost_original_keeps_finished_job":
+        input_value = str(missing_input)
+        processed_value = str(processed_path)
     elif case_id == "cleanup_missing_audio_paths_legacy_title_candidate":
         legacy_path = srv_root / "Parity feed one" / "Integral duration episode.mp3"
         legacy_path.parent.mkdir(parents=True, exist_ok=True)
@@ -326,6 +423,12 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
         processed_path.unlink(missing_ok=True)
         input_value = str(input_path)
         processed_value = str(processed_path)
+    elif case_id == "cleanup_original_audio_only_undeletable_path":
+        # Neither writer can unlink a directory, whatever user runs the tests.
+        input_path.unlink(missing_ok=True)
+        input_path.mkdir()
+        input_value = str(input_path)
+        processed_value = str(processed_path)
     elif case_id == "cleanup_processed_post_files_only_skips_directories":
         input_path.unlink(missing_ok=True)
         input_path.mkdir()
@@ -359,6 +462,7 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
             connection.execute("UPDATE post SET whitelisted=0 WHERE id=?", (_POST_ID,))
         if case_id in {
             "cleanup_missing_audio_paths_recover_and_requeue",
+            "cleanup_missing_audio_paths_clears_dismissed_at",
             "cleanup_missing_audio_paths_legacy_title_candidate",
         }:
             # Unrecorded files are adopted only outside LLM ad detection.
@@ -411,20 +515,57 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
         )
         if case_id in {
             "cleanup_missing_audio_paths_recover_and_requeue",
+            "cleanup_missing_audio_paths_clears_dismissed_at",
             "cleanup_missing_audio_paths_legacy_title_candidate",
             "cleanup_missing_audio_paths_llm_feed_ignores_unrecorded_file",
             "cleanup_missing_audio_paths_preserves_valid_paths",
+            "cleanup_original_audio_only_skips_failed_job",
+            "cleanup_original_audio_only_keeps_failed_before_skipped_job",
         }:
             connection.execute(
                 """UPDATE processing_job SET status='failed',current_step=4,
                    step_name='Failed',error_message='missing output',started_at=?,
-                   completed_at=?,created_at=?,stage_history='[]'
+                   completed_at=?,created_at=?,dismissed_at=?,stage_history='[]'
+                   WHERE id='00000000-0000-0000-0000-000000000403'""",
+                (
+                    "2026-01-02 03:04:05.000000",
+                    "2026-01-02 03:04:06.000000",
+                    "2999-01-02 03:04:07.000000",
+                    (
+                        "2026-01-02 03:05:00.000000"
+                        if case_id == "cleanup_missing_audio_paths_clears_dismissed_at"
+                        else None
+                    ),
+                ),
+            )
+        if case_id in {
+            "cleanup_missing_audio_paths_lost_original_keeps_finished_job",
+            "cleanup_original_audio_only",
+            "cleanup_original_audio_only_ignores_later_skipped_job",
+            "cleanup_original_audio_only_undeletable_path",
+        }:
+            connection.execute(
+                """UPDATE processing_job SET status='completed',current_step=4,
+                   step_name='Complete',progress_percentage=100.0,
+                   error_message=NULL,started_at=?,completed_at=?,created_at=?
                    WHERE id='00000000-0000-0000-0000-000000000403'""",
                 (
                     "2026-01-02 03:04:05.000000",
                     "2026-01-02 03:04:06.000000",
                     "2999-01-02 03:04:07.000000",
                 ),
+            )
+        if case_id in {
+            "cleanup_original_audio_only_ignores_later_skipped_job",
+            "cleanup_original_audio_only_keeps_failed_before_skipped_job",
+        }:
+            connection.executescript(
+                """CREATE TEMP TABLE later_job AS SELECT * FROM processing_job
+                   WHERE id='00000000-0000-0000-0000-000000000403';
+                   UPDATE later_job SET id='parity-later-skipped-job',status='skipped',
+                   created_at='2999-02-02 03:04:07.000000';
+                   INSERT INTO processing_job SELECT * FROM later_job;
+                   DROP TABLE later_job;"""
             )
         if case_id == "cleanup_missing_audio_paths_preserves_active_job":
             updated = connection.execute(
@@ -482,7 +623,15 @@ def build_writer_cleanup_case(
 
     action = case["action"]
     post_id = pair.manifest.missing_post_id if case.get("missing_record") else _POST_ID
-    params = {} if action == "cleanup_missing_audio_paths" else {"post_id": post_id}
+    if action == "cleanup_missing_audio_paths":
+        params: dict[str, Any] = {}
+    elif case_id in {
+        "cleanup_clear_all_processing_data_preserve_unprocessed",
+        "cleanup_clear_outputs_keep_transcript_preserve_unprocessed",
+    }:
+        params = {"post_id": post_id, "preserve_unprocessed": True}
+    else:
+        params = {"post_id": post_id}
     operation = {
         "operation": "action",
         "action": action,
@@ -691,6 +840,9 @@ def assert_writer_cleanup_parity(  # noqa: PLR0912 - action-specific parity bran
                 input_path, processed_path, _ = _paths_for_assertion(backend)
                 assert input_path.is_file()
                 assert not processed_path.exists()
+        elif case_id == "cleanup_original_audio_only_undeletable_path":
+            for backend in (pair.python, pair.rust):
+                assert (backend.data_in / _INPUT_NAME).is_dir()
         else:
             # Missing-record validation must fail before touching fixture files.
             for backend in (pair.python, pair.rust):
@@ -789,6 +941,11 @@ def assert_writer_cleanup_parity(  # noqa: PLR0912 - action-specific parity bran
         assert latest["status"] == "pending"
         assert latest["current_step"] == 0
         assert latest["step_name"] == "Not started"
+    elif case_id == "cleanup_missing_audio_paths_clears_dismissed_at":
+        assert observation["python_data"] == 1
+        latest = max(python_jobs, key=lambda row: row["created_at"])
+        assert latest["status"] == "pending"
+        assert latest["dismissed_at"] is None
     elif case_id == "cleanup_missing_audio_paths_legacy_title_candidate":
         assert observation["python_data"] == 1
         assert python_post["unprocessed_audio_path"] is None
@@ -944,6 +1101,51 @@ def assert_writer_cleanup_parity(  # noqa: PLR0912 - action-specific parity bran
         assert python_jobs
         _assert_files_only_deleted(pair.python)
         _assert_files_only_deleted(pair.rust)
+    elif case_id == "cleanup_clear_all_processing_data_preserve_unprocessed":
+        assert observation["python_data"] == {"post_id": _POST_ID}
+        assert python_post["unprocessed_audio_path"].endswith(_INPUT_NAME)
+        assert python_post["processed_audio_path"] is None
+        assert not [row for row in python_transcripts if row["post_id"] == _POST_ID]
+        assert not python_jobs
+    elif case_id == "cleanup_clear_outputs_keep_transcript_preserve_unprocessed":
+        assert observation["python_data"] == {"post_id": _POST_ID}
+        assert python_post["unprocessed_audio_path"].endswith(_INPUT_NAME)
+        assert python_post["processed_audio_path"] is None
+        assert [row for row in python_transcripts if row["post_id"] == _POST_ID] == (
+            python_transcripts_for_post_before
+        )
+        assert not python_jobs
+    elif case_id in {
+        "cleanup_original_audio_only",
+        "cleanup_original_audio_only_ignores_later_skipped_job",
+    }:
+        assert observation["python_data"] == {"post_id": _POST_ID}
+        assert python_post["whitelisted"] in (True, 1)
+        assert python_post["unprocessed_audio_path"] is None
+        assert python_post["processed_audio_path"].endswith(
+            "cleanup-parity-processed.mp3"
+        )
+        assert python_post["duration"] == 123.5
+        assert [row for row in python_transcripts if row["post_id"] == _POST_ID]
+        assert python_model_calls
+        assert python_jobs
+        for backend in (pair.python, pair.rust):
+            input_path, processed_path, _ = _paths_for_assertion(backend)
+            assert not input_path.exists()
+            assert processed_path.is_file()
+    elif case_id in {
+        "cleanup_original_audio_only_skips_failed_job",
+        "cleanup_original_audio_only_keeps_failed_before_skipped_job",
+    }:
+        assert observation["python_data"] == {"post_id": _POST_ID}
+        assert python_post["unprocessed_audio_path"].endswith(_INPUT_NAME)
+        assert python_post["processed_audio_path"].endswith(
+            "cleanup-parity-processed.mp3"
+        )
+        for backend in (pair.python, pair.rust):
+            input_path, processed_path, _ = _paths_for_assertion(backend)
+            assert input_path.is_file()
+            assert processed_path.is_file()
     elif case_id == "cleanup_processed_post_files_only_skips_directories":
         assert observation["python_data"] == {"post_id": _POST_ID}
         assert python_post["whitelisted"] in (False, 0)

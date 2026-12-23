@@ -535,3 +535,51 @@ class TestWhisperRuntimeOverlay:
                 assert runtime_config.whisper.max_retries == 5
             finally:
                 runtime_config.whisper = original_whisper
+
+    def test_original_audio_retention_days_env_overlay_and_api_authority(
+        self, app: Any, monkeypatch: Any
+    ) -> None:
+        """Verify ORIGINAL_AUDIO_RETENTION_DAYS overlays runtime config, reports
+        read-only override metadata, and is stripped from PUT /api/config."""
+        from app.routes.config_routes import (
+            _build_env_override_metadata,
+            _strip_env_overridden_fields,
+        )
+
+        monkeypatch.setenv("ORIGINAL_AUDIO_RETENTION_DAYS", "14")
+
+        with app.app_context():
+            from app.config_store import hydrate_runtime_config_inplace
+            from app.runtime_config import config as runtime_config
+
+            prev = runtime_config.original_audio_retention_days
+            try:
+                _create_default_settings()
+                hydrate_runtime_config_inplace()
+
+                # Runtime reflects env var; DB remains at default 0.
+                assert runtime_config.original_audio_retention_days == 14
+                app_s = db.session.get(AppSettings, 1)
+                assert app_s is not None
+                assert app_s.original_audio_retention_days == 0
+
+                overrides = _build_env_override_metadata({})
+                assert overrides["app.original_audio_retention_days"] == {
+                    "env_var": "ORIGINAL_AUDIO_RETENTION_DAYS",
+                    "read_only": True,
+                    "value": "14",
+                }
+
+                cleaned, stripped = _strip_env_overridden_fields(
+                    {
+                        "app": {
+                            "original_audio_retention_days": 3,
+                            "post_cleanup_retention_days": 10,
+                        }
+                    }
+                )
+                assert stripped == ["app.original_audio_retention_days"]
+                assert "original_audio_retention_days" not in cleaned["app"]
+                assert cleaned["app"]["post_cleanup_retention_days"] == 10
+            finally:
+                runtime_config.original_audio_retention_days = prev

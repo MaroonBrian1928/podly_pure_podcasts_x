@@ -1,19 +1,31 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { jobsApi } from '../services/api';
 import type {
   CleanupPreview,
+  FailedJobItem,
   Job,
   JobManagerRun,
   JobManagerStatus,
 } from '../types';
 import { JobProgressBar } from '../components/JobProgress';
-import { formatBackendDateTime } from '../utils/datetime';
+import {
+  backendDateMs,
+  formatBackendDateTime,
+  formatEstimatedDuration,
+  formatEtaTime,
+} from '../utils/datetime';
 import { useCascade } from '../hooks/useCascade';
 import { JobCard } from '../components/jobs/JobCard';
+import { NeedsAttentionSection } from '../components/jobs/NeedsAttentionSection';
 import {
   reconcileJobs,
   reconcileValue,
 } from '../components/jobs/reconcile';
+
+const FAILED_QUEUE_PAGE_SIZE = 50;
+const FAILED_QUEUE_MAX_PAGE_LIMIT = 200;
+const RETRY_ALL_CAP = 100;
 
 function RunStat({ label, value }: { label: string; value: number }) {
   return (
@@ -27,7 +39,23 @@ function RunStat({ label, value }: { label: string; value: number }) {
 const formatDateTime = formatBackendDateTime;
 
 export default function JobsPage() {
+  const queryClient = useQueryClient();
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [failedQueue, setFailedQueue] = useState<FailedJobItem[]>([]);
+  const [failedQueueTotal, setFailedQueueTotal] = useState(0);
+  const [failedQueueLoadingMore, setFailedQueueLoadingMore] = useState(false);
+  const [failedQueueError, setFailedQueueError] = useState<string | null>(null);
+  const [failedQueueNotice, setFailedQueueNotice] = useState<string | null>(null);
+  const failedQueueLimitRef = useRef<number>(FAILED_QUEUE_PAGE_SIZE);
+  // Only the response of the latest version may be shown; a newer request, a
+  // retry or a dismiss raises it.
+  const failedQueueVersionRef = useRef(0);
+  const failedQueueRequestRef = useRef<Promise<void> | null>(null);
+  const failedQueueReloadRef = useRef(false);
+  const [retryingJobs, setRetryingJobs] = useState<Set<string>>(new Set());
+  const [dismissingJobs, setDismissingJobs] = useState<Set<string>>(new Set());
+  const [retryingAll, setRetryingAll] = useState(false);
+  const [dismissingAll, setDismissingAll] = useState(false);
   const [managerStatus, setManagerStatus] = useState<JobManagerStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -36,6 +64,7 @@ export default function JobsPage() {
   const [cancellingJobs, setCancellingJobs] = useState<Set<string>>(new Set());
   const [cancellingQueued, setCancellingQueued] = useState(false);
   const previousHasActiveWork = useRef<boolean>(false);
+  const previousTerminalCount = useRef<number | undefined>(undefined);
   const [cleanupPreview, setCleanupPreview] = useState<CleanupPreview | null>(null);
   const [cleanupLoading, setCleanupLoading] = useState(false);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
@@ -54,6 +83,116 @@ export default function JobsPage() {
       setStatusError('Failed to load manager status');
     }
   }, []);
+
+  const fetchFailedQueue = useCallback(async (isCurrent: () => boolean) => {
+    try {
+      const targetCount = Math.max(FAILED_QUEUE_PAGE_SIZE, failedQueueLimitRef.current);
+      const collected: FailedJobItem[] = [];
+      const seen = new Set<string>();
+      let offset = 0;
+      let total = 0;
+
+      while (collected.length < targetCount) {
+        const chunkLimit = Math.min(FAILED_QUEUE_MAX_PAGE_LIMIT, targetCount - collected.length);
+        const data = await jobsApi.getFailedJobs(chunkLimit, offset);
+        if (!isCurrent()) return;
+        const chunk = Array.isArray(data?.items) ? data.items : [];
+        total = typeof data?.total === 'number' ? data.total : offset + chunk.length;
+        for (const item of chunk) {
+          if (!seen.has(item.job_id)) {
+            seen.add(item.job_id);
+            collected.push(item);
+          }
+        }
+        offset += chunk.length;
+        if (chunk.length < chunkLimit || offset >= total) {
+          break;
+        }
+      }
+
+      if (total === 0) {
+        failedQueueLimitRef.current = FAILED_QUEUE_PAGE_SIZE;
+      }
+      setFailedQueue(prev => reconcileValue(prev, collected));
+      setFailedQueueTotal(total);
+      queryClient.setQueryData(['jobs', 'failed-count'], { count: total });
+      setFailedQueueError(null);
+    } catch (e) {
+      if (!isCurrent()) return;
+      console.error('Failed to load failed jobs queue:', e);
+      setFailedQueueError('Failed to load failed episodes');
+    }
+  }, [queryClient]);
+
+  const discardFailedQueueResponses = useCallback(() => {
+    failedQueueVersionRef.current += 1;
+    failedQueueRequestRef.current = null;
+    failedQueueReloadRef.current = false;
+  }, []);
+
+  // Runs one queue request, then the refresh that was asked for meanwhile.
+  const runFailedQueueRequest = useCallback(
+    (request: (isCurrent: () => boolean) => Promise<void>): Promise<void> => {
+      failedQueueVersionRef.current += 1;
+      const version = failedQueueVersionRef.current;
+      const isCurrent = () => failedQueueVersionRef.current === version;
+      const run = async () => {
+        await request(isCurrent);
+        while (isCurrent() && failedQueueReloadRef.current) {
+          failedQueueReloadRef.current = false;
+          await fetchFailedQueue(isCurrent);
+        }
+        if (isCurrent()) failedQueueRequestRef.current = null;
+      };
+      const running = run();
+      failedQueueRequestRef.current = running;
+      return running;
+    },
+    [fetchFailedQueue]
+  );
+
+  const loadFailedQueue = useCallback((): Promise<void> => {
+    if (failedQueueRequestRef.current) {
+      failedQueueReloadRef.current = true;
+      return failedQueueRequestRef.current;
+    }
+    return runFailedQueueRequest(fetchFailedQueue);
+  }, [fetchFailedQueue, runFailedQueueRequest]);
+
+  const fetchMoreFailedQueue = useCallback(async (isCurrent: () => boolean) => {
+    setFailedQueueLoadingMore(true);
+    try {
+      const data = await jobsApi.getFailedJobs(FAILED_QUEUE_PAGE_SIZE, failedQueue.length);
+      if (!isCurrent()) return;
+      const nextItems = Array.isArray(data?.items) ? data.items : [];
+      const total = typeof data?.total === 'number' ? data.total : failedQueue.length + nextItems.length;
+      const nextLoadedCount = failedQueue.length + nextItems.length;
+      failedQueueLimitRef.current = Math.max(
+        failedQueueLimitRef.current,
+        nextLoadedCount
+      );
+      setFailedQueue(prev => {
+        const seen = new Set(prev.map(item => item.job_id));
+        const appended = nextItems.filter(item => !seen.has(item.job_id));
+        return [...prev, ...appended];
+      });
+      setFailedQueueTotal(total);
+      queryClient.setQueryData(['jobs', 'failed-count'], { count: total });
+      setFailedQueueError(null);
+    } catch (e) {
+      if (!isCurrent()) return;
+      console.error('Failed to load more failed jobs:', e);
+      setFailedQueueError('Failed to load more failed episodes');
+    } finally {
+      setFailedQueueLoadingMore(false);
+    }
+  }, [failedQueue.length, queryClient]);
+
+  const loadMoreFailedQueue = useCallback((): Promise<void> => {
+    // The refresh this supersedes still has to happen.
+    if (failedQueueRequestRef.current) failedQueueReloadRef.current = true;
+    return runFailedQueueRequest(fetchMoreFailedQueue);
+  }, [fetchMoreFailedQueue, runFailedQueueRequest]);
 
   const loadActive = useCallback(async () => {
     setLoading(true);
@@ -113,14 +252,146 @@ export default function JobsPage() {
   }, []);
 
   const refresh = useCallback(async () => {
-    await loadStatus();
-    if (mode === 'active') {
-      await loadActive();
-    } else {
-      await loadAll();
+    await Promise.all([
+      loadStatus(),
+      loadFailedQueue(),
+      mode === 'active' ? loadActive() : loadAll(),
+      loadCleanupPreview(),
+    ]);
+  }, [mode, loadActive, loadAll, loadStatus, loadFailedQueue, loadCleanupPreview]);
+
+  const retryFailedJob = useCallback(
+    async (item: FailedJobItem) => {
+      setRetryingJobs(prev => new Set(prev).add(item.job_id));
+      setFailedQueueError(null);
+      setFailedQueueNotice(null);
+      try {
+        const result = await jobsApi.retryFailedJob(item.job_id);
+        discardFailedQueueResponses();
+        if (result.status !== 'started' && result.status !== 'running') {
+          setFailedQueueNotice(
+            `Not retried: ${item.post_title || item.post_guid} · ${result.message || result.status}`
+          );
+        }
+        await refresh();
+      } catch (e) {
+        console.error('Failed to retry job:', e);
+        setFailedQueueError(
+          `Failed to retry "${item.post_title || item.post_guid}": ${
+            e instanceof Error ? e.message : 'Unknown error'
+          }`
+        );
+      } finally {
+        setRetryingJobs(prev => {
+          const next = new Set(prev);
+          next.delete(item.job_id);
+          return next;
+        });
+      }
+    },
+    [discardFailedQueueResponses, refresh]
+  );
+
+  const dismissFailedJob = useCallback(
+    async (jobId: string) => {
+      setDismissingJobs(prev => new Set(prev).add(jobId));
+      setFailedQueueError(null);
+      setFailedQueueNotice(null);
+      try {
+        await jobsApi.dismissJob(jobId);
+        discardFailedQueueResponses();
+        await refresh();
+      } catch (e) {
+        console.error('Failed to dismiss job:', e);
+        setFailedQueueError(
+          `Failed to dismiss job: ${e instanceof Error ? e.message : 'Unknown error'}`
+        );
+      } finally {
+        setDismissingJobs(prev => {
+          const next = new Set(prev);
+          next.delete(jobId);
+          return next;
+        });
+      }
+    },
+    [discardFailedQueueResponses, refresh]
+  );
+
+  const retryAllFailedJobs = useCallback(async () => {
+    const count = Math.max(failedQueueTotal, failedQueue.length);
+    if (failedQueue.length === 0) {
+      return;
     }
-    await loadCleanupPreview();
-  }, [mode, loadActive, loadAll, loadStatus, loadCleanupPreview]);
+    const newest = failedQueue[0];
+    const cutoff = {
+      before_at: newest.failed_at ?? newest.completed_at ?? newest.created_at,
+      before_job_id: newest.job_id,
+      limit: RETRY_ALL_CAP,
+    };
+    const confirmMessage =
+      count > RETRY_ALL_CAP
+        ? `Retry up to ${RETRY_ALL_CAP} of ${count} failed episodes?`
+        : `Retry all ${count} failed episode${count === 1 ? '' : 's'}?`;
+    if (!window.confirm(confirmMessage)) {
+      return;
+    }
+    setRetryingAll(true);
+    setFailedQueueError(null);
+    setFailedQueueNotice(null);
+    try {
+      const result = await jobsApi.retryAllFailedJobs(cutoff);
+      discardFailedQueueResponses();
+      const failed = result.could_not_start ?? [];
+      const omitted = Math.max(0, result.could_not_start_count - failed.length);
+      const details = failed.map(item => `${item.post_guid}: ${item.reason}`).join('; ');
+      setFailedQueueNotice(
+        `${result.retried_count} retried, ${result.could_not_start_count} couldn't be started.${details ? ` ${details}` : ''}${omitted > 0 ? ` Plus ${omitted} more.` : ''}${result.remaining_count > 0 ? ` ${result.remaining_count} still in the queue.` : ''}`
+      );
+      await refresh();
+    } catch (e) {
+      console.error('Failed to retry all failed jobs:', e);
+      setFailedQueueError(
+        `Failed to retry all failed episodes: ${
+          e instanceof Error ? e.message : 'Unknown error'
+        }`
+      );
+    } finally {
+      setRetryingAll(false);
+    }
+  }, [discardFailedQueueResponses, failedQueue, failedQueueTotal, refresh]);
+
+  const dismissAllFailedJobs = useCallback(async () => {
+    const count = Math.max(failedQueueTotal, failedQueue.length);
+    if (failedQueue.length === 0) {
+      return;
+    }
+    const newest = failedQueue[0];
+    const cutoff = {
+      before_at: newest.failed_at ?? newest.completed_at ?? newest.created_at,
+      before_job_id: newest.job_id,
+    };
+    const confirmMessage = `Dismiss all ${count} failed episode${count === 1 ? '' : 's'}? This only hides these failures from Needs attention; future failures will still appear.`;
+    if (!window.confirm(confirmMessage)) {
+      return;
+    }
+    setDismissingAll(true);
+    setFailedQueueError(null);
+    setFailedQueueNotice(null);
+    try {
+      await jobsApi.dismissAllFailedJobs(cutoff);
+      discardFailedQueueResponses();
+      await refresh();
+    } catch (e) {
+      console.error('Failed to dismiss all failed jobs:', e);
+      setFailedQueueError(
+        `Failed to dismiss all failed episodes: ${
+          e instanceof Error ? e.message : 'Unknown error'
+        }`
+      );
+    } finally {
+      setDismissingAll(false);
+    }
+  }, [discardFailedQueueResponses, failedQueue, failedQueueTotal, refresh]);
 
   const cancelJob = useCallback(
     async (jobId: string) => {
@@ -216,58 +487,128 @@ export default function JobsPage() {
     }
   }, [refresh]);
 
-  useEffect(() => {
-    void loadStatus();
-    void loadActive();
-    void loadCleanupPreview();
-  }, [loadActive, loadStatus, loadCleanupPreview]);
+  const run: JobManagerRun | null = managerStatus?.run ?? null;
+  const hasActiveWork = run ? run.queued_jobs + run.running_jobs > 0 : false;
 
   useEffect(() => {
-    const queued = managerStatus?.run?.queued_jobs ?? 0;
-    const running = managerStatus?.run?.running_jobs ?? 0;
-    const hasActiveWork = queued + running > 0;
+    void loadStatus();
+    void loadFailedQueue();
+    void loadActive();
+    void loadCleanupPreview();
+  }, [loadActive, loadStatus, loadFailedQueue, loadCleanupPreview]);
+
+  useEffect(() => {
+    const runData = managerStatus?.run;
+    const terminalCount = runData
+      ? runData.completed_jobs + runData.failed_jobs + runData.skipped_jobs
+      : undefined;
+    if (
+      terminalCount !== undefined &&
+      previousTerminalCount.current !== undefined &&
+      terminalCount > previousTerminalCount.current
+    ) {
+      void loadFailedQueue();
+    }
+    previousTerminalCount.current = terminalCount;
+  }, [
+    managerStatus?.run,
+    loadFailedQueue,
+  ]);
+
+  useEffect(() => {
     if (!hasActiveWork) {
       return undefined;
     }
 
-    // Both endpoints prefer the Rust sidecar (read-only sqlite from a
-    // separate process), so polling doesn't pressure the Flask writer's
-    // connection pool. Keep them on the same brisk cadence so stage
-    // transitions and the manager counters stay in sync visually.
+    // `/api/job-manager/status` stays purely on the read-only Rust sidecar;
+    // `/api/jobs/active` and `/api/jobs/all` include estimates from the
+    // selected Rust or Python job listing path.
     const interval = setInterval(() => {
       void silentLoadJobs();
       void loadStatus();
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [
-    managerStatus?.run?.queued_jobs,
-    managerStatus?.run?.running_jobs,
-    loadStatus,
-    silentLoadJobs,
-  ]);
+  }, [hasActiveWork, loadStatus, silentLoadJobs]);
 
   useEffect(() => {
-    const queued = managerStatus?.run?.queued_jobs ?? 0;
-    const running = managerStatus?.run?.running_jobs ?? 0;
-    const hasActiveWork = queued + running > 0;
     if (!hasActiveWork && previousHasActiveWork.current) {
       void refresh();
     }
     previousHasActiveWork.current = hasActiveWork;
-  }, [managerStatus?.run?.queued_jobs, managerStatus?.run?.running_jobs, refresh]);
+  }, [hasActiveWork, refresh]);
 
-  const run: JobManagerRun | null = managerStatus?.run ?? null;
-  const hasActiveWork = run ? run.queued_jobs + run.running_jobs > 0 : false;
   const queuedJobsCount =
     run?.queued_jobs ?? jobs.filter(job => job.status === 'pending').length;
   const retentionDays = cleanupPreview?.retention_days ?? null;
   const cleanupDisabled = retentionDays === null || retentionDays <= 0;
   const cleanupEligibleCount = cleanupPreview?.count ?? 0;
 
+  // Derive the cumulative queue summary directly from the active jobs'
+  // server-computed estimates so `/api/job-manager/status` never runs a
+  // duplicate estimator pass on the same 1s tick. Because pending jobs arrive
+  // newest-first and the worker runs FIFO, the newest pending job carries the
+  // full-queue finish ETA even when pagination truncates older pending rows.
+  const queueSummary = useMemo(() => {
+    const active = Array.from(new Map(jobs.filter(
+      job =>
+        (job.status === 'running' || job.status === 'pending') &&
+        (job.estimated_remaining_seconds != null || job.eta_at != null || job.is_overrun),
+    ).map(job => [job.job_id, job] as const)).values());
+    if (active.length === 0) {
+      return null;
+    }
+    if (active.length === 1 && active[0].status === 'running' && active[0].is_overrun) {
+      return { overrunOnly: true as const, remainingText: '', etaTimeText: '', isRough: true };
+    }
+    let sumRemaining = 0;
+    let latestEtaIso: string | null = null;
+    let latestEtaMs = -Infinity;
+    let isRough = false;
+    for (const job of active) {
+      if (typeof job.estimated_remaining_seconds === 'number') {
+        sumRemaining += job.estimated_remaining_seconds;
+      }
+      const etaMs = backendDateMs(job.eta_at);
+      if (Number.isFinite(etaMs) && etaMs > latestEtaMs) {
+        latestEtaMs = etaMs;
+        latestEtaIso = job.eta_at ?? null;
+      }
+      if (job.estimate_basis === 'fallback' || job.is_overrun) {
+        isRough = true;
+      }
+    }
+    const wallRemaining = Number.isFinite(latestEtaMs)
+      ? Math.max(sumRemaining, Math.max(0, (latestEtaMs - Date.now()) / 1000))
+      : sumRemaining;
+    return {
+      overrunOnly: false as const,
+      remainingText: formatEstimatedDuration(wallRemaining),
+      etaTimeText: latestEtaIso ? formatEtaTime(latestEtaIso) : '',
+      isRough,
+    };
+  }, [jobs]);
+
   return (
     <div className="space-y-4">
       <h1 className="text-2xl font-semibold text-gray-900">Jobs</h1>
+      <NeedsAttentionSection
+        items={failedQueue}
+        total={failedQueueTotal}
+        loadingMore={failedQueueLoadingMore}
+        error={failedQueueError}
+        notice={failedQueueNotice}
+        retryingJobs={retryingJobs}
+        dismissingJobs={dismissingJobs}
+        retryingAll={retryingAll}
+        dismissingAll={dismissingAll}
+        onDismissNotice={() => { setFailedQueueNotice(null); }}
+        onRetry={(item) => { void retryFailedJob(item); }}
+        onDismiss={(jobId) => { void dismissFailedJob(jobId); }}
+        onRetryAll={() => { void retryAllFailedJobs(); }}
+        onDismissAll={() => { void dismissAllFailedJobs(); }}
+        onLoadMore={() => { void loadMoreFailedQueue(); }}
+      />
       <div className="rounded-lg border border-gray-200 bg-surface p-4 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -280,6 +621,39 @@ export default function JobsPage() {
                 : 'Jobs Manager has not started yet.'}
             </p>
           </div>
+          {queueSummary ? (
+            <div
+              className="flex flex-wrap items-center gap-2 rounded-md border border-gray-200 bg-gray-50 px-3 py-1.5 text-xs text-gray-800"
+              data-testid="queue-eta-summary"
+            >
+              {queueSummary.overrunOnly ? (
+                <span className="text-amber-700">Taking longer than usual</span>
+              ) : (
+                <>
+                  <span className="text-gray-600">Queue total:</span>
+                  <span className="font-mono font-medium tabular-nums text-gray-900">
+                    {queueSummary.remainingText}
+                  </span>
+                  {queueSummary.etaTimeText ? (
+                    <>
+                      <span className="text-gray-400" aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums text-gray-900">
+                        ETA {queueSummary.etaTimeText}
+                      </span>
+                    </>
+                  ) : null}
+                  {queueSummary.isRough ? (
+                    <span
+                      className="inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
+                      title="Rough estimate — at least one queued job lacks history or episode duration"
+                    >
+                      rough
+                    </span>
+                  ) : null}
+                </>
+              )}
+            </div>
+          ) : null}
         </div>
 
         {statusError && (

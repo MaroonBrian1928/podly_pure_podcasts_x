@@ -8,7 +8,10 @@ from .discord_routes import discord_bp
 from .feed_routes import feed_bp
 from .jobs_routes import jobs_bp
 from .main_routes import main_bp
+from .people_routes import people_bp
 from .post_routes import post_bp
+from .speaker_search_routes import speaker_search_bp
+from .voices_routes import voices_bp
 from .wrapped_routes import wrapped_bp
 
 
@@ -23,4 +26,7 @@ def register_routes(app: Flask) -> None:
     app.register_blueprint(billing_bp)
     app.register_blueprint(discord_bp)
     app.register_blueprint(costs_bp)
+    app.register_blueprint(voices_bp)
     app.register_blueprint(wrapped_bp)
+    app.register_blueprint(people_bp)
+    app.register_blueprint(speaker_search_bp)

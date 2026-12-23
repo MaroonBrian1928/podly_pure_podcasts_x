@@ -2,6 +2,8 @@ import logging
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
+
 from app.notifications import NotificationService
 
 
@@ -179,6 +181,40 @@ def test_notify_success_skipped_when_toggle_off():
             post_guid="g", post_title="t", feed_title="f", ad_windows_count=None
         )
     apprise_cls.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("on_success", "on_failure", "sent"),
+    [
+        (True, False, True),
+        (False, True, True),
+        (True, True, True),
+        (False, False, False),
+    ],
+)
+def test_notify_chapters_not_written(on_success, on_failure, sent):
+    service = NotificationService(
+        config=_config(
+            _settings(notify_on_success=on_success, notify_on_failure=on_failure)
+        )
+    )
+    fake = mock.MagicMock()
+    fake.add.return_value = True
+    fake.notify.return_value = True
+    with mock.patch("apprise.Apprise", return_value=fake):
+        service.notify_chapters_not_written(
+            post_guid="g",
+            post_title="Ep 1",
+            feed_title="Feed",
+            ad_windows_count=3,
+            error_message="boom",
+        )
+    assert fake.notify.call_count == int(sent)
+    if sent:
+        _, kwargs = fake.notify.call_args
+        assert kwargs["title"] == '⚠️ Podly: "Ep 1" processed, chapters not written'
+        assert "Ad segments removed: 3" in kwargs["body"]
+        assert "Error: boom" in kwargs["body"]
 
 
 def test_notify_rust_fallback_sends_every_time_no_suppression():

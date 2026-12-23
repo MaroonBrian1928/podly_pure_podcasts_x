@@ -108,6 +108,9 @@ class Feed(db.Model):  # type: ignore[name-defined, misc]
     cross_promo_action = db.Column(db.Text, nullable=True)
     # Free-text notes about the show, added to the ad-detection prompt.
     ad_detection_hint = db.Column(db.Text, nullable=True)
+    # Speaker voiceprints for this show; NULL inherits the global
+    # WHISPER_REMOTE_SPEAKER_EMBEDDINGS setting.
+    voiceprints_enabled = db.Column(db.Boolean, nullable=True)
     auto_whitelist_new_episodes_override = db.Column(db.Boolean, nullable=True)
     enable_profanity_bleeping = db.Column(db.Boolean, nullable=False, default=False)
     confirm_whisperx_endpoint = db.Column(db.Boolean, nullable=False, default=False)
@@ -201,6 +204,10 @@ class Post(db.Model):  # type: ignore[name-defined, misc]
         db.UniqueConstraint(
             "feed_id", "download_url", name="uq_post_feed_id_download_url"
         ),
+        # Non-unique index on guid: uq_post_feed_id_guid leads with feed_id, so
+        # lookups by guid alone (status polls, whitelist toggles, job joins on
+        # post_guid) would otherwise full-scan the post table.
+        db.Index("ix_post_guid", "guid"),
     )
 
     def audio_len_bytes(self) -> int:
@@ -266,6 +273,87 @@ class AudioSegment(db.Model):  # type: ignore[name-defined, misc]
             f"<AudioSegment {self.id} P:{self.post_id} "
             f"L:{self.label} T:{self.start_time:.1f}-{self.end_time:.1f}>"
         )
+
+
+class SpeakerIdentity(db.Model):  # type: ignore[name-defined, misc]
+    __tablename__ = "speaker_identity"
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    name = db.Column(db.Text, unique=True, nullable=False)
+    created_at = db.Column(db.DateTime, default=_utc_now_naive, nullable=False)
+
+    voiceprints = db.relationship(
+        "SpeakerVoiceprint",
+        back_populates="identity",
+        lazy="dynamic",
+    )
+
+    def __repr__(self) -> str:
+        return f"<SpeakerIdentity {self.id} {self.name!r}>"
+
+
+class SpeakerVoiceprint(db.Model):  # type: ignore[name-defined, misc]
+    __tablename__ = "speaker_voiceprint"
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    post_id = db.Column(
+        db.Integer,
+        db.ForeignKey("post.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    speaker_label = db.Column(db.Text, nullable=False)
+    model = db.Column(db.Text, nullable=False)
+    space = db.Column(db.Text, nullable=False, index=True)
+    dim = db.Column(db.Integer, nullable=False)
+    embedding = db.Column(db.LargeBinary, nullable=False)
+    clean_seconds = db.Column(db.Float, nullable=True)
+    source = db.Column(db.String(16), nullable=False, default="server")
+    identity_id = db.Column(
+        db.Integer,
+        db.ForeignKey("speaker_identity.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    match_score = db.Column(db.Float, nullable=True)
+    match_status = db.Column(db.String(16), nullable=True)
+    created_at = db.Column(db.DateTime, default=_utc_now_naive, nullable=False)
+
+    post = db.relationship(
+        "Post",
+        backref=db.backref("voiceprints", lazy="dynamic", passive_deletes=True),
+    )
+    identity = db.relationship("SpeakerIdentity", back_populates="voiceprints")
+
+    __table_args__ = (
+        db.UniqueConstraint(
+            "post_id",
+            "speaker_label",
+            "model",
+            name="uq_speaker_voiceprint_post_label_model",
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<SpeakerVoiceprint {self.id} P:{self.post_id} "
+            f"L:{self.speaker_label} S:{self.match_status}>"
+        )
+
+
+class SpeakerVoiceprintRejection(db.Model):  # type: ignore[name-defined, misc]
+    __tablename__ = "speaker_voiceprint_rejection"
+
+    voiceprint_id = db.Column(
+        db.Integer,
+        db.ForeignKey("speaker_voiceprint.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    identity_id = db.Column(
+        db.Integer,
+        db.ForeignKey("speaker_identity.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
 
 
 class User(db.Model):  # type: ignore[name-defined, misc]
@@ -477,6 +565,10 @@ class ProcessingJob(db.Model):  # type: ignore[name-defined, misc]
     # post in response to a zero-ads + parse-error outcome, we never do it
     # again, even if the retry also hits a parse error.
     auto_retry_attempted = db.Column(db.Boolean, nullable=False, default=False)
+    # Timestamp when an admin dismissed this failed job from the "Needs
+    # attention" dead-letter queue. NULL means not dismissed. Stored as
+    # naive UTC to match the rest of the codebase's timestamp convention.
+    dismissed_at = db.Column(db.DateTime, nullable=True)
 
     # Relationships
     post = db.relationship(
@@ -719,6 +811,11 @@ class AppSettings(db.Model):  # type: ignore[name-defined, misc]
         db.Integer,
         nullable=True,
         default=DEFAULTS.APP_POST_CLEANUP_RETENTION_DAYS,
+    )
+    original_audio_retention_days = db.Column(
+        db.Integer,
+        nullable=False,
+        default=DEFAULTS.APP_ORIGINAL_AUDIO_RETENTION_DAYS,
     )
     number_of_episodes_to_whitelist_from_archive_of_new_feed = db.Column(
         db.Integer,

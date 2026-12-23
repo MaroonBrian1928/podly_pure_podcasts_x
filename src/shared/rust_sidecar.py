@@ -27,6 +27,10 @@ RUST_WORD_BOUNDARY_ENABLED_ENV = "PODLY_RUST_WORD_BOUNDARY_ENABLED"
 RUST_CHAPTER_FALLBACK_ENABLED_ENV = "PODLY_RUST_CHAPTER_FALLBACK_ENABLED"
 RUST_COSTS_ENABLED_ENV = "PODLY_RUST_COSTS_ENABLED"
 RUST_REPEAT_AD_ENABLED_ENV = "PODLY_RUST_REPEAT_AD_ENABLED"
+RUST_VOICEPRINT_MATCH_ENABLED_ENV = "PODLY_RUST_VOICEPRINT_MATCH_ENABLED"
+RUST_VOICEPRINT_GROUP_ENABLED_ENV = "PODLY_RUST_VOICEPRINT_GROUP_ENABLED"
+RUST_SPEAKERS_ENABLED_ENV = "PODLY_RUST_SPEAKERS_ENABLED"
+RUST_VOICES_CATALOGUE_ENABLED_ENV = "PODLY_RUST_VOICES_CATALOGUE_ENABLED"
 
 # Audio operations (cut/bleep/split) re-encode the full episode and, for
 # profanity bleeping, run one ffmpeg pass per 96-window chunk serially -- an
@@ -136,6 +140,178 @@ def rust_costs_enabled() -> bool:
 
 def rust_repeat_ad_enabled() -> bool:
     return env_flag_enabled(RUST_REPEAT_AD_ENABLED_ENV, RUST_DEFAULT_ENABLED)
+
+
+def rust_speakers_enabled() -> bool:
+    return env_flag_enabled(RUST_SPEAKERS_ENABLED_ENV, RUST_DEFAULT_ENABLED)
+
+
+def try_speakers(op: str, request: dict[str, Any], *, db_path: Path) -> Any | None:
+    """Run a read-only speaker-history query; None means use the Python path."""
+    if not rust_speakers_enabled():
+        return None
+
+    try:
+        payload = run_podly_tools(
+            [
+                "speakers",
+                op,
+                "--db",
+                str(db_path),
+                "--request-json",
+                json.dumps(request),
+            ]
+        )
+    except RustSidecarError:
+        LOGGER.exception("Rust speakers %s failed; falling back to Python behavior", op)
+        return None
+
+    if "result" not in payload:
+        LOGGER.error("Rust speakers %s returned invalid payload: %r", op, payload)
+        return None
+    return payload["result"]
+
+
+def try_match_voiceprints(
+    *,
+    db_path: Path,
+    post_id: int | None,
+    rematch_all: bool,
+    only_unassigned: bool,
+    auto_threshold: float,
+    review_threshold: float,
+    min_margin: float,
+) -> dict[str, Any] | None:
+    """Return Rust-computed decisions; the caller writes them through the writer."""
+    if not env_flag_enabled(RUST_VOICEPRINT_MATCH_ENABLED_ENV, RUST_DEFAULT_ENABLED):
+        return None
+    args = [
+        "voices",
+        "match",
+        "--db",
+        str(db_path),
+        "--auto-threshold",
+        str(auto_threshold),
+        "--review-threshold",
+        str(review_threshold),
+        "--min-margin",
+        str(min_margin),
+    ]
+    if post_id is not None:
+        args.extend(["--post-id", str(post_id)])
+    if rematch_all:
+        args.append("--rematch-all")
+    if only_unassigned:
+        args.append("--only-unassigned")
+    try:
+        payload = run_podly_tools(args)
+        decisions = payload.get("decisions")
+        counts = payload.get("counts")
+        if (
+            payload.get("engine") != "rust"
+            or not isinstance(decisions, list)
+            or not isinstance(counts, dict)
+        ):
+            raise RustSidecarError("voiceprint matcher returned an invalid payload")
+        if any(
+            not isinstance(item, dict)
+            or not {
+                "id",
+                "post_id",
+                "speaker_label",
+                "identity_id",
+                "identity_name",
+                "match_score",
+                "match_status",
+                "created_at",
+            }
+            <= item.keys()
+            or not isinstance(item["created_at"], str)
+            for item in decisions
+        ):
+            raise RustSidecarError("voiceprint matcher returned invalid decisions")
+        return payload
+    except RustSidecarError:
+        LOGGER.exception("Rust voiceprint matching failed; falling back to Python")
+        return None
+
+
+def try_group_unknown_voiceprints(
+    *, db_path: Path, threshold: float, centroid_floor: float | None = None
+) -> list[dict[str, Any]] | None:
+    """Rust grouping of unknown voiceprints; None means use the Python path.
+
+    Mirrors ``voiceprints.group_unknown_voiceprints`` over the rows the Voices
+    routes load (unknown status, joined to a post and feed).
+    """
+    if not env_flag_enabled(RUST_VOICEPRINT_GROUP_ENABLED_ENV, RUST_DEFAULT_ENABLED):
+        return None
+    from podcast_processor.voiceprints import default_unknown_group_centroid_floor
+
+    floor = (
+        default_unknown_group_centroid_floor()
+        if centroid_floor is None
+        else centroid_floor
+    )
+    try:
+        payload = run_podly_tools(
+            [
+                "voices",
+                "group",
+                "--db",
+                str(db_path),
+                "--threshold",
+                str(threshold),
+                f"--centroid-floor={floor}",
+            ]
+        )
+        groups = payload.get("groups")
+        if payload.get("engine") != "rust" or not isinstance(groups, list):
+            raise RustSidecarError("voiceprint grouping returned an invalid payload")
+        if any(
+            not isinstance(item, dict)
+            or not {"group_number", "space", "voiceprint_ids", "post_ids"}
+            <= item.keys()
+            for item in groups
+        ):
+            raise RustSidecarError("voiceprint grouping returned invalid groups")
+        return groups
+    except RustSidecarError:
+        LOGGER.exception("Rust voiceprint grouping failed; falling back to Python")
+        return None
+
+
+def try_render_voices_catalogue(
+    *, db_path: Path, request: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Rust `GET /api/voices` payload; None means use the Python path."""
+    if not env_flag_enabled(RUST_VOICES_CATALOGUE_ENABLED_ENV, RUST_DEFAULT_ENABLED):
+        return None
+    try:
+        payload = run_podly_tools(
+            [
+                "voices",
+                "catalogue",
+                "--db",
+                str(db_path),
+                "--request-json",
+                json.dumps(request),
+            ]
+        )
+        if (
+            payload.pop("engine", None) != "rust"
+            or not {
+                "identities",
+                "feeds",
+                "summary",
+            }
+            <= payload.keys()
+        ):
+            raise RustSidecarError("voices catalogue returned an invalid payload")
+        return payload
+    except RustSidecarError:
+        LOGGER.exception("Rust voices catalogue failed; falling back to Python")
+        return None
 
 
 def _notify_rust_fallback(operation: str, error: str) -> None:
@@ -390,15 +566,14 @@ def try_render_feed_xml(
         str(db_path),
         "--feed-id",
         str(feed_id),
-        "--base-url",
-        base_url,
+        f"--base-url={base_url}",
     ]
     if include_unprocessed:
         args.append("--include-unprocessed")
     if feed_token:
-        args.extend(["--feed-token", feed_token])
+        args.append(f"--feed-token={feed_token}")
     if feed_secret:
-        args.extend(["--feed-secret", feed_secret])
+        args.append(f"--feed-secret={feed_secret}")
     return _try_feed_xml_command(args, "feed render")
 
 
@@ -422,17 +597,16 @@ def try_render_aggregate_feed_xml(
         str(db_path),
         "--user-id",
         str(user_id),
-        "--base-url",
-        base_url,
+        f"--base-url={base_url}",
         "--limit-per-feed",
         str(limit_per_feed),
     ]
     if require_auth:
         args.append("--require-auth")
     if feed_token:
-        args.extend(["--feed-token", feed_token])
+        args.append(f"--feed-token={feed_token}")
     if feed_secret:
-        args.extend(["--feed-secret", feed_secret])
+        args.append(f"--feed-secret={feed_secret}")
     return _try_feed_xml_command(args, "feed render-aggregate")
 
 
@@ -459,8 +633,7 @@ def try_render_post_stats(
                 "render",
                 "--db",
                 str(db_path),
-                "--post-guid",
-                post_guid,
+                f"--post-guid={post_guid}",
                 "--min-confidence",
                 str(min_confidence),
                 "--min-ad-segment-separation-seconds",
@@ -496,6 +669,67 @@ def try_list_active_jobs(*, db_path: Path, limit: int) -> list[dict[str, Any]] |
 
 def try_list_all_jobs(*, db_path: Path, limit: int) -> list[dict[str, Any]] | None:
     return _try_list_jobs(db_path=db_path, active_only=False, limit=limit)
+
+
+def try_list_failed_jobs(
+    *, db_path: Path, limit: int = 50, offset: int = 0
+) -> dict[str, Any] | None:
+    """Read-only dead-letter queue of latest undismissed failed jobs via the Rust sidecar."""
+    if not rust_jobs_enabled():
+        return None
+
+    try:
+        payload = run_podly_tools(
+            [
+                "jobs",
+                "failed",
+                "--db",
+                str(db_path),
+                "--limit",
+                str(limit),
+                "--offset",
+                str(offset),
+            ]
+        )
+    except RustSidecarError:
+        LOGGER.exception(
+            "Rust failed jobs list failed; falling back to Python behavior"
+        )
+        return None
+
+    items = payload.get("items")
+    total = payload.get("total")
+    if not isinstance(items, list) or not isinstance(total, int):
+        LOGGER.error("Rust failed jobs list returned invalid payload: %r", payload)
+        return None
+    return payload
+
+
+def try_count_failed_jobs(*, db_path: Path) -> dict[str, Any] | None:
+    """Read-only count of undismissed latest failed jobs via the Rust sidecar."""
+    if not rust_jobs_enabled():
+        return None
+
+    try:
+        payload = run_podly_tools(
+            [
+                "jobs",
+                "failed-count",
+                "--db",
+                str(db_path),
+            ]
+        )
+    except RustSidecarError:
+        LOGGER.exception(
+            "Rust failed jobs count failed; falling back to Python behavior"
+        )
+        return None
+
+    count = payload.get("count")
+    if not isinstance(count, int):
+        LOGGER.error("Rust failed jobs count returned invalid payload: %r", payload)
+        return None
+    return payload
 
 
 def try_get_jobs_manager_status(*, db_path: Path) -> dict[str, Any] | None:
@@ -675,8 +909,7 @@ def try_detect_chapter_ads(
                 "detect",
                 "--audio",
                 str(audio_path),
-                "--filter-strings-csv",
-                filter_strings_csv,
+                f"--filter-strings-csv={filter_strings_csv}",
             ]
         )
     except RustSidecarError:
@@ -885,8 +1118,7 @@ def try_merge_ad_segments(
                 "ad-merge",
                 "--db",
                 str(db_path),
-                "--post-guid",
-                post_guid,
+                f"--post-guid={post_guid}",
                 "--min-confidence",
                 str(min_confidence),
                 "--max-gap",
@@ -941,8 +1173,7 @@ def try_wb_context(
         "wb-context",
         "--db",
         str(db_path),
-        "--post-guid",
-        post_guid,
+        f"--post-guid={post_guid}",
         "--ad-start",
         repr(float(ad_start)),
         "--ad-end",
@@ -1007,8 +1238,7 @@ def try_wb_resolve(  # noqa: PLR0912 — branches mirror the Python `_refine_*` 
         "wb-resolve",
         "--db",
         str(db_path),
-        "--post-guid",
-        post_guid,
+        f"--post-guid={post_guid}",
         "--orig-ad-start",
         repr(float(orig_ad_start)),
         "--orig-ad-end",
@@ -1021,17 +1251,17 @@ def try_wb_resolve(  # noqa: PLR0912 — branches mirror the Python `_refine_*` 
     if start_segment_seq is not None:
         args += ["--start-segment-seq", str(int(start_segment_seq))]
     if start_phrase is not None and str(start_phrase).strip():
-        args += ["--start-phrase", str(start_phrase)]
+        args += [f"--start-phrase={start_phrase}"]
     if start_word is not None and str(start_word).strip():
-        args += ["--start-word", str(start_word)]
+        args += [f"--start-word={start_word}"]
     if start_occurrence is not None and str(start_occurrence).strip():
-        args += ["--start-occurrence", str(start_occurrence)]
+        args += [f"--start-occurrence={start_occurrence}"]
     if start_word_index is not None:
         args += ["--start-word-index", str(int(start_word_index))]
     if end_segment_seq is not None:
         args += ["--end-segment-seq", str(int(end_segment_seq))]
     if end_phrase is not None and str(end_phrase).strip():
-        args += ["--end-phrase", str(end_phrase)]
+        args += [f"--end-phrase={end_phrase}"]
 
     try:
         payload = run_podly_tools(args)
@@ -1087,8 +1317,7 @@ def try_wb_refine_from_llm(
             "wb-refine-from-llm",
             "--db",
             str(db_path),
-            "--post-guid",
-            post_guid,
+            f"--post-guid={post_guid}",
             "--orig-ad-start",
             repr(float(orig_ad_start)),
             "--orig-ad-end",
@@ -1163,8 +1392,7 @@ def try_repeat_ad_candidates(
             "repeat-ad-candidates",
             "--db",
             str(db_path),
-            "--post-guid",
-            post_guid,
+            f"--post-guid={post_guid}",
             "--target-first-seq",
             str(int(target_first_seq)),
             "--target-last-seq",
@@ -1226,8 +1454,7 @@ def try_chapter_topic_blocks(
         "topic-blocks",
         "--db",
         str(db_path),
-        "--post-guid",
-        post_guid,
+        f"--post-guid={post_guid}",
         "--target-block-count",
         str(int(target_block_count)),
         "--min-block-seconds",

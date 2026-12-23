@@ -45,6 +45,10 @@ jobs:
         with:
           workspaces: rust
 
+      - name: Install ffmpeg
+        if: github.event_name == 'push' || steps.filter.outputs.rust == 'true'
+        run: sudo apt-get update -y && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Check formatting
         if: github.event_name == 'push' || steps.filter.outputs.rust == 'true'
         run: cargo fmt --check

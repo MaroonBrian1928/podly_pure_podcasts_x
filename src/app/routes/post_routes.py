@@ -43,6 +43,8 @@ from app.models import (
     ModelCall,
     Post,
     ProcessingJob,
+    SpeakerIdentity,
+    SpeakerVoiceprint,
     TranscriptSegment,
 )
 from app.posts import (
@@ -59,6 +61,7 @@ from app.routes.post_stats_utils import (
     is_mixed_segment,
     parse_refined_windows,
     parse_time_windows,
+    resolve_speaker_voiceprint_identities,
 )
 from app.routes.post_utils import (
     ensure_whitelisted_for_download,
@@ -67,6 +70,8 @@ from app.routes.post_utils import (
     should_increment_download_count_for_request,
 )
 from app.runtime_config import config as runtime_config
+from app.speaker_anomalies import detect_speaker_cut_anomalies
+from app.speaker_history import accessible_feed_ids
 from app.writer.client import writer_client
 from podcast_processor.chapter_filter import parse_filter_strings
 from podcast_processor.chapter_reader import read_chapters
@@ -580,7 +585,9 @@ def api_feed_posts(feed_id: int) -> flask.Response:
             "duration": post.duration,
             "whitelisted": post.whitelisted,
             "has_processed_audio": post.processed_audio_path is not None,
-            "has_unprocessed_audio": post.unprocessed_audio_path is not None,
+            "has_unprocessed_audio": _has_existing_unprocessed_audio(
+                post.unprocessed_audio_path
+            ),
             "download_url": post.download_url,
             "image_url": post.image_url,
             "download_count": post.download_count,
@@ -684,7 +691,9 @@ def get_post_json(p_guid: str) -> flask.Response:
         "feed_id": post.feed_id,
         "unprocessed_audio_path": post.unprocessed_audio_path,
         "processed_audio_path": post.processed_audio_path,
-        "has_unprocessed_audio": post.unprocessed_audio_path is not None,
+        "has_unprocessed_audio": _has_existing_unprocessed_audio(
+            post.unprocessed_audio_path
+        ),
         "has_processed_audio": post.processed_audio_path is not None,
         "transcript_segment_count": segment_count,
         "transcript_sample": transcript_segments,
@@ -876,6 +885,35 @@ def _rebuild_cut_windows(
     return ad_blocks, ad_time_seconds, original_duration_seconds
 
 
+def _attach_speaker_identity(
+    entry: dict[str, Any],
+    speaker_label: str | None,
+    speaker_identities: dict[str, dict[str, str | None]],
+) -> None:
+    normalized = speaker_label.strip() if isinstance(speaker_label, str) else None
+    if not normalized or normalized not in speaker_identities:
+        return
+    vp_info = speaker_identities[normalized]
+    if vp_info.get("speaker_identity") is not None:
+        entry["speaker_identity"] = vp_info["speaker_identity"]
+    if vp_info.get("speaker_identity_status") is not None:
+        entry["speaker_identity_status"] = vp_info["speaker_identity_status"]
+
+
+def _hide_speaker_names_of_unseen_feed(stats: dict[str, Any], post: Post) -> None:
+    """Drop recognised speakers from the stats when the user can't see the feed."""
+    accessible = accessible_feed_ids(getattr(g, "current_user", None))
+    if accessible is None or post.feed_id in accessible:
+        return
+    for entry in (
+        *stats["transcript_segments"],
+        *stats["processing_stats"]["speaker_breakdown"],
+    ):
+        entry.pop("speaker_identity", None)
+        entry.pop("speaker_identity_status", None)
+    stats["speaker_cut_anomalies"] = []
+
+
 @post_bp.route("/api/posts/<path:p_guid>/stats", methods=["GET"])
 def api_post_stats(p_guid: str) -> flask.Response:
     """Get processing statistics for a post in JSON format."""
@@ -908,6 +946,7 @@ def api_post_stats(p_guid: str) -> flask.Response:
         srv_root=get_srv_root(),
     )
     if rust_stats is not None:
+        _hide_speaker_names_of_unseen_feed(rust_stats, post)
         _maybe_add_admin_cost_estimate(rust_stats, post)
         return flask.jsonify(rust_stats)
 
@@ -953,7 +992,16 @@ def api_post_stats(p_guid: str) -> flask.Response:
     content_segments, ad_segments = count_primary_labels(
         transcript_segments, identifications_by_segment
     )
-    speaker_breakdown = build_speaker_breakdown(transcript_segments)
+    voiceprint_rows = (
+        db.session.query(SpeakerVoiceprint, SpeakerIdentity)
+        .outerjoin(SpeakerIdentity, SpeakerVoiceprint.identity_id == SpeakerIdentity.id)
+        .filter(SpeakerVoiceprint.post_id == post.id)
+        .all()
+    )
+    speaker_identities = resolve_speaker_voiceprint_identities(voiceprint_rows)
+    speaker_breakdown = build_speaker_breakdown(
+        transcript_segments, speaker_identities=speaker_identities
+    )
 
     # Refined ad windows are written by boundary refinement and are used for precise
     # cutting. We also derive a UI-only "mixed" flag for segments that overlap a
@@ -1009,29 +1057,31 @@ def api_post_stats(p_guid: str) -> flask.Response:
         )
         segment_mixed_by_id[int(segment.id)] = mixed
 
-        transcript_segments_data.append(
-            {
-                "id": segment.id,
-                "sequence_num": segment.sequence_num,
-                "start_time": round(segment.start_time, 1),
-                "end_time": round(segment.end_time, 1),
-                "speaker_label": segment.speaker_label,
-                "text": segment.text,
-                "primary_label": primary_label,
-                "mixed": mixed,
-                "identifications": [
-                    {
-                        "id": ident.id,
-                        "label": ident.label,
-                        "confidence": (
-                            round(ident.confidence, 2) if ident.confidence else None
-                        ),
-                        "model_call_id": ident.model_call_id,
-                    }
-                    for ident in segment_identifications
-                ],
-            }
+        segment_entry: dict[str, Any] = {
+            "id": segment.id,
+            "sequence_num": segment.sequence_num,
+            "start_time": round(segment.start_time, 1),
+            "end_time": round(segment.end_time, 1),
+            "speaker_label": segment.speaker_label,
+            "text": segment.text,
+            "primary_label": primary_label,
+            "mixed": mixed,
+            "identifications": [
+                {
+                    "id": ident.id,
+                    "label": ident.label,
+                    "confidence": (
+                        round(ident.confidence, 2) if ident.confidence else None
+                    ),
+                    "model_call_id": ident.model_call_id,
+                }
+                for ident in segment_identifications
+            ],
+        }
+        _attach_speaker_identity(
+            segment_entry, segment.speaker_label, speaker_identities
         )
+        transcript_segments_data.append(segment_entry)
 
     identifications_data = []
     for identification in identifications:
@@ -1170,6 +1220,7 @@ def api_post_stats(p_guid: str) -> flask.Response:
         "identifications": identifications_data,
         "related_logs": _build_related_logs(post=post, recent_jobs=recent_jobs),
         "chapters": chapters_data,
+        "speaker_cut_anomalies": detect_speaker_cut_anomalies(post.id),
     }
 
     if _env_bool("PODLY_STATS_DEBUG", default=False):
@@ -1186,7 +1237,9 @@ def api_post_stats(p_guid: str) -> flask.Response:
             "download_url": post.download_url,
             "download_count": post.download_count,
             "has_processed_audio": post.processed_audio_path is not None,
-            "has_unprocessed_audio": post.unprocessed_audio_path is not None,
+            "has_unprocessed_audio": _has_existing_unprocessed_audio(
+                post.unprocessed_audio_path
+            ),
             "processed_audio": _build_file_debug(post.processed_audio_path),
             "unprocessed_audio": _build_file_debug(post.unprocessed_audio_path),
             "processed_audio_path_candidates": _build_candidate_file_debug(candidates),
@@ -1202,6 +1255,7 @@ def api_post_stats(p_guid: str) -> flask.Response:
             },
         }
 
+    _hide_speaker_names_of_unseen_feed(stats_data, post)
     _maybe_add_admin_cost_estimate(stats_data, post)
     return flask.jsonify(stats_data)
 
@@ -1424,6 +1478,33 @@ def api_process_post(p_guid: str) -> ResponseReturnValue:
         )
 
 
+def _has_existing_unprocessed_audio(path_str: str | None) -> bool:
+    """Return True when the recorded unprocessed audio path exists as a file."""
+    if not path_str:
+        return False
+    try:
+        return Path(path_str).is_file()
+    except OSError:
+        return False
+
+
+def _has_kept_original_audio(post: Post) -> bool:
+    """Return True when original retention is enabled and a non-empty retained file exists."""
+    retention_days = int(
+        getattr(runtime_config, "original_audio_retention_days", 0) or 0
+    )
+    if retention_days <= 0:
+        return False
+    path_str = post.unprocessed_audio_path
+    if not path_str:
+        return False
+    try:
+        path = Path(path_str)
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 @post_bp.route("/api/posts/<path:p_guid>/reprocess", methods=["POST"])
 def api_reprocess_post(p_guid: str) -> ResponseReturnValue:
     """Clear all processing data for a post and start processing from scratch.
@@ -1512,7 +1593,10 @@ def api_reprocess_post(p_guid: str) -> ResponseReturnValue:
             getattr(post, "id", None),
         )
         get_jobs_manager().cancel_post_jobs(p_guid)
-        clear_post_processing_data(post)
+        if _has_kept_original_audio(post):
+            clear_post_processing_data(post, preserve_unprocessed=True)
+        else:
+            clear_post_processing_data(post)
         logger.info(
             "[API] Reprocess: starting post processing guid=%s post_id=%s",
             p_guid,
@@ -1670,7 +1754,10 @@ def api_reprocess_post_keep_transcript(p_guid: str) -> ResponseReturnValue:
             post.id,
         )
         get_jobs_manager().cancel_post_jobs(p_guid)
-        clear_post_processing_data_keep_transcript(post)
+        if _has_kept_original_audio(post):
+            clear_post_processing_data_keep_transcript(post, preserve_unprocessed=True)
+        else:
+            clear_post_processing_data_keep_transcript(post)
 
         logger.info(
             "[API] Reprocess (keep transcript): starting post processing "

@@ -17,6 +17,8 @@ from app.models import (
     ModelCall,
     Post,
     ProcessingJob,
+    SpeakerVoiceprint,
+    SpeakerVoiceprintRejection,
     TranscriptSegment,
 )
 from shared.processing_paths import (
@@ -69,6 +71,7 @@ def cleanup_missing_audio_paths_action(params: dict[str, Any]) -> int:
     count = 0
     for post in inconsistent_posts:
         changed = False
+        reprocess = False
         existing_processed_path = find_existing_processed_audio_path(
             processed_audio_path=post.processed_audio_path,
             unprocessed_audio_path=post.unprocessed_audio_path,
@@ -82,15 +85,16 @@ def cleanup_missing_audio_paths_action(params: dict[str, Any]) -> int:
             resolved_processed_path = str(existing_processed_path)
             if post.processed_audio_path != resolved_processed_path:
                 post.processed_audio_path = resolved_processed_path
-                changed = True
+                changed = reprocess = True
         elif post.processed_audio_path:
             post.processed_audio_path = None
-            changed = True
+            changed = reprocess = True
         if post.unprocessed_audio_path and not os.path.exists(
             post.unprocessed_audio_path
         ):
             post.unprocessed_audio_path = None
             changed = True
+            reprocess = reprocess or existing_processed_path is None
 
         if changed:
             latest_job = (
@@ -98,7 +102,12 @@ def cleanup_missing_audio_paths_action(params: dict[str, Any]) -> int:
                 .order_by(ProcessingJob.created_at.desc())
                 .first()
             )
-            if latest_job and latest_job.status not in {"pending", "running"}:
+            # A finished episode that only lost its kept original has nothing to
+            # reprocess.
+            settled = {"pending", "running"}
+            if not reprocess:
+                settled |= {"completed", "skipped"}
+            if latest_job and latest_job.status not in settled:
                 latest_job.status = "pending"
                 latest_job.current_step = 0
                 latest_job.progress_percentage = 0.0
@@ -106,6 +115,7 @@ def cleanup_missing_audio_paths_action(params: dict[str, Any]) -> int:
                 latest_job.error_message = None
                 latest_job.started_at = None
                 latest_job.completed_at = None
+                latest_job.dismissed_at = None
                 # Drop the previous run's stage history and reseed step 0 from
                 # the requeue moment so the UI reports the new queue wait and
                 # doesn't surface stale per-stage timings from the prior run.
@@ -152,6 +162,14 @@ def clear_post_processing_data_action(params: dict[str, Any]) -> dict[str, Any]:
         ).delete(synchronize_session=False)
 
     db.session.query(AudioSegment).filter_by(post_id=post.id).delete()
+    # Voiceprints of every source describe the deleted transcript's speaker
+    # labels, which a new transcription can reuse for different people.
+    db.session.query(SpeakerVoiceprintRejection).filter(
+        SpeakerVoiceprintRejection.voiceprint_id.in_(
+            db.session.query(SpeakerVoiceprint.id).filter_by(post_id=post.id)
+        )
+    ).delete(synchronize_session=False)
+    db.session.query(SpeakerVoiceprint).filter_by(post_id=post.id).delete()
 
     # Model calls
     db.session.query(ModelCall).filter_by(post_id=post.id).delete()
@@ -160,7 +178,9 @@ def clear_post_processing_data_action(params: dict[str, Any]) -> dict[str, Any]:
     db.session.query(ProcessingJob).filter_by(post_guid=post.guid).delete()
 
     # Reset post fields
-    post.unprocessed_audio_path = None
+    preserve_unprocessed = bool(params.get("preserve_unprocessed"))
+    if not preserve_unprocessed:
+        post.unprocessed_audio_path = None
     post.processed_audio_path = None
     post.duration = None
     post.chapter_data = None
@@ -244,7 +264,9 @@ def clear_post_processing_data_keep_transcript_action(
 
     # Reset output and most derived processing fields, but preserve transcript/model
     # calls and saved transcript metadata so keep-transcript reprocess can reuse them.
-    post.unprocessed_audio_path = None
+    preserve_unprocessed = bool(params.get("preserve_unprocessed"))
+    if not preserve_unprocessed:
+        post.unprocessed_audio_path = None
     post.processed_audio_path = None
     post.duration = None
     post.chapter_data = None
@@ -458,6 +480,70 @@ def cleanup_processed_post_files_only_action(params: dict[str, Any]) -> dict[str
 
     logger.info(
         "[WRITER] cleanup_processed_post_files_only_action: completed post_id=%s",
+        post_id,
+    )
+
+    return {"post_id": post.id}
+
+
+def cleanup_original_audio_only_action(params: dict[str, Any]) -> dict[str, Any]:
+    """Delete the retained original (unprocessed) audio file and clear its DB path.
+
+    Only cleans posts whose latest job, ignoring ``skipped`` ones, is
+    ``completed`` and that have no active
+    (``pending``/``running``) jobs, so originals belonging to in-flight or
+    failed runs are never touched. Fails when the file can't be deleted, so the
+    path is kept for the next cleanup.
+    """
+    post_id = params.get("post_id")
+    if not post_id:
+        raise ValueError("post_id is required")
+    post = db.session.get(Post, int(post_id))
+    if not post:
+        raise ValueError(f"Post {post_id} not found")
+
+    logger.info("[WRITER] cleanup_original_audio_only_action: post_id=%s", post_id)
+
+    has_active_job = (
+        db.session.query(ProcessingJob.id)
+        .filter(
+            ProcessingJob.post_guid == post.guid,
+            ProcessingJob.status.in_(["pending", "running"]),
+        )
+        .first()
+        is not None
+    )
+    latest_job = (
+        ProcessingJob.query.filter(
+            ProcessingJob.post_guid == post.guid,
+            ProcessingJob.status != "skipped",
+        )
+        .order_by(ProcessingJob.created_at.desc(), ProcessingJob.id.desc())
+        .first()
+    )
+    if has_active_job or latest_job is None or latest_job.status != "completed":
+        logger.info(
+            "[WRITER] cleanup_original_audio_only_action: skipping post_id=%s "
+            "(active=%s latest_status=%s)",
+            post_id,
+            has_active_job,
+            latest_job.status if latest_job else None,
+        )
+        return {"post_id": post.id}
+
+    if post.unprocessed_audio_path:
+        file_path = Path(post.unprocessed_audio_path)
+        try:
+            file_path.unlink()
+        except FileNotFoundError, NotADirectoryError:
+            logger.info("[WRITER] Original audio file already gone: %s", file_path)
+        else:
+            logger.info("[WRITER] Deleted original audio file: %s", file_path)
+
+    post.unprocessed_audio_path = None
+
+    logger.info(
+        "[WRITER] cleanup_original_audio_only_action: completed post_id=%s",
         post_id,
     )
 

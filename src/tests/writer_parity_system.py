@@ -222,7 +222,10 @@ def _params_for_case(case_id: str) -> dict[str, Any]:
                     "min_confidence": 0.731234,
                     "auto_retry_zero_ads_on_parse_error": True,
                 },
-                "app": {"enable_public_landing_page": True},
+                "app": {
+                    "enable_public_landing_page": True,
+                    "original_audio_retention_days": 7,
+                },
                 "notifications": {
                     "enabled": True,
                     "apprise_urls": [" synthetic://notify "],

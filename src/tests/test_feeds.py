@@ -585,6 +585,89 @@ def test_refresh_feed_repairs_legacy_uuid5_guid_via_url_match(
     assert updates[0]["guid"] == upstream_guid
 
 
+def test_refresh_feed_action_guid_repair_relinks_processing_jobs(app):
+    with app.app_context():
+        feed = Feed(title="Test Feed", rss_url="https://example.com/feed.xml")
+        db.session.add(feed)
+        db.session.commit()
+
+        post = Post(
+            feed_id=feed.id,
+            guid="legacy-uuid5-guid",
+            download_url="https://example.com/episode.mp3",
+            title="Existing Episode",
+            whitelisted=True,
+        )
+        db.session.add(post)
+        db.session.add(
+            ProcessingJob(id="job-1", post_guid="legacy-uuid5-guid", status="failed")
+        )
+        db.session.add(
+            ProcessingJob(id="job-2", post_guid="other-guid", status="completed")
+        )
+        db.session.commit()
+
+        refresh_feed_action(
+            {
+                "feed_id": feed.id,
+                "existing_post_updates": [
+                    {"post_id": post.id, "guid": "https://example.com/upstream-guid"}
+                ],
+            }
+        )
+        db.session.commit()
+        db.session.expire_all()
+
+        repaired = db.session.get(Post, post.id)
+        relinked = db.session.get(ProcessingJob, "job-1")
+        untouched = db.session.get(ProcessingJob, "job-2")
+        assert repaired is not None and relinked is not None and untouched is not None
+        assert repaired.guid == "https://example.com/upstream-guid"
+        assert relinked.post_guid == "https://example.com/upstream-guid"
+        assert untouched.post_guid == "other-guid"
+
+
+def test_refresh_feed_action_guid_repair_keeps_jobs_shared_with_other_feed(app):
+    with app.app_context():
+        feed = Feed(title="Feed A", rss_url="https://example.com/a.xml")
+        other_feed = Feed(title="Feed B", rss_url="https://example.com/b.xml")
+        db.session.add_all([feed, other_feed])
+        db.session.commit()
+
+        post = Post(
+            feed_id=feed.id,
+            guid="shared-legacy-guid",
+            download_url="https://example.com/episode.mp3",
+            title="Episode",
+        )
+        other_post = Post(
+            feed_id=other_feed.id,
+            guid="shared-legacy-guid",
+            download_url="https://example.com/episode.mp3",
+            title="Episode",
+        )
+        db.session.add_all([post, other_post])
+        db.session.add(
+            ProcessingJob(
+                id="job-shared", post_guid="shared-legacy-guid", status="failed"
+            )
+        )
+        db.session.commit()
+
+        refresh_feed_action(
+            {
+                "feed_id": feed.id,
+                "existing_post_updates": [{"post_id": post.id, "guid": "upstream-a"}],
+            }
+        )
+        db.session.commit()
+        db.session.expire_all()
+
+        job = db.session.get(ProcessingJob, "job-shared")
+        assert job is not None
+        assert job.post_guid == "shared-legacy-guid"
+
+
 def test_refresh_feed_action_updates_existing_post_duration(app):
     with app.app_context():
         feed = Feed(title="Test Feed", rss_url="https://example.com/feed.xml")
@@ -1901,3 +1984,40 @@ def test_refresh_trims_once_after_context_session_cleanup(monkeypatch, planner_f
             refresh_feed(Feed(id=7, rss_url="https://example.com/rss"))
         assert events == []
     assert events == ["session removed", "trim"]
+
+
+def test_refresh_feed_action_guid_repair_keeps_jobs_when_new_guid_is_taken(app):
+    with app.app_context():
+        feeds = [
+            Feed(title=f"Feed {n}", rss_url=f"https://example.com/taken-{n}.xml")
+            for n in range(2)
+        ]
+        db.session.add_all(feeds)
+        db.session.flush()
+        posts = [
+            Post(
+                feed_id=feed.id,
+                guid=guid,
+                download_url=f"https://example.com/{guid}.mp3",
+                title=guid,
+            )
+            for feed, guid in zip(feeds, ("old-guid", "upstream-guid"), strict=True)
+        ]
+        db.session.add_all(posts)
+        db.session.add(ProcessingJob(id="job-1", post_guid="old-guid", status="failed"))
+        db.session.commit()
+
+        refresh_feed_action(
+            {
+                "feed_id": feeds[0].id,
+                "existing_post_updates": [
+                    {"post_id": posts[0].id, "guid": "upstream-guid"}
+                ],
+            }
+        )
+        db.session.commit()
+        db.session.expire_all()
+
+        assert posts[0].guid == "upstream-guid"
+        job = db.session.get(ProcessingJob, "job-1")
+        assert job is not None and job.post_guid == "old-guid"

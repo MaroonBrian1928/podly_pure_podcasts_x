@@ -31,6 +31,13 @@ def index() -> flask.Response:
     )
 
 
+@main_bp.route("/voices")
+@main_bp.route("/voices/<path:_subpath>")
+def voices_spa(_subpath: str | None = None) -> flask.Response:
+    """Serve the React SPA entry point for direct navigation to /voices."""
+    return index()
+
+
 @main_bp.route("/api/landing/status", methods=["GET"])
 def landing_status() -> flask.Response:
     """Public landing-page status with user counts and limits.

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -18,6 +19,7 @@ pub(super) const CLEANUP_ACTIONS: &[&str] = &[
     "prepare_post_for_auto_retry",
     "cleanup_processed_post",
     "cleanup_processed_post_files_only",
+    "cleanup_original_audio_only",
 ];
 
 // SQLAlchemy JSON defaults to none_as_null=False, so assigning Python None stores JSON text `null`.
@@ -43,6 +45,7 @@ pub fn execute(
         "cleanup_processed_post_files_only" => {
             cleanup_processed_post_files_only(transaction, params)
         }
+        "cleanup_original_audio_only" => cleanup_original_audio_only(transaction, params),
         _ => Err(error(
             "unsupported_action",
             "writer action is not registered",
@@ -91,6 +94,7 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
     for post in posts {
         let existing = find_existing_processed_audio(&post);
         let mut changed = false;
+        let mut reprocess = false;
         match (post.processed.as_deref(), existing.as_ref()) {
             (current, Some(existing)) if current != Some(existing.to_string_lossy().as_ref()) => {
                 transaction
@@ -100,6 +104,7 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
                     )
                     .map_err(database_error)?;
                 changed = true;
+                reprocess = true;
             }
             (Some(_), None) => {
                 transaction
@@ -109,6 +114,7 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
                     )
                     .map_err(database_error)?;
                 changed = true;
+                reprocess = true;
             }
             _ => {}
         }
@@ -124,9 +130,10 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
                 )
                 .map_err(database_error)?;
             changed = true;
+            reprocess |= existing.is_none();
         }
         if changed {
-            reset_latest_terminal_job(transaction, &post.guid)?;
+            reset_latest_terminal_job(transaction, &post.guid, reprocess)?;
             count += 1;
         }
     }
@@ -136,6 +143,7 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
 fn reset_latest_terminal_job(
     transaction: &Transaction<'_>,
     post_guid: &str,
+    reprocess: bool,
 ) -> Result<(), RpcError> {
     let latest = transaction
         .query_row(
@@ -149,7 +157,11 @@ fn reset_latest_terminal_job(
     let Some((id, status)) = latest else {
         return Ok(());
     };
-    if matches!(status.as_str(), "pending" | "running") {
+    // A finished episode that only lost its kept original has nothing to
+    // reprocess.
+    if matches!(status.as_str(), "pending" | "running")
+        || (!reprocess && matches!(status.as_str(), "completed" | "skipped"))
+    {
         return Ok(());
     }
     let now = Utc::now().naive_utc();
@@ -162,7 +174,7 @@ fn reset_latest_terminal_job(
         .execute(
             "UPDATE processing_job SET status='pending',current_step=0,
                 progress_percentage=0.0,step_name='Not started',error_message=NULL,
-                started_at=NULL,completed_at=NULL,stage_history=?1 WHERE id=?2",
+                started_at=NULL,completed_at=NULL,dismissed_at=NULL,stage_history=?1 WHERE id=?2",
             rusqlite::params![history, id],
         )
         .map_err(database_error)?;
@@ -174,13 +186,15 @@ fn clear_post_processing_data(
     params: &Map<String, Value>,
 ) -> RpcActionResult {
     let post_id = lookup_post_id(transaction, params, false)?;
-    clear_post_processing_data_inner(transaction, post_id)?;
+    let preserve_unprocessed = params.get("preserve_unprocessed").is_some_and(truthy);
+    clear_post_processing_data_inner(transaction, post_id, preserve_unprocessed)?;
     Ok(json!({"post_id": post_id}))
 }
 
 fn clear_post_processing_data_inner(
     transaction: &Transaction<'_>,
     post_id: i64,
+    preserve_unprocessed: bool,
 ) -> Result<(), RpcError> {
     let guid = post_guid(transaction, post_id)?;
     delete_identifications_for_post(transaction, post_id)?;
@@ -191,20 +205,37 @@ fn clear_post_processing_data_inner(
         .execute("DELETE FROM audio_segment WHERE post_id=?1", [post_id])
         .map_err(database_error)?;
     transaction
+        .execute(
+            "DELETE FROM speaker_voiceprint_rejection WHERE voiceprint_id IN
+             (SELECT id FROM speaker_voiceprint WHERE post_id=?1)",
+            [post_id],
+        )
+        .map_err(database_error)?;
+    // Every source's voiceprints describe the deleted transcript's labels.
+    transaction
+        .execute("DELETE FROM speaker_voiceprint WHERE post_id=?1", [post_id])
+        .map_err(database_error)?;
+    transaction
         .execute("DELETE FROM model_call WHERE post_id=?1", [post_id])
         .map_err(database_error)?;
     transaction
         .execute("DELETE FROM processing_job WHERE post_guid=?1", [guid])
         .map_err(database_error)?;
+    let sql = if preserve_unprocessed {
+        "UPDATE post SET processed_audio_path=NULL,
+            duration=NULL,chapter_data=NULL,bleep_windows=?1,
+            removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
+            transcript_word_timestamps=?1,refined_ad_boundaries=?1,
+            refined_ad_boundaries_updated_at=NULL WHERE id=?2"
+    } else {
+        "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
+            duration=NULL,chapter_data=NULL,bleep_windows=?1,
+            removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
+            transcript_word_timestamps=?1,refined_ad_boundaries=?1,
+            refined_ad_boundaries_updated_at=NULL WHERE id=?2"
+    };
     transaction
-        .execute(
-            "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
-                duration=NULL,chapter_data=NULL,bleep_windows=?1,
-                removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
-                transcript_word_timestamps=?1,refined_ad_boundaries=?1,
-                refined_ad_boundaries_updated_at=NULL WHERE id=?2",
-            rusqlite::params![SQLALCHEMY_JSON_NULL, post_id],
-        )
+        .execute(sql, rusqlite::params![SQLALCHEMY_JSON_NULL, post_id])
         .map_err(database_error)?;
     Ok(())
 }
@@ -214,6 +245,7 @@ fn clear_post_processing_data_keep_transcript(
     params: &Map<String, Value>,
 ) -> RpcActionResult {
     let post_id = lookup_post_id(transaction, params, false)?;
+    let preserve_unprocessed = params.get("preserve_unprocessed").is_some_and(truthy);
     let guid = post_guid(transaction, post_id)?;
     delete_identifications_for_post(transaction, post_id)?;
     transaction
@@ -223,14 +255,19 @@ fn clear_post_processing_data_keep_transcript(
     transaction
         .execute("DELETE FROM processing_job WHERE post_guid=?1", [guid])
         .map_err(database_error)?;
+    let sql = if preserve_unprocessed {
+        "UPDATE post SET processed_audio_path=NULL,
+            duration=NULL,chapter_data=NULL,bleep_windows=?1,
+            removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
+            refined_ad_boundaries=?1,refined_ad_boundaries_updated_at=NULL WHERE id=?2"
+    } else {
+        "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
+            duration=NULL,chapter_data=NULL,bleep_windows=?1,
+            removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
+            refined_ad_boundaries=?1,refined_ad_boundaries_updated_at=NULL WHERE id=?2"
+    };
     transaction
-        .execute(
-            "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
-                duration=NULL,chapter_data=NULL,bleep_windows=?1,
-                removed_ad_windows=?1,original_duration_seconds=NULL,cut_stats_source=NULL,
-                refined_ad_boundaries=?1,refined_ad_boundaries_updated_at=NULL WHERE id=?2",
-            rusqlite::params![SQLALCHEMY_JSON_NULL, post_id],
-        )
+        .execute(sql, rusqlite::params![SQLALCHEMY_JSON_NULL, post_id])
         .map_err(database_error)?;
     Ok(json!({"post_id": post_id}))
 }
@@ -266,7 +303,7 @@ fn cleanup_processed_post(
     params: &Map<String, Value>,
 ) -> RpcActionResult {
     let post_id = lookup_post_id(transaction, params, true)?;
-    clear_post_processing_data_inner(transaction, post_id)?;
+    clear_post_processing_data_inner(transaction, post_id, false)?;
     transaction
         .execute("UPDATE post SET whitelisted=0 WHERE id=?1", [post_id])
         .map_err(database_error)?;
@@ -301,6 +338,63 @@ fn cleanup_processed_post_files_only(
         .execute(
             "UPDATE post SET unprocessed_audio_path=NULL,processed_audio_path=NULL,
                 whitelisted=0 WHERE id=?1",
+            [post_id],
+        )
+        .map_err(database_error)?;
+    Ok(json!({"post_id": post_id}))
+}
+
+fn cleanup_original_audio_only(
+    transaction: &Transaction<'_>,
+    params: &Map<String, Value>,
+) -> RpcActionResult {
+    let post_id = lookup_post_id(transaction, params, true)?;
+    let (guid, unprocessed): (String, Option<String>) = transaction
+        .query_row(
+            "SELECT guid,unprocessed_audio_path FROM post WHERE id=?1",
+            [post_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(database_error)?;
+    let has_active_job: bool = transaction
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM processing_job
+                WHERE post_guid=?1 AND status IN ('pending','running')
+             )",
+            [&guid],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    let latest_status: Option<String> = transaction
+        .query_row(
+            "SELECT status FROM processing_job
+             WHERE post_guid=?1 AND status<>'skipped'
+             ORDER BY created_at DESC NULLS LAST, id DESC LIMIT 1",
+            [&guid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database_error)?;
+    if has_active_job || latest_status.as_deref() != Some("completed") {
+        return Ok(json!({"post_id": post_id}));
+    }
+    if let Some(path) = unprocessed {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            // Failing keeps the path, so the next cleanup retries the file.
+            Err(err) => {
+                return Err(error(
+                    "file_delete_failed",
+                    &format!("Unable to delete {path}: {err}"),
+                ))
+            }
+        }
+    }
+    transaction
+        .execute(
+            "UPDATE post SET unprocessed_audio_path=NULL WHERE id=?1",
             [post_id],
         )
         .map_err(database_error)?;
@@ -551,6 +645,14 @@ mod tests {
                     id INTEGER PRIMARY KEY AUTOINCREMENT,transcript_segment_id INTEGER NOT NULL
                  );
                  CREATE TABLE audio_segment(id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL);
+                 CREATE TABLE speaker_voiceprint(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL,
+                    source VARCHAR(16) NOT NULL
+                 );
+                 CREATE TABLE speaker_voiceprint_rejection(
+                    voiceprint_id INTEGER NOT NULL,identity_id INTEGER NOT NULL,
+                    PRIMARY KEY(voiceprint_id,identity_id)
+                 );
                  CREATE TABLE model_call(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,post_id INTEGER NOT NULL,
                     model_name TEXT NOT NULL,prompt TEXT NOT NULL
@@ -559,7 +661,8 @@ mod tests {
                     id TEXT PRIMARY KEY,jobs_manager_run_id TEXT,post_guid TEXT NOT NULL,
                     status TEXT NOT NULL,current_step INTEGER,step_name TEXT,
                     progress_percentage REAL,started_at DATETIME,completed_at DATETIME,
-                    error_message TEXT,created_at DATETIME,stage_history JSON
+                    error_message TEXT,created_at DATETIME,stage_history JSON,
+                    dismissed_at DATETIME
                  );
                  CREATE TABLE jobs_manager_run(
                     id TEXT PRIMARY KEY,status TEXT NOT NULL,trigger TEXT NOT NULL,
@@ -612,7 +715,7 @@ mod tests {
             .execute(
                 "INSERT INTO processing_job VALUES (
                     'job',NULL,'guid','completed',4,'Done',100,NULL,'2026-01-01',NULL,
-                    '2026-01-01','[]')",
+                    '2026-01-01','[]','2026-01-02 00:00:00.000000')",
                 [],
             )
             .unwrap();
@@ -660,6 +763,9 @@ mod tests {
             )
             .unwrap();
         seed_graph(&connection, 1);
+        connection
+            .execute("UPDATE processing_job SET status='failed'", [])
+            .unwrap();
         let transaction = connection.transaction().unwrap();
         assert_eq!(cleanup_missing_audio_paths(&transaction).unwrap(), json!(1));
         transaction.commit().unwrap();
@@ -672,6 +778,12 @@ mod tests {
             .unwrap();
         assert_eq!(post.0, None);
         assert_eq!(post.1, existing.canonicalize().unwrap().to_string_lossy());
+        let dismissed_at: Option<String> = connection
+            .query_row("SELECT dismissed_at FROM processing_job", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(dismissed_at, None);
         let job: (
             String,
             i64,
@@ -709,10 +821,49 @@ mod tests {
     }
 
     #[test]
+    fn missing_path_scan_keeps_a_finished_job_that_only_lost_its_original() {
+        let temp = TempDir::new().unwrap();
+        let processed = temp.path().join("processed.mp3");
+        fs::write(&processed, b"audio").unwrap();
+        for status in ["completed", "skipped"] {
+            let mut connection = Connection::open_in_memory().unwrap();
+            schema(&connection);
+            connection
+                .execute(
+                    "UPDATE post SET processed_audio_path=?1 WHERE id=1",
+                    [processed.to_string_lossy().into_owned()],
+                )
+                .unwrap();
+            seed_graph(&connection, 1);
+            connection
+                .execute("UPDATE processing_job SET status=?1", [status])
+                .unwrap();
+            let transaction = connection.transaction().unwrap();
+            assert_eq!(cleanup_missing_audio_paths(&transaction).unwrap(), json!(1));
+            transaction.commit().unwrap();
+            let after: (Option<String>, String) = connection
+                .query_row(
+                    "SELECT post.unprocessed_audio_path, job.status
+                     FROM post JOIN processing_job job ON job.post_guid=post.guid",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(after, (None, status.to_string()));
+        }
+    }
+
+    #[test]
     fn clear_all_handles_more_than_one_batch_and_removes_entire_graph() {
         let mut connection = Connection::open_in_memory().unwrap();
         schema(&connection);
         seed_graph(&connection, 501);
+        connection
+            .execute_batch(
+                "INSERT INTO speaker_voiceprint(post_id,source) VALUES (1,'server');
+             INSERT INTO speaker_voiceprint_rejection VALUES (1,7);",
+            )
+            .unwrap();
         let transaction = connection.transaction().unwrap();
         assert_eq!(
             clear_post_processing_data(
@@ -723,6 +874,16 @@ mod tests {
             json!({"post_id":1})
         );
         transaction.commit().unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM speaker_voiceprint_rejection",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
         for table in [
             "transcript_segment",
             "identification",
@@ -767,6 +928,15 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         schema(&connection);
         seed_graph(&connection, 3);
+        connection
+            .execute(
+                "INSERT INTO speaker_voiceprint(post_id,source) VALUES (1,'server')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute("INSERT INTO speaker_voiceprint_rejection VALUES (1,7)", [])
+            .unwrap();
         let transaction = connection.transaction().unwrap();
         clear_post_processing_data_keep_transcript(
             &transaction,
@@ -774,6 +944,23 @@ mod tests {
         )
         .unwrap();
         transaction.commit().unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM speaker_voiceprint_rejection",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM speaker_voiceprint", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
         assert_eq!(
             connection
                 .query_row("SELECT COUNT(*) FROM transcript_segment", [], |row| row
@@ -977,5 +1164,163 @@ mod tests {
             )
             .unwrap();
         assert_eq!(run, ("pending".into(), 0));
+    }
+
+    #[test]
+    fn cleanup_original_audio_only_unlinks_unprocessed_and_preserves_rest() {
+        let temp = TempDir::new().unwrap();
+        let input = temp.path().join("orig.mp3");
+        let output = temp.path().join("proc.mp3");
+        fs::write(&input, b"orig").unwrap();
+        fs::write(&output, b"proc").unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
+        schema(&connection);
+        connection
+            .execute(
+                "UPDATE post SET unprocessed_audio_path=?1,processed_audio_path=?2 WHERE id=1",
+                rusqlite::params![
+                    input.to_string_lossy().into_owned(),
+                    output.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap();
+        seed_graph(&connection, 1);
+        let transaction = connection.transaction().unwrap();
+        assert_eq!(
+            cleanup_original_audio_only(
+                &transaction,
+                &Map::from_iter([("post_id".to_owned(), json!(1))]),
+            )
+            .unwrap(),
+            json!({"post_id":1})
+        );
+        transaction.commit().unwrap();
+        assert!(!input.exists());
+        assert!(output.is_file());
+        let row: (Option<String>, String, i64, i64) = connection
+            .query_row(
+                "SELECT unprocessed_audio_path,processed_audio_path,whitelisted,duration FROM post WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, output.to_string_lossy().into_owned(), 1, 42));
+        let job_status: String = connection
+            .query_row("SELECT status FROM processing_job", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(job_status, "completed");
+    }
+
+    #[test]
+    fn cleanup_original_audio_only_skips_failed_pending_and_running_jobs() {
+        for status in ["failed", "pending", "running"] {
+            let temp = TempDir::new().unwrap();
+            let input = temp.path().join("orig.mp3");
+            let output = temp.path().join("proc.mp3");
+            fs::write(&input, b"orig").unwrap();
+            fs::write(&output, b"proc").unwrap();
+            let mut connection = Connection::open_in_memory().unwrap();
+            schema(&connection);
+            connection
+                .execute(
+                    "UPDATE post SET unprocessed_audio_path=?1,processed_audio_path=?2 WHERE id=1",
+                    rusqlite::params![
+                        input.to_string_lossy().into_owned(),
+                        output.to_string_lossy().into_owned(),
+                    ],
+                )
+                .unwrap();
+            seed_graph(&connection, 1);
+            connection
+                .execute("UPDATE processing_job SET status=?1", [status])
+                .unwrap();
+            let transaction = connection.transaction().unwrap();
+            assert_eq!(
+                cleanup_original_audio_only(
+                    &transaction,
+                    &Map::from_iter([("post_id".to_owned(), json!(1))]),
+                )
+                .unwrap(),
+                json!({"post_id":1})
+            );
+            transaction.commit().unwrap();
+            assert!(input.is_file(), "status={status} should keep file");
+            let unprocessed: Option<String> = connection
+                .query_row(
+                    "SELECT unprocessed_audio_path FROM post WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                unprocessed,
+                Some(input.to_string_lossy().into_owned()),
+                "status={status} should keep path"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_original_audio_only_ignores_later_skipped_job() {
+        for (status, removed) in [("completed", true), ("failed", false), ("cancelled", false)] {
+            let temp = TempDir::new().unwrap();
+            let input = temp.path().join("orig.mp3");
+            fs::write(&input, b"orig").unwrap();
+            let mut connection = Connection::open_in_memory().unwrap();
+            schema(&connection);
+            connection
+                .execute(
+                    "UPDATE post SET unprocessed_audio_path=?1 WHERE id=1",
+                    [input.to_string_lossy().into_owned()],
+                )
+                .unwrap();
+            seed_graph(&connection, 1);
+            connection
+                .execute("UPDATE processing_job SET status=?1", [status])
+                .unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TEMP TABLE later AS SELECT * FROM processing_job;
+                     UPDATE later SET id='later',status='skipped',created_at='2999-01-01';
+                     INSERT INTO processing_job SELECT * FROM later;",
+                )
+                .unwrap();
+            let transaction = connection.transaction().unwrap();
+            cleanup_original_audio_only(
+                &transaction,
+                &Map::from_iter([("post_id".to_owned(), json!(1))]),
+            )
+            .unwrap();
+            transaction.commit().unwrap();
+            assert_eq!(!input.exists(), removed, "status={status}");
+        }
+    }
+
+    #[test]
+    fn clear_post_processing_data_can_preserve_unprocessed_audio_path() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        schema(&connection);
+        seed_graph(&connection, 2);
+        let transaction = connection.transaction().unwrap();
+        assert_eq!(
+            clear_post_processing_data(
+                &transaction,
+                &Map::from_iter([
+                    ("post_id".to_owned(), json!(1)),
+                    ("preserve_unprocessed".to_owned(), json!(true)),
+                ]),
+            )
+            .unwrap(),
+            json!({"post_id":1})
+        );
+        transaction.commit().unwrap();
+        let row: (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT unprocessed_audio_path,processed_audio_path FROM post WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (Some("/missing/input.mp3".into()), None));
     }
 }

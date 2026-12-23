@@ -13,3 +13,4 @@ pub mod settings;
 pub mod system;
 pub mod transport;
 pub mod users;
+pub mod voiceprints;

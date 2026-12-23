@@ -79,6 +79,12 @@ class CommandExecutor:
         self.register_action(
             "reassign_pending_jobs", writer_actions.reassign_pending_jobs_action
         )
+        self.register_action(
+            "dismiss_failed_job", writer_actions.dismiss_failed_job_action
+        )
+        self.register_action(
+            "dismiss_all_failed_jobs", writer_actions.dismiss_all_failed_jobs_action
+        )
         self.register_action("refresh_feed", writer_actions.refresh_feed_action)
         self.register_action("add_feed", writer_actions.add_feed_action)
         self.register_action(
@@ -98,6 +104,10 @@ class CommandExecutor:
         self.register_action(
             "cleanup_processed_post_files_only",
             writer_actions.cleanup_processed_post_files_only_action,
+        )
+        self.register_action(
+            "cleanup_original_audio_only",
+            writer_actions.cleanup_original_audio_only_action,
         )
         self.register_action(
             "prepare_post_for_auto_retry",
@@ -208,6 +218,46 @@ class CommandExecutor:
         )
         self.register_action(
             "replace_audio_segments", writer_actions.replace_audio_segments_action
+        )
+        self.register_action(
+            "replace_server_voiceprints",
+            writer_actions.replace_server_voiceprints_action,
+        )
+        self.register_action(
+            "upsert_voiceprints_backfill",
+            writer_actions.upsert_voiceprints_backfill_action,
+        )
+        self.register_action(
+            "name_speaker_voiceprint",
+            writer_actions.name_speaker_voiceprint_action,
+        )
+        self.register_action(
+            "update_voiceprint_matches",
+            writer_actions.update_voiceprint_matches_action,
+        )
+        self.register_action(
+            "assign_voiceprints_identity",
+            writer_actions.assign_voiceprints_identity_action,
+        )
+        self.register_action(
+            "reject_voiceprint_suggestion",
+            writer_actions.reject_voiceprint_suggestion_action,
+        )
+        self.register_action(
+            "rename_speaker_identity",
+            writer_actions.rename_speaker_identity_action,
+        )
+        self.register_action(
+            "merge_speaker_identities",
+            writer_actions.merge_speaker_identities_action,
+        )
+        self.register_action(
+            "hold_voiceprints",
+            writer_actions.hold_voiceprints_action,
+        )
+        self.register_action(
+            "delete_feed_voiceprints",
+            writer_actions.delete_feed_voiceprints_action,
         )
         self.register_action(
             "update_user_last_active", writer_actions.update_user_last_active_action

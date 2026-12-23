@@ -165,6 +165,7 @@ def ensure_defaults() -> None:
             "background_update_interval_minute": DEFAULTS.APP_BACKGROUND_UPDATE_INTERVAL_MINUTE,
             "automatically_whitelist_new_episodes": DEFAULTS.APP_AUTOMATICALLY_WHITELIST_NEW_EPISODES,
             "post_cleanup_retention_days": DEFAULTS.APP_POST_CLEANUP_RETENTION_DAYS,
+            "original_audio_retention_days": DEFAULTS.APP_ORIGINAL_AUDIO_RETENTION_DAYS,
             "number_of_episodes_to_whitelist_from_archive_of_new_feed": DEFAULTS.APP_NUM_EPISODES_TO_WHITELIST_FROM_ARCHIVE_OF_NEW_FEED,
             "enable_public_landing_page": DEFAULTS.APP_ENABLE_PUBLIC_LANDING_PAGE,
             "user_limit_total": DEFAULTS.APP_USER_LIMIT_TOTAL,
@@ -277,6 +278,7 @@ def read_combined() -> dict[str, Any]:
             "background_update_interval_minute": app_s.background_update_interval_minute,
             "automatically_whitelist_new_episodes": app_s.automatically_whitelist_new_episodes,
             "post_cleanup_retention_days": app_s.post_cleanup_retention_days,
+            "original_audio_retention_days": app_s.original_audio_retention_days,
             "number_of_episodes_to_whitelist_from_archive_of_new_feed": app_s.number_of_episodes_to_whitelist_from_archive_of_new_feed,
             "enable_public_landing_page": app_s.enable_public_landing_page,
             "user_limit_total": app_s.user_limit_total,
@@ -424,15 +426,18 @@ def _update_section_output(data: dict[str, Any]) -> None:
     )
 
 
-def _update_section_app(data: dict[str, Any]) -> tuple[int | None, int | None]:
+def _update_section_app(
+    data: dict[str, Any],
+) -> int | None:
+    """Apply the app settings and return the previous refresh interval."""
     row = db.session.get(AppSettings, 1)
     assert row is not None
     old_interval: int | None = row.background_update_interval_minute
-    old_retention: int | None = row.post_cleanup_retention_days
     for key in [
         "background_update_interval_minute",
         "automatically_whitelist_new_episodes",
         "post_cleanup_retention_days",
+        "original_audio_retention_days",
         "number_of_episodes_to_whitelist_from_archive_of_new_feed",
         "enable_public_landing_page",
         "user_limit_total",
@@ -449,7 +454,7 @@ def _update_section_app(data: dict[str, Any]) -> tuple[int | None, int | None]:
         context="update_app_settings",
         logger_obj=logger,
     )
-    return old_interval, old_retention
+    return old_interval
 
 
 def _update_section_notifications(data: dict[str, Any]) -> None:
@@ -510,21 +515,11 @@ def _maybe_reschedule_refresh_job(
         reschedule(job_id, trigger="interval", minutes=int(new_interval))
 
 
-def _maybe_disable_cleanup_job(
-    old_retention: int | None, new_retention: int | None
-) -> None:
-    if old_retention == new_retention:
-        return
+def _ensure_cleanup_job() -> None:
+    from app.background import schedule_cleanup_job
 
-    job_id = "cleanup_processed_posts"
-    job = scheduler.get_job(job_id)
-
-    if new_retention is None or new_retention <= 0:
-        if job:
-            try:
-                scheduler.remove_job(job_id)
-            except Exception:  # noqa: BLE001
-                pass
+    if not scheduler.get_job("cleanup_processed_posts"):
+        schedule_cleanup_job()
 
 
 def apply_app_scheduler_side_effects(
@@ -535,10 +530,7 @@ def apply_app_scheduler_side_effects(
         previous.get("background_update_interval_minute"),
         current.get("background_update_interval_minute"),
     )
-    _maybe_disable_cleanup_job(
-        previous.get("post_cleanup_retention_days"),
-        current.get("post_cleanup_retention_days"),
-    )
+    _ensure_cleanup_job()
 
 
 def update_combined(payload: dict[str, Any]) -> dict[str, Any]:
@@ -551,14 +543,14 @@ def update_combined(payload: dict[str, Any]) -> dict[str, Any]:
     if "output" in payload:
         _update_section_output(payload["output"] or {})
     if "app" in payload:
-        old_interval, old_retention = _update_section_app(payload["app"] or {})
+        old_interval = _update_section_app(payload["app"] or {})
 
         app_s = db.session.get(AppSettings, 1)
         if app_s:
             _maybe_reschedule_refresh_job(
                 old_interval, app_s.background_update_interval_minute
             )
-            _maybe_disable_cleanup_job(old_retention, app_s.post_cleanup_retention_days)
+            _ensure_cleanup_job()
     if "notifications" in payload:
         _update_section_notifications(payload["notifications"] or {})
 
@@ -684,6 +676,16 @@ def to_pydantic_config() -> PydanticConfig:
             "background_update_interval_minute"
         ),
         post_cleanup_retention_days=data["app"].get("post_cleanup_retention_days"),
+        original_audio_retention_days=max(
+            0,
+            int(
+                data["app"].get(
+                    "original_audio_retention_days",
+                    DEFAULTS.APP_ORIGINAL_AUDIO_RETENTION_DAYS,
+                )
+                or 0
+            ),
+        ),
         whisper=whisper_obj,
         automatically_whitelist_new_episodes=bool(
             data["app"].get(
@@ -792,6 +794,22 @@ def _log_initial_snapshot(cfg: PydanticConfig) -> None:
     )
 
 
+def _apply_app_env_overrides(cfg: PydanticConfig) -> None:
+    env_original_audio_retention = _parse_int(
+        os.environ.get("ORIGINAL_AUDIO_RETENTION_DAYS"),
+        env_name="ORIGINAL_AUDIO_RETENTION_DAYS",
+    )
+    if env_original_audio_retention is None:
+        return
+    if env_original_audio_retention >= 0:
+        cfg.original_audio_retention_days = env_original_audio_retention
+    else:
+        logger.warning(
+            "Ignoring negative ORIGINAL_AUDIO_RETENTION_DAYS=%s",
+            env_original_audio_retention,
+        )
+
+
 def _apply_top_level_env_overrides(cfg: PydanticConfig) -> None:
     env_llm_key = (
         os.environ.get("LLM_API_KEY")
@@ -861,6 +879,8 @@ def _apply_top_level_env_overrides(cfg: PydanticConfig) -> None:
                 "default|flex|priority|auto)",
                 env_service_tier,
             )
+
+    _apply_app_env_overrides(cfg)
 
 
 def _apply_remote_whisper_runtime_overrides(whisper: RemoteWhisperConfig) -> None:
