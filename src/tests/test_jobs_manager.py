@@ -14,6 +14,7 @@ import app.jobs_manager as jobs_manager_module
 from app.extensions import db
 from app.jobs_manager import JobsManager
 from app.models import Feed, JobsManagerRun, ModelCall, Post, ProcessingJob
+from app.writer.actions.jobs import update_job_status_action
 
 
 def _create_feed() -> Feed:
@@ -562,3 +563,65 @@ def test_service_tier_summary_reports_flex_fallback_as_mixed(app) -> None:
 
     assert summary[mixed_post.id]["mixed"] is True
     assert summary[flex_only_post.id]["mixed"] is False
+
+
+def test_failed_job_uses_step_name_as_error_message(app) -> None:
+    with app.app_context():
+        job = ProcessingJob(post_guid="failed-step-name", status="running")
+        cancelled = ProcessingJob(post_guid="cancelled-step-name", status="running")
+        explicit = ProcessingJob(post_guid="explicit-error", status="running")
+        db.session.add_all([job, cancelled, explicit])
+        db.session.commit()
+
+        update_job_status_action(
+            {
+                "job_id": job.id,
+                "status": "failed",
+                "step": 2,
+                "step_name": "Transcription writer timed out",
+            }
+        )
+        update_job_status_action(
+            {
+                "job_id": cancelled.id,
+                "status": "cancelled",
+                "step": 2,
+                "step_name": "Cancelled by operator",
+            }
+        )
+        update_job_status_action(
+            {
+                "job_id": explicit.id,
+                "status": "failed",
+                "step": 2,
+                "step_name": "Generic failure step",
+                "error_message": "Explicit root cause",
+            }
+        )
+        db.session.flush()
+        assert job.error_message == "Transcription writer timed out"
+        assert cancelled.error_message == "Cancelled by operator"
+        assert explicit.error_message == "Explicit root cause"
+
+        preserved = ProcessingJob(post_guid="cancelled-preserve", status="running")
+        db.session.add(preserved)
+        db.session.commit()
+        update_job_status_action(
+            {
+                "job_id": preserved.id,
+                "status": "cancelled",
+                "step": 2,
+                "step_name": "Cancelling",
+                "error_message": "Cancelled by user request",
+            }
+        )
+        update_job_status_action(
+            {
+                "job_id": preserved.id,
+                "status": "cancelled",
+                "step": 2,
+                "step_name": "Cancelled",
+            }
+        )
+        db.session.flush()
+        assert preserved.error_message == "Cancelled by user request"

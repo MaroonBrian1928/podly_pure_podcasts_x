@@ -334,6 +334,19 @@ fn update_job_status(
     }
     if let Some(message) = params.get("error_message").filter(|value| truthy(value)) {
         update_job_column(transaction, &job_id, "error_message", sql_scalar(message)?)?;
+    } else if matches!(status.as_str(), Some("failed" | "cancelled"))
+        && truthy(&step_name)
+        && !current
+            .error_message
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+    {
+        update_job_column(
+            transaction,
+            &job_id,
+            "error_message",
+            sql_scalar(&step_name)?,
+        )?;
     }
     let status_text = status.as_str();
     if status_text == Some("running") && current.started_at.is_none() {
@@ -601,6 +614,7 @@ struct JobStatusRow {
     run_id: Option<String>,
     started_at: Option<String>,
     completed_at: Option<String>,
+    error_message: Option<String>,
     history: Vec<Value>,
 }
 
@@ -610,11 +624,11 @@ fn job_status_row(
 ) -> Result<Option<JobStatusRow>, RpcError> {
     transaction
         .query_row(
-            "SELECT status,jobs_manager_run_id,started_at,completed_at,stage_history
+            "SELECT status,jobs_manager_run_id,started_at,completed_at,error_message,stage_history
              FROM processing_job WHERE id=?1",
             [job_id],
             |row| {
-                let history: Option<String> = row.get(4)?;
+                let history: Option<String> = row.get(5)?;
                 let history = history
                     .and_then(|value| serde_json::from_str::<Vec<Value>>(&value).ok())
                     .unwrap_or_default();
@@ -623,6 +637,7 @@ fn job_status_row(
                     run_id: row.get(1)?,
                     started_at: row.get(2)?,
                     completed_at: row.get(3)?,
+                    error_message: row.get(4)?,
                     history,
                 })
             },
@@ -982,6 +997,101 @@ mod tests {
         assert_eq!(result, json!({"job_id":"job","status":"cancelled"}));
         assert_eq!(after, before);
         transaction.commit().unwrap();
+    }
+
+    #[test]
+    fn failed_status_uses_step_name_when_error_is_missing() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        schema(&connection);
+        let transaction = connection.transaction().unwrap();
+        create(&transaction, "job", "guid", "running", "2026-01-01");
+        create(&transaction, "job-cancel", "guid", "running", "2026-01-01");
+        create(
+            &transaction,
+            "job-explicit",
+            "guid",
+            "running",
+            "2026-01-01",
+        );
+        update_job_status(
+            &transaction,
+            &Map::from_iter([
+                ("job_id".to_owned(), json!("job")),
+                ("status".to_owned(), json!("failed")),
+                ("step".to_owned(), json!(2)),
+                (
+                    "step_name".to_owned(),
+                    json!("Transcription writer timed out"),
+                ),
+            ]),
+        )
+        .unwrap();
+        update_job_status(
+            &transaction,
+            &Map::from_iter([
+                ("job_id".to_owned(), json!("job-cancel")),
+                ("status".to_owned(), json!("cancelled")),
+                ("step".to_owned(), json!(2)),
+                ("step_name".to_owned(), json!("Cancelled by operator")),
+            ]),
+        )
+        .unwrap();
+        update_job_status(
+            &transaction,
+            &Map::from_iter([
+                ("job_id".to_owned(), json!("job-explicit")),
+                ("status".to_owned(), json!("failed")),
+                ("step".to_owned(), json!(2)),
+                ("step_name".to_owned(), json!("Generic failure step")),
+                ("error_message".to_owned(), json!("Explicit root cause")),
+            ]),
+        )
+        .unwrap();
+        let message = |id: &str| -> String {
+            transaction
+                .query_row(
+                    "SELECT error_message FROM processing_job WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(message("job"), "Transcription writer timed out");
+        assert_eq!(message("job-cancel"), "Cancelled by operator");
+        assert_eq!(message("job-explicit"), "Explicit root cause");
+
+        create(
+            &transaction,
+            "job-cancel-preserve",
+            "guid",
+            "running",
+            "2026-01-01",
+        );
+        update_job_status(
+            &transaction,
+            &Map::from_iter([
+                ("job_id".to_owned(), json!("job-cancel-preserve")),
+                ("status".to_owned(), json!("cancelled")),
+                ("step".to_owned(), json!(2)),
+                ("step_name".to_owned(), json!("Cancelling")),
+                (
+                    "error_message".to_owned(),
+                    json!("Cancelled by user request"),
+                ),
+            ]),
+        )
+        .unwrap();
+        update_job_status(
+            &transaction,
+            &Map::from_iter([
+                ("job_id".to_owned(), json!("job-cancel-preserve")),
+                ("status".to_owned(), json!("cancelled")),
+                ("step".to_owned(), json!(2)),
+                ("step_name".to_owned(), json!("Cancelled")),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(message("job-cancel-preserve"), "Cancelled by user request");
     }
 
     #[test]
