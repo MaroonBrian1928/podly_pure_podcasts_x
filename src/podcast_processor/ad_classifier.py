@@ -19,6 +19,7 @@ from sqlalchemy import and_
 from app.extensions import db
 from app.memory_pressure import collect_incremental
 from app.models import AudioSegment, Identification, ModelCall, Post, TranscriptSegment
+from app.speaker_roles import speaker_roles_for_prompt
 from app.writer.batching import (
     batch_count_for,
     get_writer_batch_size,
@@ -195,6 +196,8 @@ class AdClassifier:
         self._deferred_marks: list[DeferredAdMark] = []
         self._prompt_context: dict[str, str] = {}
         self._prompt_context_post_id: int | None = None
+        self._speaker_roles: dict[str, str] = {}
+        self._speaker_roles_post_id: int | None = None
 
         # Initialize cue detector for neighbor expansion
         self.cue_detector = CueDetector()
@@ -249,6 +252,7 @@ class AdClassifier:
         # so a flag from a prior post can't leak into this one's outcome.
         self.had_parse_error = False
         self._deferred_marks = []
+        self._speaker_roles_post_id = None
 
         self.logger.info(
             f"Starting ad classification for post {post.id} with {len(transcript_segments)} segments."
@@ -1033,14 +1037,19 @@ class AdClassifier:
             current_chunk_db_segments=current_chunk_db_segments,
         )
 
+        speaker_roles = self._speaker_roles_for(post)
+
         return user_prompt_template.render(
             **self._prompt_context_for(post),
-            speaker_context=build_speaker_context_for_prompt(all_prompt_segments),
+            speaker_context=build_speaker_context_for_prompt(
+                all_prompt_segments, speaker_roles
+            ),
             transcript=transcript_excerpt_for_prompt(
                 segments=temp_pydantic_segments_for_prompt,
                 includes_start=includes_start,
                 includes_end=includes_end,
                 audio_markers=audio_markers,
+                speaker_roles=speaker_roles,
             ),
         )
 
@@ -1370,6 +1379,12 @@ class AdClassifier:
             self._prompt_context = self._build_prompt_context(post)
             self._prompt_context_post_id = post.id
         return self._prompt_context
+
+    def _speaker_roles_for(self, post: Post) -> dict[str, str]:
+        if self._speaker_roles_post_id != post.id:
+            self._speaker_roles = speaker_roles_for_prompt(post.id)
+            self._speaker_roles_post_id = post.id
+        return self._speaker_roles
 
     def _build_prompt_context(self, post: Post) -> dict[str, str]:
         feed = getattr(post, "feed", None)

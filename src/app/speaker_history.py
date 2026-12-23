@@ -149,7 +149,10 @@ def _chunks(values: Sequence[int]) -> Iterable[Sequence[int]]:
 
 
 def _named_labels(
-    feed_ids: Sequence[int], identity_id: int | None = None
+    feed_ids: Sequence[int],
+    identity_id: int | None = None,
+    *,
+    post_ids: Sequence[int] | None = None,
 ) -> dict[int, dict[str, tuple[int, str]]]:
     """post_id -> label -> (identity_id, status) for verified/auto labels.
 
@@ -172,6 +175,8 @@ def _named_labels(
             .join(Post, Post.id == SpeakerVoiceprint.post_id)
             .filter(Post.feed_id.in_(chunk))
         )
+        if post_ids is not None:
+            query = query.filter(SpeakerVoiceprint.post_id.in_(post_ids))
         if identity_id is not None:
             labelled_posts = (
                 db.session.query(SpeakerVoiceprint.post_id)

@@ -185,6 +185,29 @@ times mapped across the ad cuts) to ParakeetX's `/v1/audio/diarization`
 route, and falls back to a diarized transcription on servers without that
 route. It never re-downloads episodes and doesn't change transcripts or audio.
 
+### Speaker roles in the ad prompt (experimental)
+
+Two flags, both off by default, tell the ad-detection LLM what role a voice has
+had in up to 20 earlier episodes of the same show:
+
+```env
+PODLY_SPEAKER_REGULARS_PROMPT_ENABLED=false
+PODLY_SPEAKER_AD_VOICES_PROMPT_ENABLED=false
+```
+
+- `PODLY_SPEAKER_REGULARS_PROMPT_ENABLED` marks people recognised on most of
+  those episodes: `[speaker=SPEAKER_00 regular]`. It needs at least 5 earlier
+  episodes with voiceprints.
+- `PODLY_SPEAKER_AD_VOICES_PROMPT_ENABLED` marks voices heard almost only in ads
+  on at least 2 of them, named or not: `[speaker=SPEAKER_03 ad-voice]`. Voiceprints
+  backfilled from audio with the ads already cut hold few ad voices, so this
+  may find nothing at first.
+
+Both need voiceprints on for the show. The roles are hints to the LLM and never
+keep or cut audio by themselves. Names, scores and counts from earlier episodes
+aren't sent. Turning a flag on or off changes the ad prompts of episodes that
+have a role, so those are classified again on their next reprocess.
+
 ### INA audio segmentation
 
 A transcript holds only words, so the LLM can't hear the music stings and

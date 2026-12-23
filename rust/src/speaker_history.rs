@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod analytics;
 mod anomalies;
+mod roles;
 mod search;
 
 pub(crate) type Interval = (f64, f64);
@@ -28,6 +29,7 @@ pub(crate) fn run(op: &str, conn: &Connection, request: &Value) -> Result<Value>
         "analytics" => analytics::run(conn, request),
         "search" => search::run(conn, request),
         "anomalies" => anomalies::run(conn, request),
+        "roles" => roles::run(conn, request),
         other => Err(anyhow!("unknown speakers op: {other}")),
     }
 }
@@ -233,24 +235,33 @@ pub(crate) fn named_labels(
     feed_ids: &[i64],
     identity_id: Option<i64>,
 ) -> Result<NamedLabels> {
-    let mut out: NamedLabels = BTreeMap::new();
     if feed_ids.is_empty() {
-        return Ok(out);
+        return Ok(BTreeMap::new());
     }
-    let mut sql = format!(
-        "SELECT sv.id, sv.post_id, sv.speaker_label, sv.match_status, sv.match_score, sv.identity_id
-         FROM speaker_voiceprint sv JOIN post p ON p.id = sv.post_id
-         WHERE p.feed_id IN ({})",
-        placeholders(feed_ids.len())
-    );
+    let mut filter = format!("p.feed_id IN ({})", placeholders(feed_ids.len()));
     let mut params: Vec<i64> = feed_ids.to_vec();
     if let Some(ident) = identity_id {
-        sql.push_str(
+        filter.push_str(
             " AND sv.post_id IN (SELECT DISTINCT post_id FROM speaker_voiceprint WHERE identity_id = ?)",
         );
         params.push(ident);
     }
-    let mut stmt = conn.prepare(&sql)?;
+    named_labels_where(conn, &filter, &params)
+}
+
+/// `named_labels` restricted to the given episodes.
+pub(crate) fn named_labels_of_posts(conn: &Connection, post_ids: &[i64]) -> Result<NamedLabels> {
+    let filter = format!("sv.post_id IN ({})", placeholders(post_ids.len()));
+    named_labels_where(conn, &filter, post_ids)
+}
+
+fn named_labels_where(conn: &Connection, filter: &str, params: &[i64]) -> Result<NamedLabels> {
+    let mut out: NamedLabels = BTreeMap::new();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT sv.id, sv.post_id, sv.speaker_label, sv.match_status, sv.match_score, sv.identity_id
+         FROM speaker_voiceprint sv JOIN post p ON p.id = sv.post_id
+         WHERE {filter}"
+    ))?;
     let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
         Ok((
             row.get::<_, i64>(0)?,

@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -7,6 +8,15 @@ from shared.audio_segment_utils import prompt_audio_marker_label
 
 DEFAULT_SYSTEM_PROMPT_PATH = "src/system_prompt.txt"
 DEFAULT_USER_PROMPT_TEMPLATE_PATH = "src/user_prompt.jinja"
+
+SPEAKER_ROLES_EXPLANATION = (
+    'After a speaker label, "regular" marks a voice heard on most of this '
+    'show\'s recent episodes, and "ad-voice" marks a voice heard mostly in ads on earlier '
+    "episodes. Regulars also read ads, so an ad read by a regular is still an ad. "
+    "A voice without a tag may be a guest, a host who wasn't recognised, or a new "
+    "ad voice. "
+    "The tags are only hints: what is said decides."
+)
 
 _cue_detector = CueDetector()
 
@@ -18,10 +28,17 @@ class PromptAudioMarker:
     label: str
 
 
-def _format_segment_prefix(segment: Segment) -> str:
+def speaker_tag(speaker_label: str, speaker_roles: Mapping[str, str] | None) -> str:
+    role = (speaker_roles or {}).get(speaker_label.strip())
+    return f"[speaker={speaker_label} {role}]" if role else f"[speaker={speaker_label}]"
+
+
+def _format_segment_prefix(
+    segment: Segment, speaker_roles: Mapping[str, str] | None
+) -> str:
     prefix = f"[{segment.start}]"
     if segment.speaker_label:
-        prefix += f"[speaker={segment.speaker_label}]"
+        prefix += speaker_tag(segment.speaker_label, speaker_roles)
     return prefix
 
 
@@ -57,6 +74,7 @@ def transcript_excerpt_for_prompt(
     includes_start: bool,
     includes_end: bool,
     audio_markers: list[PromptAudioMarker] | None = None,
+    speaker_roles: Mapping[str, str] | None = None,
 ) -> str:
     entries: list[tuple[float, int, str]] = []
 
@@ -75,7 +93,7 @@ def transcript_excerpt_for_prompt(
             (
                 float(segment.start),
                 1,
-                f"{_format_segment_prefix(segment)} "
+                f"{_format_segment_prefix(segment, speaker_roles)} "
                 f"{_cue_detector.highlight_cues(segment.text)}",
             )
         )
@@ -91,7 +109,9 @@ def transcript_excerpt_for_prompt(
     return "\n".join(excerpts)
 
 
-def build_speaker_context_for_prompt(segments: list[Segment]) -> str:
+def build_speaker_context_for_prompt(
+    segments: list[Segment], speaker_roles: Mapping[str, str] | None = None
+) -> str:
     speaker_stats: dict[str, dict[str, float | int]] = {}
 
     for segment in segments:
@@ -134,4 +154,7 @@ def build_speaker_context_for_prompt(segments: list[Segment]) -> str:
             speaker_summaries
         )
 
-    return f"Speaker context: {dominant_summary} across this transcript."
+    context = f"Speaker context: {dominant_summary} across this transcript."
+    if any(label in speaker_stats for label in speaker_roles or {}):
+        context += f" {SPEAKER_ROLES_EXPLANATION}"
+    return context

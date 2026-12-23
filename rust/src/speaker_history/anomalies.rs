@@ -28,7 +28,7 @@ pub(crate) fn run(conn: &Connection, request: &Value) -> Result<Value> {
     Ok(Value::Array(speaker_cut_anomalies(conn, post_id)?))
 }
 
-fn median(values: &[f64]) -> f64 {
+pub(super) fn median(values: &[f64]) -> f64 {
     let mut ordered = values.to_vec();
     ordered.sort_by(|a, b| a.total_cmp(b));
     let mid = ordered.len() / 2;

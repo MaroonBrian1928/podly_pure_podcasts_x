@@ -122,7 +122,7 @@ fn read_rows(conn: &Connection) -> Result<Vec<Voiceprint>> {
         .map_err(Into::into)
 }
 
-fn cosine(a: &[f64], b: &[f64]) -> f64 {
+pub(crate) fn cosine(a: &[f64], b: &[f64]) -> f64 {
     let mut dot = 0.0;
     let mut na = 0.0;
     let mut nb = 0.0;
@@ -358,7 +358,7 @@ pub fn run(args: MatchArgs) -> Result<Value> {
     Ok(json!({"decisions": decisions, "counts": counts, "engine": "rust"}))
 }
 
-fn decode_embedding(dim: i64, raw: &[u8]) -> Vec<f64> {
+pub(crate) fn decode_embedding(dim: i64, raw: &[u8]) -> Vec<f64> {
     if dim > 0 && raw.len() == (dim as usize) * 4 {
         raw.as_chunks::<4>()
             .0

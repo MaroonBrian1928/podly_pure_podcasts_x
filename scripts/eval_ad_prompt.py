@@ -13,6 +13,10 @@ Usage:
   uv run python scripts/eval_ad_prompt.py --db SNAPSHOT --variant current \
       --posts 1,2,3 --runs 5 --out results.json
 Requires LLM_API_KEY. Point --db at a copy of the database.
+--dry-run prints the prompts instead, without a key or any model call.
+--speaker-roles tags voices with their role in the show's earlier episodes, as
+PODLY_SPEAKER_REGULARS_PROMPT_ENABLED and PODLY_SPEAKER_AD_VOICES_PROMPT_ENABLED
+do. Shows with voiceprints switched off get no roles.
 """
 
 from __future__ import annotations
@@ -33,6 +37,15 @@ sys.path.insert(0, str(SRC))
 TRANSCRIPT_LINE = re.compile(r"^\[(TRANSCRIPT START|-?\d)")
 AUDIO_TAG_LINE = re.compile(r"^\[-?[\d.]+\] \[(MUSIC|SILENCE|NOENERGY)\]")
 SPEAKER_TAG = re.compile(r"\[speaker=[^\]]*\]")
+SPEAKER_PREFIX = re.compile(
+    r"^(\[[^\]]+\])\[speaker=([^\]]*?)(?: (?:regular|ad-voice))?\]", re.MULTILINE
+)
+SPEAKER_ROLE_CHOICES = {
+    "none": (),
+    "regulars": ("regular",),
+    "ad-voices": ("ad-voice",),
+    "both": ("regular", "ad-voice"),
+}
 
 
 def strip_audio_cues(body: str) -> str:
@@ -48,7 +61,8 @@ def latest_chunks(con: sqlite3.Connection, post_id: int, model: str):
     rows = con.execute(
         "SELECT id, first_segment_sequence_num, last_segment_sequence_num, prompt "
         "FROM model_call WHERE post_id = ? AND model_name = ? AND status = 'success' "
-        "AND first_segment_sequence_num >= 0 AND prompt LIKE 'You are analyzing \"%' "
+        "AND first_segment_sequence_num >= 0 AND (prompt LIKE 'You are analyzing \"%' "
+        "OR prompt LIKE 'Podcast: \"%') "
         "ORDER BY id",
         (post_id, model),
     ).fetchall()
@@ -99,7 +113,43 @@ def build_legacy_prompts(con, post_id: int, chunks, *, strip: bool, template_pat
     ]
 
 
-def build_current_prompts(con, post_id: int, chunks, *, strip: bool, system_path):
+def load_speaker_roles(db_path: Path, post_id: int, choice: str) -> dict[str, str]:
+    """Roles from the snapshot, treating voiceprints as on by default."""
+    wanted = SPEAKER_ROLE_CHOICES[choice]
+    if not wanted:
+        return {}
+    from flask import Flask
+
+    from app.extensions import db
+    from app.models import Post
+    from app.speaker_roles import compute_speaker_roles
+    from podcast_processor.voiceprints import feed_voiceprints_enabled
+
+    app = Flask(__name__)
+    app.config["SQLALCHEMY_DATABASE_URI"] = (
+        f"sqlite:///file:{db_path.resolve()}?mode=ro&uri=true"
+    )
+    db.init_app(app)
+    with app.app_context():
+        post = db.session.get(Post, post_id)
+        if post is None or not feed_voiceprints_enabled(post.feed, True):
+            return {}
+        roles = compute_speaker_roles(post_id)
+    return {label: role for label, role in roles.items() if role in wanted}
+
+
+def tag_speaker_lines(body: str, speaker_roles: dict[str, str]) -> str:
+    """Give stored transcript lines these roles, dropping any stored ones."""
+    from podcast_processor.prompt import speaker_tag
+
+    return SPEAKER_PREFIX.sub(
+        lambda m: m.group(1) + speaker_tag(m.group(2), speaker_roles), body
+    )
+
+
+def build_current_prompts(
+    con, post_id: int, chunks, *, strip: bool, system_path, speaker_roles=None
+):
     from jinja2 import Template
 
     from podcast_processor.ad_prompt_context import (
@@ -157,12 +207,15 @@ def build_current_prompts(con, post_id: int, chunks, *, strip: bool, system_path
         known_sponsors=sponsors,
         feed_hint=None,
     )
-    speaker_context = "" if strip else build_speaker_context_for_prompt(segments)
+    speaker_roles = speaker_roles or {}
+    speaker_context = (
+        "" if strip else build_speaker_context_for_prompt(segments, speaker_roles)
+    )
     prompts = [
         template.render(
             **context,
             speaker_context=speaker_context,
-            transcript=_body(chunk[3], strip),
+            transcript=tag_speaker_lines(_body(chunk[3], strip), speaker_roles),
         )
         for chunk in chunks
     ]
@@ -211,14 +264,31 @@ async def main() -> None:
         action="store_true",
         help="remove INA tags, speaker labels and the speaker summary",
     )
+    ap.add_argument(
+        "--speaker-roles",
+        choices=list(SPEAKER_ROLE_CHOICES),
+        default="none",
+        help="tag voices with their role (current variant only)",
+    )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the prompts and exit without calling a model",
+    )
     ap.add_argument("--posts", required=True)
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--model", default="gpt-6-luna")
     ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--max-tokens", type=int, default=16000)
     ap.add_argument("--timeout", type=int, default=300)
-    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--out", type=Path, help="required unless --dry-run")
     args = ap.parse_args()
+    if args.out is None and not args.dry_run:
+        ap.error("--out is required unless --dry-run is given")
+    if args.speaker_roles != "none" and args.variant != "current":
+        ap.error("--speaker-roles needs --variant current")
+    if args.speaker_roles != "none" and args.strip_audio_cues:
+        ap.error("--speaker-roles can't be used with --strip-audio-cues")
 
     con = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
     sem = asyncio.Semaphore(args.concurrency)
@@ -245,11 +315,19 @@ async def main() -> None:
                 chunks,
                 strip=args.strip_audio_cues,
                 system_path=args.system_prompt,
+                speaker_roles=load_speaker_roles(args.db, post_id, args.speaker_roles),
             )
         prompts_by_post[post_id] = {"system": system, "user": prompts}
         for run in range(args.runs):
             for chunk, prompt in zip(chunks, prompts, strict=True):
                 jobs.append((post_id, run, chunk[1], chunk[2], system, prompt))
+
+    if args.dry_run:
+        for post_id, built in prompts_by_post.items():
+            print(f"=== post {post_id} system ===\n{built['system']}")
+            for number, prompt in enumerate(built["user"], start=1):
+                print(f"=== post {post_id} chunk {number} ===\n{prompt}")
+        return
 
     print(f"{len(jobs)} calls", flush=True)
     t0 = time.time()
