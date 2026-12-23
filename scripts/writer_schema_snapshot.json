@@ -1,5 +1,5 @@
 {
-  "revision": "d4e28b2ab690",
+  "revision": "af6dd3c7dbe5",
   "tables": {
     "app_settings": {
       "id": {
@@ -1295,6 +1295,13 @@
         "nullable": false,
         "primary_key": false,
         "python_default": true,
+        "server_default": false
+      },
+      "dismissed_at": {
+        "type": "DATETIME",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
         "server_default": false
       }
     },

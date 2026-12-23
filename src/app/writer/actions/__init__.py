@@ -44,6 +44,8 @@ from .jobs import clear_all_jobs_action as clear_all_jobs_action
 from .jobs import create_job_action as create_job_action
 from .jobs import create_job_if_missing_action as create_job_if_missing_action
 from .jobs import dequeue_job_action as dequeue_job_action
+from .jobs import dismiss_all_failed_jobs_action as dismiss_all_failed_jobs_action
+from .jobs import dismiss_failed_job_action as dismiss_failed_job_action
 from .jobs import mark_auto_retry_attempted_action as mark_auto_retry_attempted_action
 from .jobs import mark_cancelled_action as mark_cancelled_action
 from .jobs import (
