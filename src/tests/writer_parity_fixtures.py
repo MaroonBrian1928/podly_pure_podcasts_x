@@ -241,6 +241,7 @@ def _seed_snapshot(
             if app_settings is not None:
                 app_settings.background_update_interval_minute = 1440
                 app_settings.post_cleanup_retention_days = 0
+                app_settings.original_audio_retention_days = 0
 
             # Aggregate RSS caps each feed at three episodes. Seed 67 small
             # feeds so the benchmark exercises a 201-item RSS document without

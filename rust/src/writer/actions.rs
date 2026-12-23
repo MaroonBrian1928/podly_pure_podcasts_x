@@ -131,6 +131,7 @@ impl ActionRegistry {
                         | "merge_speaker_identities"
                         | "delete_feed_voiceprints"
                         | "hold_voiceprints"
+                        | "cleanup_original_audio_only"
                 ) =>
             {
                 Ok(())

@@ -128,6 +128,9 @@ export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = fa
     enabled: isAdmin,
   });
 
+  const originalAudioRetentionDays =
+    configResponse?.config?.app?.original_audio_retention_days ?? 0;
+
   const {
     data: episodesPage,
     isLoading,
@@ -1099,6 +1102,7 @@ export default function FeedDetail({ feed, onClose, onFeedDeleted, slidesIn = fa
                   showWhitelistUi={showWhitelistUi}
                   canModifyEpisodes={canModifyEpisodes}
                   isWhitelistPending={whitelistMutation.isPending}
+                  originalAudioRetentionDays={originalAudioRetentionDays}
                   onToggleExpanded={handleToggleExpanded}
                   onWhitelistToggle={handleWhitelistToggle}
                 />
