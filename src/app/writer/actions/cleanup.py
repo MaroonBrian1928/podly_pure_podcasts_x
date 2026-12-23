@@ -71,6 +71,7 @@ def cleanup_missing_audio_paths_action(params: dict[str, Any]) -> int:
     count = 0
     for post in inconsistent_posts:
         changed = False
+        reprocess = False
         existing_processed_path = find_existing_processed_audio_path(
             processed_audio_path=post.processed_audio_path,
             unprocessed_audio_path=post.unprocessed_audio_path,
@@ -84,15 +85,16 @@ def cleanup_missing_audio_paths_action(params: dict[str, Any]) -> int:
             resolved_processed_path = str(existing_processed_path)
             if post.processed_audio_path != resolved_processed_path:
                 post.processed_audio_path = resolved_processed_path
-                changed = True
+                changed = reprocess = True
         elif post.processed_audio_path:
             post.processed_audio_path = None
-            changed = True
+            changed = reprocess = True
         if post.unprocessed_audio_path and not os.path.exists(
             post.unprocessed_audio_path
         ):
             post.unprocessed_audio_path = None
             changed = True
+            reprocess = reprocess or existing_processed_path is None
 
         if changed:
             latest_job = (
@@ -100,7 +102,12 @@ def cleanup_missing_audio_paths_action(params: dict[str, Any]) -> int:
                 .order_by(ProcessingJob.created_at.desc())
                 .first()
             )
-            if latest_job and latest_job.status not in {"pending", "running"}:
+            # A finished episode that only lost its kept original has nothing to
+            # reprocess.
+            settled = {"pending", "running"}
+            if not reprocess:
+                settled |= {"completed", "skipped"}
+            if latest_job and latest_job.status not in settled:
                 latest_job.status = "pending"
                 latest_job.current_step = 0
                 latest_job.progress_percentage = 0.0

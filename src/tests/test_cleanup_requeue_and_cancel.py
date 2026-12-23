@@ -1,5 +1,7 @@
 from datetime import UTC, datetime
 
+import pytest
+
 from app.extensions import db
 from app.models import Feed, ModelCall, Post, ProcessingJob
 from app.writer.actions.cleanup import cleanup_missing_audio_paths_action
@@ -78,6 +80,35 @@ class TestCleanupRequeuesWhenAudioMissing:
             assert job.status == "pending"
             assert job.error_message is None
             assert job.step_name == "Not started"
+
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [("completed", "completed"), ("skipped", "skipped"), ("failed", "pending")],
+    )
+    def test_lost_original_requeues_only_unfinished_episodes(
+        self, app, tmp_path, status, expected
+    ):
+        processed = tmp_path / "processed.mp3"
+        processed.write_bytes(b"processed")
+        with app.app_context():
+            _, post = _create_feed_and_post(app, guid=f"kept-{status}")
+            post.processed_audio_path = str(processed)
+            job = ProcessingJob(
+                post_guid=post.guid,
+                status=status,
+                completed_at=datetime.now(UTC).replace(tzinfo=None),
+            )
+            db.session.add(job)
+            db.session.commit()
+
+            cleanup_missing_audio_paths_action({})
+            db.session.commit()
+            db.session.refresh(job)
+            db.session.refresh(post)
+
+            assert post.unprocessed_audio_path is None
+            assert post.processed_audio_path == str(processed)
+            assert job.status == expected
 
     def test_pending_job_not_reset(self, app):
         with app.app_context():

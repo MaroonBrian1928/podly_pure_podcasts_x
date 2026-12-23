@@ -94,6 +94,7 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
     for post in posts {
         let existing = find_existing_processed_audio(&post);
         let mut changed = false;
+        let mut reprocess = false;
         match (post.processed.as_deref(), existing.as_ref()) {
             (current, Some(existing)) if current != Some(existing.to_string_lossy().as_ref()) => {
                 transaction
@@ -103,6 +104,7 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
                     )
                     .map_err(database_error)?;
                 changed = true;
+                reprocess = true;
             }
             (Some(_), None) => {
                 transaction
@@ -112,6 +114,7 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
                     )
                     .map_err(database_error)?;
                 changed = true;
+                reprocess = true;
             }
             _ => {}
         }
@@ -127,9 +130,10 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
                 )
                 .map_err(database_error)?;
             changed = true;
+            reprocess |= existing.is_none();
         }
         if changed {
-            reset_latest_terminal_job(transaction, &post.guid)?;
+            reset_latest_terminal_job(transaction, &post.guid, reprocess)?;
             count += 1;
         }
     }
@@ -139,6 +143,7 @@ fn cleanup_missing_audio_paths(transaction: &Transaction<'_>) -> RpcActionResult
 fn reset_latest_terminal_job(
     transaction: &Transaction<'_>,
     post_guid: &str,
+    reprocess: bool,
 ) -> Result<(), RpcError> {
     let latest = transaction
         .query_row(
@@ -152,7 +157,11 @@ fn reset_latest_terminal_job(
     let Some((id, status)) = latest else {
         return Ok(());
     };
-    if matches!(status.as_str(), "pending" | "running") {
+    // A finished episode that only lost its kept original has nothing to
+    // reprocess.
+    if matches!(status.as_str(), "pending" | "running")
+        || (!reprocess && matches!(status.as_str(), "completed" | "skipped"))
+    {
         return Ok(());
     }
     let now = Utc::now().naive_utc();
@@ -754,6 +763,9 @@ mod tests {
             )
             .unwrap();
         seed_graph(&connection, 1);
+        connection
+            .execute("UPDATE processing_job SET status='failed'", [])
+            .unwrap();
         let transaction = connection.transaction().unwrap();
         assert_eq!(cleanup_missing_audio_paths(&transaction).unwrap(), json!(1));
         transaction.commit().unwrap();
@@ -806,6 +818,39 @@ mod tests {
         assert_eq!(job.5, None);
         let history: Value = serde_json::from_str(&job.6).unwrap();
         assert_eq!(history[0]["step_name"], "Not started");
+    }
+
+    #[test]
+    fn missing_path_scan_keeps_a_finished_job_that_only_lost_its_original() {
+        let temp = TempDir::new().unwrap();
+        let processed = temp.path().join("processed.mp3");
+        fs::write(&processed, b"audio").unwrap();
+        for status in ["completed", "skipped"] {
+            let mut connection = Connection::open_in_memory().unwrap();
+            schema(&connection);
+            connection
+                .execute(
+                    "UPDATE post SET processed_audio_path=?1 WHERE id=1",
+                    [processed.to_string_lossy().into_owned()],
+                )
+                .unwrap();
+            seed_graph(&connection, 1);
+            connection
+                .execute("UPDATE processing_job SET status=?1", [status])
+                .unwrap();
+            let transaction = connection.transaction().unwrap();
+            assert_eq!(cleanup_missing_audio_paths(&transaction).unwrap(), json!(1));
+            transaction.commit().unwrap();
+            let after: (Option<String>, String) = connection
+                .query_row(
+                    "SELECT post.unprocessed_audio_path, job.status
+                     FROM post JOIN processing_job job ON job.post_guid=post.guid",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(after, (None, status.to_string()));
+        }
     }
 
     #[test]

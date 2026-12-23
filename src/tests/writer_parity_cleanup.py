@@ -31,6 +31,15 @@ WRITER_DIFFERENTIAL_CASES = (
         "semantics": "reset_in_place_clears_dismissed_at",
     },
     {
+        "case_id": "cleanup_missing_audio_paths_lost_original_keeps_finished_job",
+        "operation": "action",
+        "action": "cleanup_missing_audio_paths",
+        "owner": "cleanup_missing_audio_paths",
+        "owner_group": "cleanup",
+        "source": "src/app/writer/actions/cleanup.py:cleanup_missing_audio_paths_action",
+        "semantics": "lost_original_does_not_requeue_finished_episode",
+    },
+    {
         "case_id": "cleanup_missing_audio_paths_legacy_title_candidate",
         "operation": "action",
         "action": "cleanup_missing_audio_paths",
@@ -374,6 +383,9 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
         derived_path.write_bytes(b"recoverable derived processed audio\n")
         input_value = str(missing_input)
         processed_value = str(stale_processed)
+    elif case_id == "cleanup_missing_audio_paths_lost_original_keeps_finished_job":
+        input_value = str(missing_input)
+        processed_value = str(processed_path)
     elif case_id == "cleanup_missing_audio_paths_legacy_title_candidate":
         legacy_path = srv_root / "Parity feed one" / "Integral duration episode.mp3"
         legacy_path.parent.mkdir(parents=True, exist_ok=True)
@@ -527,6 +539,7 @@ def _seed_backend(  # noqa: PLR0912 - scenario-specific isolated fixture setup
                 ),
             )
         if case_id in {
+            "cleanup_missing_audio_paths_lost_original_keeps_finished_job",
             "cleanup_original_audio_only",
             "cleanup_original_audio_only_ignores_later_skipped_job",
             "cleanup_original_audio_only_undeletable_path",
