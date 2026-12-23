@@ -1085,7 +1085,10 @@ fn new_secret() -> String {
 }
 
 fn hash_token(secret: &str) -> String {
-    format!("{:x}", Sha256::digest(secret.as_bytes()))
+    Sha256::digest(secret.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn database_now() -> String {
@@ -1110,6 +1113,14 @@ fn database_error(_error: rusqlite::Error) -> RpcError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_hash_is_the_lowercase_sha256_hex_that_python_stores() {
+        assert_eq!(
+            super::hash_token("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     #[test]
     fn post_word_timestamps_are_stored_like_the_python_orm() {
         use rusqlite::types::Value as SqlValue;
