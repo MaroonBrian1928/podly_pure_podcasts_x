@@ -35,6 +35,22 @@ def model_uses_max_completion_tokens(model_name: str | None) -> bool:
     )
 
 
+def model_supports_structured_outputs(model_name: str | None) -> bool:
+    """Check if a model supports structured outputs via litellm.
+
+    Uses litellm's supports_response_schema() function to check if the model
+    supports the response_format parameter with json_schema type.
+    """
+    if not model_name:
+        return False
+    try:
+        from litellm import supports_response_schema
+
+        return bool(supports_response_schema(model=model_name))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def model_supports_sampling_params(model_name: str | None) -> bool:
     """Return False when LiteLLM's model map says the model rejects sampling params.
 

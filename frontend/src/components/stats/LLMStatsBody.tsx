@@ -861,15 +861,19 @@ export default function LLMStatsBody({ episodeGuid, onClose }: LLMStatsBodyProps
                                     <span className={`inline-flex px-2 py-1 text-xs font-medium rounded-full ${
                                       identification.label === 'ad'
                                         ? 'bg-red-100 text-red-800'
-                                        : 'bg-green-100 text-green-800'
+                                        : identification.label === 'ad_candidate'
+                                          ? 'bg-gray-100 text-gray-700'
+                                          : 'bg-green-100 text-green-800'
                                     }`}>
                                       {identification.label === 'ad'
                                         ? (identification.mixed ? 'ad (mixed)' : 'ad')
-                                        : identification.label}
+                                        : identification.label === 'ad_candidate'
+                                          ? 'possible ad'
+                                          : identification.label}
                                     </span>
                                   </td>
                                   <td className="px-4 py-3 text-right text-sm tabular-nums text-gray-600">
-                                    {identification.confidence ? identification.confidence.toFixed(2) : 'N/A'}
+                                    {identification.confidence !== null ? identification.confidence.toFixed(2) : 'N/A'}
                                   </td>
                                   <td className="px-4 py-3 text-sm text-gray-600">{identification.model_call_id}</td>
                                   <td className="px-4 py-3 text-sm text-gray-900 max-w-md">

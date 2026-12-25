@@ -1,0 +1,16 @@
+Podcast: "Deep Dive: Distributed Systems, Episode 42"
+Description: An episode about consensus, replication, and real-world outages.
+Duration: 34.8 seconds
+[This is chunk 2 of 2, covering 9s to 35s of 35s total]
+
+TRANSCRIPT CSV (columns: start_time,end_time,text):
+"start_time","end_time","text"
+9.1235,18.5,"First, a word from our sponsor Acme Cloud at acme.example/pod."
+18.5,25.0,"Use code DEEP20 for 20% off."
+25.0,34.8,"Anyway, back to distributed consensus."
+
+Find all ad segments and a few adjacent transition segments on each side of the ad, if possible. 
+Err on the side of returning multiple segments with different confidence levels, especially where your confidence in something being an ad shifts.
+Strongly prefer transition-aware segmentation with confidence gradients near ad boundaries (separate lower-confidence edge segments where appropriate).
+I would rather have too much to work with, lots of low-confidence segments, than have no information at all about segments in and around an ad.
+Return JSON.

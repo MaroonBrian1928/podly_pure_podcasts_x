@@ -169,6 +169,9 @@ export interface LLMConfig {
   self_promo_action?: PromoAction;
   cross_promo_action?: PromoAction;
   llm_service_tier?: 'default' | 'flex' | 'priority' | 'auto';
+  classifier_max_chunk_seconds?: number | null;
+  classifier_chunk_overlap_seconds?: number;
+  classifier_output_format?: 'offsets' | 'spans';
 }
 
 export type WhisperConfig =

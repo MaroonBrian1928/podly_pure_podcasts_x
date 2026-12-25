@@ -1,5 +1,5 @@
 {
-  "revision": "abd0c65c51a8",
+  "revision": "947158b03e91",
   "tables": {
     "app_settings": {
       "id": {
@@ -721,6 +721,27 @@
         "server_default": true
       },
       "llm_service_tier": {
+        "type": "TEXT",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": false
+      },
+      "classifier_max_chunk_seconds": {
+        "type": "INTEGER",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "classifier_chunk_overlap_seconds": {
+        "type": "INTEGER",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": false
+      },
+      "classifier_output_format": {
         "type": "TEXT",
         "nullable": false,
         "primary_key": false,
