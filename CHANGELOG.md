@@ -1,3 +1,16 @@
+# [3.4.0](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/compare/v3.3.1...v3.4.0) (2026-12-18)
+
+
+### Bug Fixes
+
+* **detection:** stop later steps from cutting promos set to keep ([d7da3ce](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/d7da3ce6b24cef56b132a9787368bd41f8daccb5))
+
+
+### Features
+
+* **detection:** label ad categories per segment and drop the excerpt-level penalty ([b34ff87](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/b34ff879440e654561ac451545d0a0ceb5ced30b))
+* **scripts:** replay eval chunks without INA tags and speaker labels ([dd6ee9c](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/commit/dd6ee9c9f9a0f77435602f4c056b200c4fec8dec))
+
 ## [3.3.1](https://github.com/MaroonBrian1928/podly_pure_podcasts_x/compare/v3.3.0...v3.3.1) (2026-12-06)
 
 

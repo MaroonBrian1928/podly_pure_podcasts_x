@@ -19,6 +19,7 @@ from app.models import (
 )
 from app.runtime_config import config as runtime_config
 from shared import defaults as DEFAULTS
+from shared.ad_categories import PROMO_ACTIONS, PromoAction
 from shared.config import Config as PydanticConfig
 from shared.config import (
     GroqWhisperConfig,
@@ -32,6 +33,10 @@ logger = logging.getLogger("global_logger")
 
 def _is_empty(value: Any) -> bool:
     return value is None or value == ""
+
+
+def _promo_action_or_default(value: Any, default: PromoAction) -> PromoAction:
+    return value if value in PROMO_ACTIONS else default
 
 
 def _parse_int(val: Any, *, env_name: str = "") -> int | None:
@@ -179,6 +184,8 @@ def ensure_defaults() -> None:
             "enable_word_level_boundary_refinder": DEFAULTS.ENABLE_WORD_LEVEL_BOUNDARY_REFINDER,
             "enable_llm_chapter_fallback_tagging": DEFAULTS.ENABLE_LLM_CHAPTER_FALLBACK_TAGGING,
             "chapter_full_block_text": DEFAULTS.CHAPTER_FULL_BLOCK_TEXT,
+            "self_promo_action": DEFAULTS.SELF_PROMO_ACTION,
+            "cross_promo_action": DEFAULTS.CROSS_PROMO_ACTION,
             "llm_service_tier": DEFAULTS.LLM_SERVICE_TIER,
             "classifier_max_chunk_seconds": DEFAULTS.CLASSIFIER_MAX_CHUNK_SECONDS,
             "classifier_chunk_overlap_seconds": DEFAULTS.CLASSIFIER_CHUNK_OVERLAP_SECONDS,
@@ -320,6 +327,8 @@ def read_combined() -> dict[str, Any]:
             "enable_word_level_boundary_refinder": llm.enable_word_level_boundary_refinder,
             "enable_llm_chapter_fallback_tagging": llm.enable_llm_chapter_fallback_tagging,
             "chapter_full_block_text": llm.chapter_full_block_text,
+            "self_promo_action": llm.self_promo_action,
+            "cross_promo_action": llm.cross_promo_action,
             "llm_service_tier": llm.llm_service_tier,
             "classifier_max_chunk_seconds": llm.classifier_max_chunk_seconds,
             "classifier_chunk_overlap_seconds": llm.classifier_chunk_overlap_seconds,
@@ -389,6 +398,8 @@ def _update_section_llm(data: dict[str, Any]) -> None:
         "enable_word_level_boundary_refinder",
         "enable_llm_chapter_fallback_tagging",
         "chapter_full_block_text",
+        "self_promo_action",
+        "cross_promo_action",
         "llm_service_tier",
         "classifier_max_chunk_seconds",
         "classifier_chunk_overlap_seconds",
@@ -397,6 +408,10 @@ def _update_section_llm(data: dict[str, Any]) -> None:
         if key in data:
             new_val = data[key]
             if key == "llm_api_key" and _is_empty(new_val):
+                continue
+            if key in ("self_promo_action", "cross_promo_action") and (
+                new_val not in PROMO_ACTIONS
+            ):
                 continue
             setattr(row, key, new_val)
     safe_commit(
@@ -736,6 +751,12 @@ def to_pydantic_config() -> PydanticConfig:
                 "chapter_full_block_text",
                 DEFAULTS.CHAPTER_FULL_BLOCK_TEXT,
             )
+        ),
+        self_promo_action=_promo_action_or_default(
+            data["llm"].get("self_promo_action"), DEFAULTS.SELF_PROMO_ACTION
+        ),
+        cross_promo_action=_promo_action_or_default(
+            data["llm"].get("cross_promo_action"), DEFAULTS.CROSS_PROMO_ACTION
         ),
         llm_service_tier=str(
             data["llm"].get(

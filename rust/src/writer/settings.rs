@@ -34,6 +34,8 @@ const LLM: &[Field] = &[
     field("enable_word_level_boundary_refinder", Kind::Boolean),
     field("enable_llm_chapter_fallback_tagging", Kind::Boolean),
     field("chapter_full_block_text", Kind::Boolean),
+    field("self_promo_action", Kind::Text),
+    field("cross_promo_action", Kind::Text),
     field("llm_service_tier", Kind::Text),
     field("classifier_max_chunk_seconds", Kind::Integer),
     field("classifier_chunk_overlap_seconds", Kind::Integer),
@@ -547,10 +549,11 @@ mod tests {
                 enable_word_level_boundary_refinder BOOLEAN NOT NULL,
                 enable_llm_chapter_fallback_tagging BOOLEAN NOT NULL,
                 chapter_full_block_text BOOLEAN NOT NULL,llm_service_tier TEXT NOT NULL,
+                self_promo_action TEXT NOT NULL,cross_promo_action TEXT NOT NULL,
                 classifier_max_chunk_seconds INTEGER,
                 classifier_chunk_overlap_seconds INTEGER NOT NULL,
                 classifier_output_format TEXT NOT NULL);
-             INSERT INTO llm_settings VALUES(1,NULL,'old',NULL,300,4096,3,5,NULL,0,NULL,1,0,0,0,'default',NULL,0,'offsets');
+             INSERT INTO llm_settings VALUES(1,NULL,'old',NULL,300,4096,3,5,NULL,0,NULL,1,0,0,0,'default','keep','cut',NULL,0,'offsets');
              CREATE TABLE whisper_settings(
                 id INTEGER PRIMARY KEY,whisper_type TEXT NOT NULL,remote_model TEXT NOT NULL,
                 remote_api_key TEXT,remote_base_url TEXT NOT NULL,remote_language TEXT NOT NULL,

@@ -1,7 +1,7 @@
 """add whole-episode classifier preset settings
 
 Revision ID: 947158b03e91
-Revises: e034b58ee2bd
+Revises: abd0c65c51a8
 Create Date: 2026-12-07 10:51:44.230294
 
 """
@@ -11,7 +11,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "947158b03e91"
-down_revision = "e034b58ee2bd"
+down_revision = "abd0c65c51a8"
 branch_labels = None
 depends_on = None
 

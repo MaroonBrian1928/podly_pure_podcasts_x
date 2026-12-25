@@ -35,6 +35,7 @@ def merge_like_cutter(
     runtime_config: Any,
     ad_blocks: list[tuple[float, float]],
     duration_seconds: float,
+    kept_windows: list[tuple[float, float]] | None = None,
 ) -> list[tuple[float, float]]:
     """Apply the cutter's merge to ad blocks, returning second-based windows."""
     merged_ms = audio_processor.merge_ad_segments(
@@ -46,6 +47,7 @@ def merge_like_cutter(
         min_ad_segment_separation_seconds=float(
             runtime_config.output.min_ad_segement_separation_seconds
         ),
+        kept_windows=kept_windows,
     )
     return [(start / 1000.0, end / 1000.0) for start, end in merged_ms]
 
@@ -78,7 +80,11 @@ def rebuild_recorded_windows(
     if not ad_blocks:
         return []
     merged = merge_like_cutter(
-        audio_processor, runtime_config, ad_blocks, original_seconds
+        audio_processor,
+        runtime_config,
+        ad_blocks,
+        original_seconds,
+        audio_processor.get_kept_promo_windows(post),
     )
     fade_ms = int(runtime_config.output.fade_ms)
     effective_ms = audio_processor._effective_removed_windows(

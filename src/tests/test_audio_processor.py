@@ -780,3 +780,107 @@ def test_process_audio_records_fade_inset_windows_in_early_update(
         assert payload["cut_stats_source"] == "recorded"
         assert payload["processed_audio_path"] == "out.mp3"
         assert payload["duration"] == 270.0
+
+
+def test_merge_ad_segments_keeps_promo_between_close_ads(
+    test_processor_with_mocks: AudioProcessor,
+) -> None:
+    # A 30 s kept plug between two sponsor reads under 60 s apart.
+    merged = test_processor_with_mocks.merge_ad_segments(
+        duration_ms=1_000_000,
+        ad_segments=[(100.0, 130.0), (160.0, 190.0)],
+        min_ad_segment_length_seconds=14.0,
+        min_ad_segment_separation_seconds=60.0,
+        kept_windows=[(130.0, 160.0)],
+    )
+    assert merged == [(100_000, 130_000), (160_000, 190_000)]
+
+
+def test_merge_ad_segments_keeps_promo_in_end_extension(
+    test_processor_with_mocks: AudioProcessor,
+) -> None:
+    # Kept credits after the last ad, which ends under 60 s before the end.
+    merged = test_processor_with_mocks.merge_ad_segments(
+        duration_ms=1_000_000,
+        ad_segments=[(900.0, 960.0)],
+        min_ad_segment_length_seconds=14.0,
+        min_ad_segment_separation_seconds=60.0,
+        kept_windows=[(965.0, 995.0)],
+    )
+    assert merged == [(900_000, 965_000), (995_000, 1_000_000)]
+
+
+def test_get_kept_promo_windows_skips_lines_also_cut_as_ads(app: Flask) -> None:
+    with app.app_context():
+        processor = AudioProcessor(
+            config=create_standard_test_config(),
+            logger=logging.getLogger("test_audio_processor"),
+            db_session=db.session,
+        )
+        processor.config.output.min_confidence = 0.74
+        feed = Feed(title="Test Feed", rss_url="https://example.com/feed.xml")
+        db.session.add(feed)
+        db.session.commit()
+        post = Post(
+            feed_id=feed.id,
+            guid="kept-promo-guid",
+            title="Kept Promo Episode",
+            download_url="https://example.com/audio.mp3",
+        )
+        db.session.add(post)
+        db.session.commit()
+        ok_call = ModelCall(
+            post_id=post.id,
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=4,
+            model_name="test-model",
+            prompt="Classify ads",
+            status="success",
+        )
+        failed_call = ModelCall(
+            post_id=post.id,
+            first_segment_sequence_num=0,
+            last_segment_sequence_num=4,
+            model_name="test-model-retry",
+            prompt="Classify ads",
+            status="failed",
+        )
+        db.session.add_all([ok_call, failed_call])
+        db.session.commit()
+        segments = [
+            TranscriptSegment(
+                post_id=post.id,
+                sequence_num=i,
+                start_time=float(i * 6),
+                end_time=float(i * 6 + 6),
+                text=f"Line {i}",
+            )
+            for i in range(5)
+        ]
+        db.session.add_all(segments)
+        db.session.commit()
+
+        def mark(
+            seg: TranscriptSegment, label: str, confidence: float, call: ModelCall
+        ) -> Identification:
+            return Identification(
+                transcript_segment_id=seg.id,
+                model_call_id=call.id,
+                label=label,
+                confidence=confidence,
+            )
+
+        db.session.add_all(
+            [
+                mark(segments[0], "kept_promo", 0.9, ok_call),
+                mark(segments[1], "kept_promo", 0.9, ok_call),
+                mark(segments[2], "kept_promo", 0.9, ok_call),
+                mark(segments[2], "ad", 0.9, ok_call),
+                mark(segments[3], "kept_promo", 0.9, ok_call),
+                mark(segments[3], "ad", 0.5, ok_call),
+                mark(segments[4], "kept_promo", 0.9, failed_call),
+            ]
+        )
+        db.session.commit()
+
+        assert processor.get_kept_promo_windows(post) == [(0.0, 12.0), (18.0, 24.0)]

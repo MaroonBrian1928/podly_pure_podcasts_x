@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -292,38 +293,23 @@ def overlay_beeps_with_ducking(
         for i in range(0, len(merged_windows), _BLEEP_MAX_WINDOWS_PER_PASS)
     ]
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-        current_input = in_path
-        for idx, chunk in enumerate(chunks):
-            is_last = idx == len(chunks) - 1
-            if is_last:
-                _apply_bleep_pass(
-                    current_input,
-                    out_path,
-                    chunk,
-                    audio_duration_ms,
-                    beep_frequency_hz=beep_frequency_hz,
-                    beep_volume=beep_volume,
-                    duck_volume=duck_volume,
-                    fade_ms=fade_ms,
-                    output_codec="libmp3lame",
-                    encoding_args=encoding_args,
-                )
-            else:
-                pass_output = os.path.join(temp_dir, f"bleep_pass_{idx}.wav")
-                _apply_bleep_pass(
-                    current_input,
-                    pass_output,
-                    chunk,
-                    audio_duration_ms,
-                    beep_frequency_hz=beep_frequency_hz,
-                    beep_volume=beep_volume,
-                    duck_volume=duck_volume,
-                    fade_ms=fade_ms,
-                    output_codec="pcm_s16le",
-                    encoding_args={},
-                )
-                current_input = pass_output
+    def apply_pass(
+        pass_in: str, pass_out: str, chunk: list[tuple[int, int]], is_last: bool
+    ) -> None:
+        _apply_bleep_pass(
+            pass_in,
+            pass_out,
+            chunk,
+            audio_duration_ms,
+            beep_frequency_hz=beep_frequency_hz,
+            beep_volume=beep_volume,
+            duck_volume=duck_volume,
+            fade_ms=fade_ms,
+            output_codec="libmp3lame" if is_last else "flac",
+            encoding_args=encoding_args if is_last else {"compression_level": 0},
+        )
+
+    _run_bleep_passes(in_path, out_path, chunks, apply_pass)
 
     logger.info(
         "[FFMPEG_BLEEP] Applied %d censor windows across %d pass(es): %s -> %s",
@@ -335,6 +321,35 @@ def overlay_beeps_with_ducking(
 
 
 _BLEEP_MAX_WINDOWS_PER_PASS = 96
+
+
+def _run_bleep_passes(
+    in_path: str,
+    out_path: str,
+    chunks: list[list[tuple[int, int]]],
+    apply_pass: Callable[[str, str, list[tuple[int, int]], bool], None],
+) -> None:
+    """Chain bleep passes through lossless FLAC intermediates.
+
+    Intermediates live beside the output rather than in the system temp dir
+    (often a small RAM-backed tmpfs), and each is deleted once the next pass
+    has consumed it, so at most two exist at once. Mirrors the Rust sidecar's
+    `run_bleep_passes`.
+    """
+    scratch_parent = os.path.dirname(out_path) or "."
+    with tempfile.TemporaryDirectory(prefix=".bleep-", dir=scratch_parent) as temp_dir:
+        current_input = in_path
+        for idx, chunk in enumerate(chunks):
+            is_last = idx == len(chunks) - 1
+            pass_output = (
+                out_path
+                if is_last
+                else os.path.join(temp_dir, f"bleep_pass_{idx}.flac")
+            )
+            apply_pass(current_input, pass_output, chunk, is_last)
+            if current_input != in_path:
+                os.remove(current_input)
+            current_input = pass_output
 
 
 def _apply_bleep_pass(

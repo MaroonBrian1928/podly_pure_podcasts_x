@@ -58,6 +58,7 @@ from app.routes.feed_utils import (
 )
 from app.runtime_config import config as runtime_config
 from app.writer.client import writer_client
+from shared.ad_categories import FEED_HINT_MAX_CHARS, PROMO_ACTIONS
 
 from .auth_routes import _require_authenticated_user as _auth_get_user
 
@@ -197,6 +198,45 @@ def _apply_feed_bool_update(
     return None
 
 
+def _apply_ad_detection_updates(
+    payload: dict[str, Any],
+    updates: dict[str, Any],
+) -> ResponseReturnValue | None:
+    for field_name in ("self_promo_action", "cross_promo_action"):
+        if field_name in payload:
+            action = payload[field_name]
+            if action is not None and action not in PROMO_ACTIONS:
+                return (
+                    jsonify({"error": f"{field_name} must be 'cut', 'keep' or null"}),
+                    400,
+                )
+            updates[field_name] = action
+
+    if "ad_detection_hint" in payload:
+        hint = payload["ad_detection_hint"]
+        if hint is not None and not isinstance(hint, str):
+            return (
+                jsonify({"error": "ad_detection_hint must be a string or null"}),
+                400,
+            )
+        hint = (hint or "").strip()
+        if len(hint) > FEED_HINT_MAX_CHARS:
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "ad_detection_hint must be at most "
+                            f"{FEED_HINT_MAX_CHARS} characters"
+                        )
+                    }
+                ),
+                400,
+            )
+        updates["ad_detection_hint"] = hint or None
+
+    return None
+
+
 def _build_feed_settings_updates(
     feed: Feed,
     payload: dict[str, Any],
@@ -235,6 +275,10 @@ def _build_feed_settings_updates(
                 ),
             )
         updates["chapter_filter_strings"] = filter_strings
+
+    promo_error = _apply_ad_detection_updates(payload, updates)
+    if promo_error is not None:
+        return None, promo_error
 
     for field_name, allow_null in (
         ("enable_llm_chapter_fallback_tagging", True),
@@ -1308,6 +1352,9 @@ def _serialize_feed(
             feed, "enable_llm_chapter_fallback_tagging", None
         ),
         "chapter_full_block_text": getattr(feed, "chapter_full_block_text", None),
+        "self_promo_action": getattr(feed, "self_promo_action", None),
+        "cross_promo_action": getattr(feed, "cross_promo_action", None),
+        "ad_detection_hint": getattr(feed, "ad_detection_hint", None),
         "enable_profanity_bleeping": bool(
             getattr(feed, "enable_profanity_bleeping", False)
         ),

@@ -311,6 +311,27 @@
         "python_default": false,
         "server_default": false
       },
+      "self_promo_action": {
+        "type": "TEXT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "cross_promo_action": {
+        "type": "TEXT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
+      "ad_detection_hint": {
+        "type": "TEXT",
+        "nullable": true,
+        "primary_key": false,
+        "python_default": false,
+        "server_default": false
+      },
       "auto_whitelist_new_episodes_override": {
         "type": "BOOLEAN",
         "nullable": true,
@@ -684,6 +705,20 @@
         "primary_key": false,
         "python_default": true,
         "server_default": false
+      },
+      "self_promo_action": {
+        "type": "TEXT",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": true
+      },
+      "cross_promo_action": {
+        "type": "TEXT",
+        "nullable": false,
+        "primary_key": false,
+        "python_default": true,
+        "server_default": true
       },
       "llm_service_tier": {
         "type": "TEXT",

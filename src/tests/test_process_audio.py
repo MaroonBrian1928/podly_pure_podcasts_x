@@ -1,3 +1,4 @@
+import os
 import tempfile
 from pathlib import Path
 
@@ -251,6 +252,47 @@ def test_overlay_beeps_with_ducking_uses_rust_when_enabled(monkeypatch) -> None:
     assert calls[0]["windows_ms"] == [(3_000, 3_600)]
     assert calls[0]["encoding"] == "vbr"
     assert calls[0]["vbr_quality"] == DEFAULT_VBR_QUALITY
+
+
+def test_overlay_beeps_multi_pass_uses_flac_scratch_beside_output(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr(audio_module, "try_bleep_audio", lambda **_: False)
+    monkeypatch.setattr(audio_module, "_BLEEP_MAX_WINDOWS_PER_PASS", 1)
+    real_apply = audio_module._apply_bleep_pass
+    passes: list[tuple[str, str, str, list[str]]] = []
+
+    def spy_apply(in_path: str, out_path: str, *args, **kwargs) -> None:
+        assert os.path.exists(in_path)
+        scratch_files = sorted(
+            name
+            for entry in tmp_path.iterdir()
+            if entry.is_dir()
+            for name in os.listdir(entry)
+        )
+        passes.append((in_path, out_path, kwargs["output_codec"], scratch_files))
+        real_apply(in_path, out_path, *args, **kwargs)
+
+    monkeypatch.setattr(audio_module, "_apply_bleep_pass", spy_apply)
+    out_path = tmp_path / "out.mp3"
+
+    overlay_beeps_with_ducking(
+        [(3_000, 3_400), (10_000, 10_400), (20_000, 20_400)],
+        TEST_FILE_PATH,
+        str(out_path),
+    )
+
+    assert [codec for _, _, codec, _ in passes] == ["flac", "flac", "libmp3lame"]
+    assert all(
+        Path(pass_out).parent.parent == tmp_path and pass_out.endswith(".flac")
+        for _, pass_out, _, _ in passes[:2]
+    )
+    # The pass-0 intermediate is deleted before the final pass runs.
+    assert passes[2][3] == ["bleep_pass_1.flac"]
+    assert [entry.name for entry in tmp_path.iterdir()] == ["out.mp3"]
+    actual_duration = get_audio_duration_ms(str(out_path))
+    assert actual_duration is not None
+    assert abs(actual_duration - TEST_FILE_DURATION) <= 100
 
 
 def test_trim_file_uses_stream_copy_for_transcription_chunks() -> None:
