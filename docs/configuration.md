@@ -160,6 +160,12 @@ CLASSIFIER_OUTPUT_FORMAT=spans
   in the episode stats Identifications tab) for inspection and are not cut from
   the audio.
 
+`spans` mode uses its own prompts and doesn't label ad categories. The promo
+settings under [Ad categories](#ad-categories), global and per feed, have no
+effect in this mode: every span meeting `min_confidence` is cut. The feed's
+ad-detection note, recent sponsors and show-note lines aren't added to the
+prompt either.
+
 ## UI flags
 
 ```env

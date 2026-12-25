@@ -38,6 +38,7 @@ from podcast_processor.ad_classifier import (
     ClassificationOutputTruncatedError,
     InvalidClassificationOutputError,
 )
+from podcast_processor.audio_processor import AudioProcessor
 from podcast_processor.llm_model_call_utils import LLMRequestTooLargeError
 from podcast_processor.prompt import (
     DEFAULT_SYSTEM_PROMPT_PATH,
@@ -787,6 +788,84 @@ def test_spans_mode_end_to_end_enriched_golden_prompt_and_cost_tracking(
             (1, "ad", 0.95),
             (2, "ad_candidate", 0.65),
         ]
+
+
+def test_spans_mode_ignores_promo_actions_and_later_steps_still_run(app: Any) -> None:
+    """Spans carry no ad category, so promo settings can't keep them.
+
+    Every confident span is cut, nothing is marked as a kept promo, and
+    boundary refinement still works on the result.
+    """
+    with app.app_context():
+        post, segs = _seed_post(
+            title="Spans Promo Episode",
+            description="A house promo in spans mode",
+            segments_data=[
+                {
+                    "sequence_num": i,
+                    "start_time": float(i * 10),
+                    "end_time": float((i + 1) * 10),
+                    "text": f"Segment text {i}",
+                }
+                for i in range(6)
+            ],
+        )
+
+        config = _make_live_test_config()
+        config.classifier_output_format = "spans"
+        config.self_promo_action = "keep"
+        config.cross_promo_action = "keep"
+
+        classifier = AdClassifier(config=config, db_session=db.session)
+        classifier.repeat_ad_refiner = None
+        classifier.boundary_refiner = MagicMock()
+        classifier.boundary_refiner.refine.return_value = SimpleNamespace(
+            refined_start=12.0, refined_end=40.0
+        )
+        reply = json.dumps(
+            {
+                "ad_segments": [
+                    {
+                        "start_time": 10.0,
+                        "end_time": 40.0,
+                        "confidence": 0.95,
+                        "ad_type": "house_ad",
+                    },
+                    {"start_time": 40.0, "end_time": 50.0, "confidence": 0.3},
+                ]
+            }
+        )
+
+        with patch(
+            "podcast_processor.ad_classifier.call_litellm_with_tier_retry",
+            return_value=_make_litellm_response(reply),
+        ):
+            classifier.classify(
+                transcript_segments=segs,
+                system_prompt="ignored",
+                user_prompt_template=Template("ignored"),
+                post=post,
+            )
+
+        classifier.boundary_refiner.refine.assert_called_once()
+        rows = (
+            db.session.query(TranscriptSegment.sequence_num, Identification.label)
+            .join(
+                Identification,
+                Identification.transcript_segment_id == TranscriptSegment.id,
+            )
+            .filter(TranscriptSegment.post_id == post.id)
+            .order_by(TranscriptSegment.sequence_num)
+            .all()
+        )
+        assert [tuple(row) for row in rows] == [
+            (1, "ad"),
+            (2, "ad"),
+            (3, "ad"),
+            (4, "ad_candidate"),
+        ]
+        audio_processor = AudioProcessor(config=config, db_session=db.session)
+        assert audio_processor.get_kept_promo_windows(post) == []
 
 
 def test_spans_mode_csv_fallback_and_json_mode_when_structured_unsupported(

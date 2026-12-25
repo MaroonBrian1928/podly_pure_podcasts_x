@@ -270,6 +270,13 @@ export default function LLMSection() {
                 setField(['llm', 'enable_word_level_boundary_refinder'], checked)
               }
             />
+            {(pending?.llm?.classifier_output_format ?? 'offsets') === 'spans' ? (
+              <p className="text-xs text-amber-700">
+                Spans output doesn't label promos, so the two promo settings below and each feed's
+                promo settings and ad-detection note have no effect. Everything the model marks as an
+                ad is cut.
+              </p>
+            ) : null}
             <Field
               label="Promos for other shows"
               hint="Trailers and promos for any other podcast, including a show's hosts' other shows. Can be overridden per podcast in feed settings."
