@@ -7238,14 +7238,18 @@ fn parse_entry_image_url(item: &str) -> Option<String> {
 }
 
 fn parse_entry_description(item: &str) -> String {
-    xml_text(item, "content:encoded")
-        .or_else(|| xml_text(item, "description"))
-        .or_else(|| xml_text(item, "summary"))
-        .or_else(|| xml_text(item, "itunes:summary"))
-        .or_else(|| xml_text(item, "itunes:subtitle"))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    [
+        "content:encoded",
+        "description",
+        "summary",
+        "itunes:summary",
+        "itunes:subtitle",
+    ]
+    .iter()
+    .filter_map(|tag| xml_text(item, tag))
+    .map(|value| value.trim().to_string())
+    .find(|value| !value.is_empty())
+    .unwrap_or_default()
 }
 
 fn find_feed_entry_audio_url(item: &str) -> Option<String> {
@@ -8666,7 +8670,7 @@ mod tests {
     }
 
     #[test]
-    fn feed_entry_description_prefers_itunes_summary_over_subtitle() {
+    fn feed_entry_description_uses_first_nonblank_field() {
         let entries = parse_feed_entries(
             r#"<rss><channel>
               <item>
@@ -8686,6 +8690,13 @@ mod tests {
                 <itunes:summary>Plain summary</itunes:summary>
                 <description>Rich description</description>
               </item>
+              <item>
+                <title>Blank fields</title>
+                <guid>blank</guid>
+                <description></description>
+                <itunes:summary><![CDATA[ ]]></itunes:summary>
+                <itunes:subtitle>Still the subtitle</itunes:subtitle>
+              </item>
             </channel></rss>"#,
             None,
         )
@@ -8701,6 +8712,7 @@ mod tests {
                 "First line only.<br/>Second line.",
                 "Just a subtitle",
                 "Rich description",
+                "Still the subtitle",
             ]
         );
     }
