@@ -7241,6 +7241,7 @@ fn parse_entry_description(item: &str) -> String {
     xml_text(item, "content:encoded")
         .or_else(|| xml_text(item, "description"))
         .or_else(|| xml_text(item, "summary"))
+        .or_else(|| xml_text(item, "itunes:summary"))
         .or_else(|| xml_text(item, "itunes:subtitle"))
         .unwrap_or_default()
         .trim()
@@ -8661,6 +8662,46 @@ mod tests {
         assert_eq!(
             stats["related_logs"]["entries"].as_array().unwrap().len(),
             1
+        );
+    }
+
+    #[test]
+    fn feed_entry_description_prefers_itunes_summary_over_subtitle() {
+        let entries = parse_feed_entries(
+            r#"<rss><channel>
+              <item>
+                <title>Summary and subtitle</title>
+                <guid>summary</guid>
+                <itunes:subtitle>First line only...</itunes:subtitle>
+                <itunes:summary>First line only.&lt;br/&gt;Second line.</itunes:summary>
+              </item>
+              <item>
+                <title>Subtitle only</title>
+                <guid>subtitle</guid>
+                <itunes:subtitle>Just a subtitle</itunes:subtitle>
+              </item>
+              <item>
+                <title>Description too</title>
+                <guid>description</guid>
+                <itunes:summary>Plain summary</itunes:summary>
+                <description>Rich description</description>
+              </item>
+            </channel></rss>"#,
+            None,
+        )
+        .unwrap();
+
+        let descriptions: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.description.as_str())
+            .collect();
+        assert_eq!(
+            descriptions,
+            [
+                "First line only.<br/>Second line.",
+                "Just a subtitle",
+                "Rich description",
+            ]
         );
     }
 
